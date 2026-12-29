@@ -512,10 +512,10 @@ def _build_prompt(
     goal_constraints=(), pending_goal_messages=(), current_tree_sha='',
     pre_deploy_guard=False, earlier_turn_readonly_receipts=(),
     deploy_settled=None, deploy_receipt=None, latest_write_seq=0, roles=None,
-    turn_committed=False, changed_files=(),
+    turn_committed=False, changed_files=(), cwd=None,
 ):
     steps, unresolved = final_gate_evidence.summarize_objective_steps(
-        receipts, latest_write_seq=latest_write_seq, roles=roles,
+        receipts, latest_write_seq=latest_write_seq, roles=roles, cwd=cwd,
     )
     waiting = final_gate_evidence.unresolved_waiting_steps(steps)
     request = {
@@ -1403,6 +1403,7 @@ def evaluate(
             earlier_turn_readonly_receipts=earlier_turn_readonly_receipts,
             prompt_meta=prompt_meta, deploy_settled=deploy_settled, deploy_receipt=deploy_receipt,
             latest_write_seq=latest_write_seq, roles=roles, turn_committed=turn_committed, changed_files=changed_files,
+            cwd=cwd,
         )
         value = run_readonly_structured_call(
             attempt_target,

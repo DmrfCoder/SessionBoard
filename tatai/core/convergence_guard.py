@@ -9,7 +9,7 @@ import unicodedata
 
 from tatai.core import compliance_sanitizer, final_gate, teams
 from tatai.core.orchestration import cow_worktree
-from tatai.core.write_attribution import _DELETION_SUFFIX, _relative_path
+from tatai.core.write_attribution import _DELETION_SUFFIX
 
 
 _BENIGN_FAILURE_PHRASE_RE = re.compile(
@@ -68,30 +68,15 @@ def _without_ephemeral_doc_fetch_changes(changed, tracked=()):
              or final_gate._changed_path(path) in tracked)
     ]
 
-def normalize_review_rel_paths(paths, cwd=None) -> list[str]:
-    if not paths:
-        return []
-    if isinstance(paths, str):
-        raw_items = teams.normalize_delegate_scope(paths)
-    elif isinstance(paths, (list, tuple, set)):
-        raw_items = list(paths)
-    else:
-        return []
-    out = []
-    seen = set()
-    for entry in raw_items:
-        clean = str(entry or '').removesuffix(_DELETION_SUFFIX).strip()
-        if not clean:
-            continue
-        if cwd and os.path.isabs(clean):
-            rel = _relative_path(cwd, clean)
-            if rel:
-                clean = rel
-        for norm in teams.normalize_delegate_scope([clean]):
-            if norm and norm not in {'.', '*'} and norm not in seen:
-                seen.add(norm)
-                out.append(norm)
-    return out
+def normalize_review_rel_paths(paths, cwd=None, *, keep_full_scope=False) -> list[str]:
+    return teams.canonicalize_workspace_paths(paths, cwd=cwd, keep_full_scope=keep_full_scope)
+
+
+def canonicalize_workspace_paths(paths, cwd=None, *, preserve_deletion_suffix=True) -> list[str]:
+    return teams.canonicalize_workspace_paths(
+        paths, cwd=cwd, preserve_deletion_suffix=preserve_deletion_suffix,
+    )
+
 
 def review_slice_key(slice_label, scope_paths) -> str:
     """Return a stable key identifying a review slice within a turn."""
@@ -143,7 +128,7 @@ def step_has_stall_signal(sub_res):
         or receipts_have_failure_signal([{'text': reply, 'meta': meta}])
     )
 
-def step_changed_files(result, *, scoped=False):
+def step_changed_files(result, *, scoped=False, cwd=None):
     meta = result.get('reply_meta') or {}
     local = meta.get('scoped_changed_files', result.get('scoped_changed_files')) if scoped else None
     if local is None:
@@ -158,6 +143,9 @@ def step_changed_files(result, *, scoped=False):
             if isinstance(path, str) and path:
                 files.append(os.path.join(worktree, path) if worktree else path)
     files = [path for path in files if not cow_worktree.is_ephemeral_cow_slice_path(path)]
+    if cwd is not None:
+        tracked = normalize_review_rel_paths(tracked, cwd=cwd)
+        files = canonicalize_workspace_paths(files, cwd=cwd)
     return list(dict.fromkeys(_without_ephemeral_doc_fetch_changes(files, tracked)))
 
 
@@ -169,13 +157,14 @@ def _commit_deltas(result):
     ]
 
 
-def _review_changed_files(result):
+def _review_changed_files(result, *, cwd=None):
     # The sensor only emits commit deltas from this repository's object store.
     # Preserve their repo-relative paths for review overlap even if the checkout is external.
-    files = step_changed_files(result, scoped=True)
-    for delta in _commit_deltas(result):
-        files.extend(path for path in delta.get('files') or () if isinstance(path, str))
-    return normalize_review_rel_paths(files)
+    files = step_changed_files(result, scoped=True, cwd=cwd)
+    if cwd is None:
+        for delta in _commit_deltas(result):
+            files.extend(path for path in delta.get('files') or () if isinstance(path, str))
+    return normalize_review_rel_paths(files, cwd=cwd)
 
 
 _PHASE_BRIEF_PART_RE = re.compile(r'[\u3400-\u9fff]+|[a-z0-9]+')

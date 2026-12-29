@@ -7182,6 +7182,63 @@ def _normalize_scope_entry(item):
     return '/'.join(segs) if segs else '.'
 
 
+_DELETION_SUFFIX = ' (已删除/还原)'
+
+
+def canonicalize_workspace_path(path, cwd=None, *, preserve_deletion_suffix=False, keep_full_scope=False):
+    """Use workspace-relative POSIX paths inside cwd, real absolute paths outside it."""
+    if not isinstance(path, str):
+        return ''
+    clean = path.strip().replace('\\', '/')
+    deleted = clean.endswith(_DELETION_SUFFIX)
+    if deleted:
+        clean = clean.removesuffix(_DELETION_SUFFIX).strip()
+    if not clean:
+        return ''
+    if clean in {'.', '*', '**'}:
+        norm = '.' if keep_full_scope else ''
+    else:
+        norm = _normalize_scope_entry(clean)
+        if cwd and '\0' not in clean and (os.path.isabs(clean) or clean.startswith('~')):
+            try:
+                expanded = os.path.expanduser(clean)
+                if not expanded.startswith('~'):
+                    root = os.path.realpath(os.path.expanduser(os.fspath(cwd)))
+                    resolved = os.path.realpath(expanded)
+                    if resolved == root:
+                        norm = '.' if keep_full_scope else ''
+                    elif os.path.commonpath((root, resolved)) == root:
+                        norm = _normalize_scope_entry(os.path.relpath(resolved, root))
+                    else:
+                        norm = _normalize_scope_entry(resolved)
+            except (ValueError, OSError):
+                pass
+        if norm in {'.', '*', '**'}:
+            norm = '.' if keep_full_scope else ''
+    if norm and deleted and preserve_deletion_suffix:
+        norm += _DELETION_SUFFIX
+    return norm
+
+
+def canonicalize_workspace_paths(paths, cwd=None, *, preserve_deletion_suffix=False, keep_full_scope=False):
+    """Normalize and deduplicate a scope string or sequence in stable input order."""
+    if isinstance(paths, str):
+        items = re.split(r'[,;]', paths)
+    elif isinstance(paths, (list, tuple, set)):
+        items = paths
+    else:
+        return []
+    out = []
+    for path in items:
+        norm = canonicalize_workspace_path(
+            path, cwd=cwd, preserve_deletion_suffix=preserve_deletion_suffix,
+            keep_full_scope=keep_full_scope,
+        )
+        if norm and norm not in out:
+            out.append(norm)
+    return out
+
+
 def normalize_delegate_scope(raw):
     """Parse comma/semicolon-separated string or sequence into normalized repo-relative scope paths."""
     if isinstance(raw, str):

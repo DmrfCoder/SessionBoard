@@ -1,6 +1,9 @@
 """State transitions and compatibility of the stand-alone convergence guard."""
 
 import json
+import os
+import tempfile
+from unittest.mock import patch
 from pathlib import Path
 import sys
 import unittest
@@ -525,3 +528,55 @@ class WorkspaceOpsEpisodeTests(unittest.TestCase):
             self.assertEqual(resumed.workspace_ops_trace, [])
             self.assertEqual(resumed.workspace_ops_last_signature, {})
             self.assertFalse(resumed.workspace_ops_external_only)
+
+
+class WorkspacePathNormalizationTests(unittest.TestCase):
+    def test_primitive_full_scope_aliases_and_external_paths(self):
+        from tatai.core import teams
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'repo'
+            root.mkdir()
+            alias = Path(tmp) / 'link'
+            alias.symlink_to(root, target_is_directory=True)
+            cwd = str(root)
+            for raw in [str(root / 'src/a.py'), str(alias / 'src/a.py'), './src/a.py', 'src\\a.py']:
+                self.assertEqual(teams.canonicalize_workspace_path(raw, cwd=cwd), 'src/a.py')
+            deleted = str(alias / 'src/a.py') + ' (已删除/还原)'
+            self.assertEqual(teams.canonicalize_workspace_path(deleted, cwd=cwd), 'src/a.py')
+            self.assertEqual(guard.canonicalize_workspace_paths([deleted], cwd=cwd), ['src/a.py (已删除/还原)'])
+            for raw in ['.', '*', '**', str(root), str(alias), cwd + '/.']:
+                self.assertEqual(guard.normalize_review_rel_paths([raw], cwd=cwd), [])
+                self.assertEqual(guard.normalize_review_rel_paths([raw], cwd=cwd, keep_full_scope=True), ['.'])
+            external = str(Path(tmp) / 'outside/a.py')
+            self.assertEqual(teams.canonicalize_workspace_path(external, cwd=cwd), os.path.realpath(external))
+            self.assertEqual(teams.canonicalize_workspace_path(str(alias / 'src/a.py')), str(alias / 'src/a.py'))
+            with patch.dict(os.environ, HOME=cwd):
+                self.assertEqual(teams.canonicalize_workspace_path('~/src/a.py', cwd=cwd), 'src/a.py')
+            for error in (OSError('broken link'), ValueError('bad path')):
+                with patch.object(teams.os.path, 'realpath', side_effect=error):
+                    self.assertEqual(teams.canonicalize_workspace_path('/outside/a.py', cwd=cwd), '/outside/a.py')
+            for raw in ['~tower-nonexistent-account/a.py', '/bad\0path']:
+                with patch.object(teams.os.path, 'realpath') as resolve:
+                    self.assertEqual(teams.canonicalize_workspace_path(raw, cwd=cwd), raw)
+                    resolve.assert_not_called()
+            self.assertEqual(guard.normalize_review_rel_paths('./src/a.py;src/a.py;**'), ['src/a.py'])
+
+    def test_step_changes_canonicalize_commits_dedupe_and_filter_doc_fetch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = str(Path(tmp) / 'repo')
+            tracked = 'doc-fetch-resources/kept.xml'
+            result = {'changed_files': ['./src/a.py', tracked], 'external_changed_files': [
+                cwd + '/src/a.py', cwd + '/doc-fetch-resources/untracked.xml',
+            ], 'reply_meta': {
+                'tracked_doc_fetch_paths': [cwd + '/' + tracked],
+                'commit_deltas': [{'sha': 'x', 'worktree': cwd, 'files': ['src/a.py', 'src/deleted.py (已删除/还原)']},
+                                  {'sha': 'y', 'worktree': str(Path(tmp) / 'other'), 'files': ['ext.py']}],
+            }}
+            self.assertEqual(guard.step_changed_files(result, cwd=cwd), [
+                'src/a.py', tracked, 'src/deleted.py (已删除/还原)',
+                os.path.realpath(str(Path(tmp) / 'other/ext.py')),
+            ])
+            self.assertEqual(guard._review_changed_files(result, cwd=cwd), [
+                'src/a.py', tracked, 'src/deleted.py', os.path.realpath(str(Path(tmp) / 'other/ext.py')),
+            ])
+            self.assertIn(cwd + '/src/a.py', guard.step_changed_files(result))

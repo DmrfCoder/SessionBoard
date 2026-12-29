@@ -2150,5 +2150,158 @@ class CacheReviewEffortPreGateTests(_IsolatedHealthTestCase):
             self.assertIn('终验门禁驳回', team_orchestrator._gate_rework_instruction(audit, role))
 
 
+
+class WorkspacePathGateTests(_IsolatedHealthTestCase):
+    def _review(self, scopes):
+        return {'seq': 2, 'role_id': 'reviewer', 'text': 'PASS', 'meta': {
+            'action_mode': 'review', 'permission_mode': 'read_only', 'verdict': 'PASS',
+            'scope_paths': scopes,
+        }}
+
+    def test_turn_changed_files_normalizes_workspace_paths_and_scopes(self):
+        alias = self.root / 'workspace-link'
+        alias.symlink_to(self.workspace, target_is_directory=True)
+        cwd = str(self.workspace)
+        suffix = ' (已删除/还原)'
+        raw = [str(self.workspace / 'src/a.py'), str(alias / 'src/a.py'),
+               str(alias / 'src/b.py') + suffix, './web/theme.css', 'src\\c.py', '']
+        entries = [{'seq': 2, 'entry_kind': 'role_reply', 'meta': {
+            'action_mode': 'code', 'permission_mode': 'write',
+            'changed_files': raw[:2], 'external_changed_files': raw[2:],
+        }}]
+        collect = team_orchestrator._turn_changed_files_since
+        expected = ['src/a.py', 'src/b.py' + suffix, 'web/theme.css', 'src/c.py']
+        with patch.object(teams, 'list_ledger_entries', return_value=entries):
+            self.assertEqual(collect('root', 1, cwd=cwd), expected)
+            for scope, matching in (
+                (self.workspace / 'src/a.py', ['src/a.py']),
+                (alias / 'src/b.py', ['src/b.py' + suffix]),
+                (self.workspace / 'src', [expected[0], expected[1], expected[3]]),
+                (alias / 'src', [expected[0], expected[1], expected[3]]),
+                (self.workspace, expected), (alias, expected),
+                (self.workspace / 'missing.py', []),
+            ):
+                with self.subTest(scope=scope):
+                    self.assertEqual(collect('root', 1, cwd=cwd,
+                        scope_paths=[str(scope)], fallback=False), matching)
+            self.assertEqual(collect('root', 1), raw[:-1])
+            self.assertEqual(collect('root', 1, scope_paths=[raw[0]], fallback=False), [raw[0]])
+
+    def test_all_green_closing_normalizes_re_review_and_keeps_legacy_behavior(self):
+        cwd = str(self.workspace)
+        roles = {'coder': {'permission_mode': 'write'},
+                 'reviewer': {'permission_mode': 'read_only', 'review_gate': True}}
+        changed = str(self.workspace / 'src/a.py')
+        write = {'seq': 1, 'role_id': 'coder', 'text': '完成', 'meta': {
+            'action_mode': 'code', 'permission_mode': 'write', 'step_status': 'ok',
+            'external_changed_files': [changed],
+        }}
+        old = {'seq': 2, 'role_id': 'reviewer', 'text': 'REVISE', 'meta': {
+            'action_mode': 'review', 'permission_mode': 'read_only',
+            'verdict': 'REVISE', 'scope_paths': [changed],
+        }}
+        review = self._review(['src/a.py'])
+        review['seq'] = 3
+        certify = team_orchestrator._coordinator_closing_is_all_green
+        self.assertTrue(certify([write, old, review], roles, [changed], cwd=cwd))
+        self.assertFalse(certify([write, old, review], roles, [changed]))
+        self.assertTrue(certify([write, review], roles, [changed]))
+        self.assertFalse(certify([write, old], roles, [changed], cwd=cwd))
+        self.assertFalse(certify([write, old, self._review(['src/b.py'])],
+                                 roles, [changed], cwd=cwd))
+        for extra in ({'worker_error': 'error'}, {'canceled_by_coordinator': True},
+                      {'step_status': 'canceled'}, {'merge_conflicts': ['src/a.py']},
+                      {'self_review_blocked': True}, {'step_status': 'waiting'},
+                      {'action_mode': 'plan'}):
+            with self.subTest(extra=extra):
+                bad = dict(old, meta=dict(old['meta'], **extra))
+                self.assertFalse(certify([write, bad, review], roles, [changed], cwd=cwd))
+
+    def test_delivery_certificate_canonicalizes_workspace_aliases_and_deletions(self):
+        alias = self.root / 'alias'
+        alias.symlink_to(self.workspace, target_is_directory=True)
+        cwd = str(self.workspace)
+        receipts = [self._review(['src'])]
+        certify = team_orchestrator._delivery_has_current_clean_review
+        spellings = ['src/a.py', './src/a.py', str(self.workspace / 'src/a.py'),
+                     str(alias / 'src/a.py'), 'src\\a.py', 'src/a.py (已删除/还原)']
+        for review_path in spellings:
+            history = {'r': {'verdict': 'PASS', 'verified_tree_sha': 'current', 'reviewed_files': [review_path]}}
+            for changed in spellings:
+                with self.subTest(review=review_path, changed=changed):
+                    self.assertTrue(certify(receipts, {}, history, 'current', [changed], cwd=cwd))
+            self.assertFalse(certify(receipts, {}, history, 'new-tree', spellings, cwd=cwd))
+            self.assertFalse(certify(receipts, {}, history, 'current', ['src/ab.py'], cwd=cwd))
+        for full in ['.', cwd, str(alias), '*', '**']:
+            history = {'r': {'verdict': 'CLEAN', 'verified_tree_sha': 'current', 'reviewed_files': [full]}}
+            self.assertTrue(certify(receipts, {}, history, 'current', spellings, cwd=cwd))
+            self.assertTrue(certify(receipts, {}, history, 'current', [cwd], cwd=cwd))
+            self.assertTrue(certify(receipts, {}, history, 'current', ['.'], cwd=cwd))
+            self.assertFalse(certify(receipts, {}, history, 'current', [str(self.root / 'external/a.py')], cwd=cwd))
+        history = {'r': {'verdict': 'PASS', 'verified_tree_sha': 'current', 'reviewed_files': ['src']}}
+        self.assertFalse(certify(receipts, {}, history, 'current', [cwd], cwd=cwd))
+        self.assertFalse(certify(receipts, {}, history, 'current', ['src/a.py', cwd], cwd=cwd))
+        self.assertFalse(certify(receipts, {}, history, 'current', ['.', 'src/a.py'], cwd=cwd))
+        self.assertFalse(certify(receipts, {}, {}, 'current', [cwd], cwd=cwd))
+
+    def test_delivery_external_scope_requires_matching_external_review(self):
+        external = str(self.root / 'other/a.py')
+        alias = self.root / 'other-link'
+        (self.root / 'other').mkdir()
+        alias.symlink_to(self.root / 'other', target_is_directory=True)
+        history = {'r': {'verdict': 'PASS', 'verified_tree_sha': 'current',
+                         'reviewed_files': [str(alias)]}}
+        self.assertTrue(team_orchestrator._delivery_has_current_clean_review(
+            [self._review([str(alias)])], {}, history, 'current', [external], cwd=str(self.workspace)))
+        self.assertFalse(team_orchestrator._path_covered_by_scopes(external, ['.']))
+        self.assertTrue(team_orchestrator._path_covered_by_scopes(external, ['.'], allow_dot_for_external=True))
+
+    def test_worktree_closing_delivery_is_not_rejected_for_absolute_receipt_paths(self):
+        cwd = self.workspace / 'permission-checkout'
+        cwd.mkdir()
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
+        for tag in ('<tower-merge-to-main />', '<tower-deploy-after-merge>'):
+            sid = 'canonical-delivery-' + str(len(tag))
+            teams.enable_team_session(sid, cfg, virtual_root=True)
+            seq = teams.append_ledger_entry(sid, 'user', '交付')
+            teams.append_ledger_entry(sid, 'role_reply', '改动完成', role_id='2-1', meta={
+                'is_coordinator': False, 'action_mode': 'code', 'permission_mode': 'write',
+                'step_status': 'ok', 'changed_files': ['src/a.py'],
+                'external_changed_files': [str(cwd / 'src/a.py'), str(cwd / 'web/theme.css')],
+                'commit_deltas': [{'sha': 'commit', 'files': ['src/a.py'], 'worktree': str(cwd)}],
+            })
+            teams.append_ledger_entry(sid, 'role_reply', 'PASS', role_id='2-2', meta={
+                'is_coordinator': False, 'action_mode': 'review', 'permission_mode': 'read_only',
+                'step_status': 'ok', 'verdict': 'PASS', 'scope_paths': ['src/a.py'],
+                'verified_tree_sha': 'current',
+            })
+            teams.update_team_state(sid, recent_review_history={'r': {
+                'verdict': 'PASS', 'verified_tree_sha': 'current', 'reviewed_files': ['src/a.py'],
+            }})
+            result = {'clean_reply': '等待主干处理。' + tag, 'reply_meta': {}}
+            checkout = dict(managed_by_tower=True, worktree_path=str(cwd), repo_root=str(self.root / 'main'))
+            with patch('tatai.web.handlers.worktree.bound_worktree', return_value=checkout), \
+                 patch('tatai.web.handlers.worktree.is_authorized_deploy_continue_handoff', return_value=False), \
+                 patch.object(team_orchestrator, '_git_head_sha', return_value='head'), \
+                 patch.object(team_orchestrator, '_goal_tree_fingerprint', return_value='current'), \
+                 patch.object(team_orchestrator.goal_ledger, 'mark_passed_items_stale'), \
+                 patch.object(final_gate, 'explain_gate_mode', return_value=('light', 'test')), \
+                 patch.object(final_gate, 'evaluate', return_value={'verdict': 'PASS', 'summary': '通过',
+                     'hard_issues': [], 'item_updates': []}) as evaluate:
+                audit = team_orchestrator._audit_closing_reply(
+                    self.board, sid, cfg, role, result, cfg['final_gate'], str(cwd),
+                    user_goal='交付', turn_user_text='交付', turn_start_seq=seq,
+                    initial_workspace={}, round_number=1, stop_event=Event())
+            self.assertEqual(audit['gate_verdict'], 'PASS')
+            kwargs = evaluate.call_args.kwargs
+            self.assertEqual(kwargs['changed_files'], ['src/a.py', 'web/theme.css'])
+            self.assertEqual(kwargs['receipts'][0]['changed_files'], ['src/a.py', 'web/theme.css'])
+            self.assertFalse(final_gate.has_sensitive_changes(kwargs['changed_files']))
+            self.assertEqual(team_orchestrator._write_receipt_files({
+                'role_id': '2-1', 'meta': {'external_changed_files': [str(cwd / 'web/theme.css')]},
+            }, {}, cwd=str(cwd)), (True, False, ['web/theme.css']))
+
+
 if __name__ == '__main__':
     unittest.main()

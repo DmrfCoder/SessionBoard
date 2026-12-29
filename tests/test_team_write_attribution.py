@@ -858,5 +858,57 @@ class OrchestratorWriteAttributionTests(unittest.TestCase):
         self.assertEqual(next(row['meta']['passed_items'] for row in ledger if row['entry_kind'] == 'gate'), [persisted])
 
 
+
+class CowSliceResultRebaseTests(unittest.TestCase):
+    def test_parent_workspace_paths_rebase_and_sibling_edits_do_not_leak(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = str(Path(tmp) / 'repo')
+            Path(cwd).mkdir()
+            alias = Path(tmp) / 'alias'
+            alias.symlink_to(cwd, target_is_directory=True)
+            outside = str(Path(tmp) / 'external/service.py')
+            res = {'changed_files': ['src/own.py', 'src/sibling.py', 'shared.py'], 'reply_meta': {
+                'external_changed_files': [str(alias / 'src/own.py'), cwd + '/src/sibling.py',
+                                           cwd + '/src/deleted.py (已删除/还原)', outside],
+                'scoped_changed_files': ['src/own.py', 'src/sibling.py'],
+                'commit_deltas': [{'sha': 'x', 'worktree': str(alias), 'files': ['src/own.py', 'src/sibling.py']},
+                                  {'sha': 'y', 'worktree': str(Path(tmp) / 'external'), 'files': ['service.py']}],
+            }}
+            result = team_orchestrator._rebase_cow_slice_result_to_workspace(
+                res, cwd, slice_scope=['src/own.py', 'src/deleted.py'], sibling_scopes=[['src/sibling.py']])
+            self.assertIs(result, res)
+            self.assertEqual(res['changed_files'], ['src/own.py', 'shared.py', 'src/deleted.py (已删除/还原)'])
+            self.assertEqual(res['scoped_changed_files'], ['src/own.py', 'src/deleted.py (已删除/还原)'])
+            self.assertEqual(res['external_changed_files'], [os.path.realpath(outside)])
+            self.assertEqual(res['reply_meta']['changed_files'], res['changed_files'])
+            self.assertEqual(res['reply_meta']['external_changed_files'], res['external_changed_files'])
+            self.assertEqual(res['commit_deltas'][0], {'sha': 'x', 'worktree': None, 'files': ['src/own.py']})
+            self.assertEqual(res['commit_deltas'][1]['worktree'], str(Path(tmp) / 'external'))
+            self.assertEqual(res['commit_deltas'][1]['files'], ['service.py'])
+            self.assertEqual(team_orchestrator._step_changed_files(res, cwd=cwd),
+                             [*res['changed_files'], os.path.realpath(outside)])
+
+    def test_own_scope_wins_overlap_and_broad_sibling_does_not_remove_paths(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            res = {'changed_files': ['src/shared.py', 'src/other.py'], 'external_changed_files': [cwd + '/src/direct.py']}
+            team_orchestrator._rebase_cow_slice_result_to_workspace(
+                res, cwd, slice_scope=['src'], sibling_scopes=[['src/shared.py'], ['.']])
+            self.assertEqual(res['changed_files'], ['src/shared.py', 'src/other.py', 'src/direct.py'])
+            res = {'changed_files': ['src/a.py']}
+            team_orchestrator._rebase_cow_slice_result_to_workspace(res, cwd, sibling_scopes=[['src']])
+            self.assertEqual(res['changed_files'], ['src/a.py'])
+
+    def test_metadata_and_top_level_paths_merge_and_rebase_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            res = {'changed_files': ['src/a.py'], 'external_changed_files': [cwd + '/src/b.py'],
+                   'reply_meta': {'changed_files': ['src/c.py'], 'external_changed_files': [cwd + '/src/d.py']}}
+            rebase = team_orchestrator._rebase_cow_slice_result_to_workspace
+            rebase(res, cwd, slice_scope=['src'])
+            self.assertEqual(res['changed_files'], ['src/a.py', 'src/c.py', 'src/b.py', 'src/d.py'])
+            self.assertEqual(res['external_changed_files'], [])
+            before = json.loads(json.dumps(res))
+            self.assertEqual(rebase(res, cwd, slice_scope=['src']), before)
+
+
 if __name__ == '__main__':
     unittest.main()

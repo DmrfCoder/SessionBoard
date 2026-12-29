@@ -1,5 +1,7 @@
 from pathlib import Path
 import sys
+import os
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
@@ -176,3 +178,59 @@ class ReceiptSignalsTests(unittest.TestCase):
         ])['queued_local_install_signal'])
         self.assertEqual(evidence.detect_heavy_ops('已部署'), [])
         self.assertFalse(evidence.is_actionable_waiver_reason('等待人工确认'))
+
+
+class WorkspaceEvidenceTests(unittest.TestCase):
+    def test_deleted_and_live_spellings_count_as_one_changed_file(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            row = receipt(1, action='code', changed_files=['src/a.py (已删除/还原)'],
+                          external_changed_files=[cwd + '/src/a.py'])
+            steps, _ = evidence.summarize_objective_steps([row], cwd=cwd)
+            self.assertEqual(steps[0]['changed_files'], ['src/a.py'])
+
+    def test_absolute_review_scope_closes_relative_finding_and_preserves_full_scope(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            failed = receipt(1, role='reviewer', action='review', scope=['src/a.py'], verdict='REVISE')
+            for scope in [[cwd + '/src/a.py'], [cwd], ['.'], ['**']]:
+                clean = receipt(2, role='reviewer', action='review', scope=scope, verdict='PASS', step_status='ok')
+                signals = evidence.extract_receipt_signals([failed, clean], cwd=cwd)
+                self.assertFalse(signals['has_failure_signal'])
+                self.assertTrue(signals['has_independent_review_pass'])
+            failed['scope_paths'] = [cwd + '/src/a.py (已删除/还原)']
+            clean['scope_paths'] = ['./src/a.py']
+            self.assertFalse(evidence.extract_receipt_signals([failed, clean], cwd=cwd)['has_failure_signal'])
+            self.assertTrue(evidence.extract_receipt_signals([failed, clean])['has_failure_signal'])
+
+    def test_commit_worktree_paths_normalize_and_deduplicate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = str(Path(tmp) / 'repo')
+            r = receipt(1, action='code', changed_files=['./src/a.py'], external_changed_files=[cwd + '/src/a.py'],
+                        commit_deltas=[{'sha': 'x', 'worktree': cwd, 'files': ['src/a.py', 'src/b.py (已删除/还原)']},
+                                       {'sha': 'y', 'worktree': str(Path(tmp) / 'other'), 'files': ['ext.py']}])
+            steps, _ = evidence.summarize_objective_steps([r], cwd=cwd)
+            self.assertEqual(steps[0]['changed_files'], ['src/a.py', 'src/b.py', os.path.realpath(str(Path(tmp) / 'other/ext.py'))])
+            self.assertEqual(evidence.summarize_objective_steps([r])[0][0]['changed_files'],
+                             ['src/a.py', cwd + '/src/a.py', 'src/b.py', 'ext.py'])
+
+    def test_absolute_write_and_verification_close_prior_relative_failure(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            failed = receipt(1, step_status='failed', scope=['src/engine'], tree_sha='old')
+            write = receipt(2, role='coder', action='code', step_status='ok', tree_sha='new',
+                            commit_deltas=[{'sha': 'x', 'worktree': cwd, 'files': ['src/engine/sync.py']}])
+            check = receipt(3, role='other', action='verify', step_status='ok',
+                            scope=[cwd + '/src/engine'], tree_sha='new')
+            result = evidence.extract_receipt_signals([failed, write, check], cwd=cwd)
+            self.assertFalse(result['has_failure_signal'])
+            self.assertTrue(result['has_passing_verification'])
+            self.assertTrue(evidence.extract_receipt_signals([failed, write, check])['has_failure_signal'])
+            check['tree_sha'] = 'old'
+            self.assertTrue(evidence.extract_receipt_signals([failed, write, check], cwd=cwd)['has_failure_signal'])
+
+    def test_build_prompt_forwards_workspace_coordinates(self):
+        from tatai.core import final_gate
+        with tempfile.TemporaryDirectory() as cwd:
+            rows = [receipt(1, role='reviewer', action='review', scope=[cwd + '/src/a.py'], verdict='REVISE'),
+                    receipt(2, role='reviewer', action='review', scope=['src/a.py'], verdict='PASS', step_status='ok')]
+            prompt = final_gate._build_prompt('修复', [], rows, [], '完成', cwd=cwd)
+            self.assertIn('"unresolved_structural_failures":[]', prompt)
+            self.assertNotIn(cwd, prompt)

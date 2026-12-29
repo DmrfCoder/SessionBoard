@@ -179,6 +179,51 @@ class GateLighteningUnitTests(unittest.TestCase):
             [low_risk_write, gemini_review], self.roles,
         ))
 
+    def test_heterogeneous_review_normalizes_cross_coordinate_scopes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = str(Path(tmp) / 'repo')
+            Path(cwd).mkdir()
+            alias = Path(tmp) / 'alias'
+            alias.symlink_to(cwd, target_is_directory=True)
+            write = {'seq': 1, 'role_id': '2-1', 'text': '完成', 'meta': {
+                'action_mode': 'code', 'permission_mode': 'write',
+                'external_changed_files': [cwd + '/src/service.py'],
+                'commit_deltas': [{'sha': 'x', 'worktree': cwd, 'files': ['src/service.py']}],
+            }}
+            review = {'seq': 2, 'role_id': '2-2', 'text': 'PASS', 'meta': {
+                'action_mode': 'review', 'permission_mode': 'read_only', 'verdict': 'PASS',
+            }}
+            for scope in ['src', './src/service.py', str(alias / 'src/service.py'), '.', cwd]:
+                review['meta']['scope_paths'] = [scope]
+                self.assertTrue(team_orchestrator._receipts_have_clean_heterogeneous_review(
+                    [write, review], self.roles, cwd=cwd))
+            review['meta']['scope_paths'] = [cwd + '/src/service.py (已删除/还原)']
+            write['meta'] = {'action_mode': 'code', 'permission_mode': 'write', 'changed_files': ['src/service.py']}
+            self.assertTrue(team_orchestrator._receipts_have_clean_heterogeneous_review([write, review], self.roles, cwd=cwd))
+            write['meta']['changed_files'] = [str(Path(tmp) / 'other/service.py')]
+            review['meta']['scope_paths'] = ['.']
+            self.assertFalse(team_orchestrator._receipts_have_clean_heterogeneous_review([write, review], self.roles, cwd=cwd))
+            self.assertTrue(team_orchestrator._receipts_have_clean_heterogeneous_review([write, review], self.roles))
+
+    def test_superseded_review_normalizes_both_directions_without_external_dot_coverage(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            bad = {'text': 'REVISE', 'meta': {'scope_paths': ['src/a.py'], 'verdict': 'REVISE'}}
+            good = {'text': 'PASS', 'meta': {'scope_paths': [cwd + '/src/a.py'], 'verdict': 'PASS'}}
+            for left, right in [('src/a.py', cwd + '/src/a.py'),
+                                (cwd + '/src/a.py (已删除/还原)', './src/a.py'),
+                                (cwd + '/src/a.py', cwd), ('src/a.py', '**')]:
+                bad['meta']['scope_paths'] = [left]
+                good['meta']['scope_paths'] = [right]
+                self.assertTrue(team_orchestrator._review_entry_is_superseded(1, bad, [(2, good)], cwd=cwd))
+            bad['meta']['scope_paths'] = [str(Path(cwd).parent / 'external/a.py')]
+            good['meta']['scope_paths'] = ['.']
+            self.assertFalse(team_orchestrator._review_entry_is_superseded(1, bad, [(2, good)], cwd=cwd))
+            self.assertTrue(team_orchestrator._review_entry_is_superseded(1, bad, [(2, good)]))
+            good['meta']['scope_paths'] = ['src/a.py']
+            bad['meta']['scope_paths'] = ['src/a.py', 'src/b.py']
+            self.assertFalse(team_orchestrator._review_entry_is_superseded(1, bad, [(2, good)], cwd=cwd))
+            self.assertFalse(team_orchestrator._review_entry_is_superseded(2, bad, [(1, good)], cwd=cwd))
+
     def test_turn_requests_uncommitted_commit_detector(self) -> None:
         affirmative = (
             '修复后请 git commit 一下',

@@ -2299,13 +2299,10 @@ def _turn_changed_files_since(root_sid, since_seq, *, scope_paths=None, cwd=None
         external = meta.get('external_changed_files') or ()
         for path in (*local, *external):
             if isinstance(path, str) and path:
-                norm_path = path
-                raw_no_del = path.removesuffix(_DELETION_SUFFIX)
-                if cwd and os.path.isabs(raw_no_del):
-                    rel = _relative_path(cwd, raw_no_del)
-                    if rel:
-                        norm_path = rel + (_DELETION_SUFFIX if path.endswith(_DELETION_SUFFIX) else '')
-                if norm_path not in seen:
+                norm_path = (teams.canonicalize_workspace_path(
+                    path, cwd=cwd, preserve_deletion_suffix=True,
+                ) if cwd else path)
+                if norm_path and norm_path not in seen:
                     seen.add(norm_path)
                     collected.append(norm_path)
     if base_ref and cwd:
@@ -2314,7 +2311,10 @@ def _turn_changed_files_since(root_sid, since_seq, *, scope_paths=None, cwd=None
                 seen.add(path)
                 collected.append(path)
     if scope_paths:
-        return _filter_files_by_scope(collected, scope_paths, fallback=fallback)
+        norm_scope_paths = (_normalize_review_rel_paths(
+            scope_paths, cwd=cwd, keep_full_scope=True,
+        ) if cwd else scope_paths)
+        return _filter_files_by_scope(collected, norm_scope_paths, fallback=fallback)
     return collected
 
 
@@ -2639,7 +2639,7 @@ def _receipt_role_flags(entry, role_map):
     return role_id, meta, perm, action_mode, is_reviewer
 
 
-def _write_receipt_files(entry, role_map):
+def _write_receipt_files(entry, role_map, *, cwd=None):
     """Return (is_write, is_prod_write, changed_files) for a ledger receipt."""
     _, meta, perm, action_mode, is_reviewer = _receipt_role_flags(entry, role_map)
     if is_reviewer and perm == 'read_only':
@@ -2652,7 +2652,7 @@ def _write_receipt_files(entry, role_map):
         path for delta in meta.get('commit_deltas') or () if isinstance(delta, dict)
         for path in delta.get('files') or ()
     )
-    filtered_files = _step_changed_files(meta)
+    filtered_files = _step_changed_files(meta, cwd=cwd)
     only_ephemeral_doc_fetch = bool(raw_files) and not filtered_files
     if filtered_files:
         is_prod = not all(_is_low_risk_asset_path(path) for path in filtered_files)
@@ -2662,39 +2662,39 @@ def _write_receipt_files(entry, role_map):
     return False, False, []
 
 
-def _latest_write_receipt_seq(receipt_entries, roles=None):
+def _latest_write_receipt_seq(receipt_entries, roles=None, *, cwd=None):
     role_map = roles or {}
     latest_write_seq = 0
     for idx, entry in enumerate(receipt_entries or (), start=1):
         seq = _receipt_seq(entry, idx)
-        is_write, _, _ = _write_receipt_files(entry, role_map)
+        is_write, _, _ = _write_receipt_files(entry, role_map, cwd=cwd)
         if is_write:
             latest_write_seq = max(latest_write_seq, seq)
     return latest_write_seq
 
 
-def _latest_prod_write_receipt_seq(receipt_entries, roles=None):
+def _latest_prod_write_receipt_seq(receipt_entries, roles=None, *, cwd=None):
     """Return the latest receipt seq that modified non-low-risk (or unknown-scope) files."""
     role_map = roles or {}
     latest_prod_seq = 0
     for idx, entry in enumerate(receipt_entries or (), start=1):
         seq = _receipt_seq(entry, idx)
-        _, is_prod, _ = _write_receipt_files(entry, role_map)
+        _, is_prod, _ = _write_receipt_files(entry, role_map, cwd=cwd)
         if is_prod:
             latest_prod_seq = max(latest_prod_seq, seq)
     return latest_prod_seq
 
 
-def _receipts_have_unresolved_failure_signal(receipt_entries, roles=None, *, precise_receipts=False):
+def _receipts_have_unresolved_failure_signal(receipt_entries, roles=None, *, precise_receipts=False, cwd=None):
     """Ignore failures resolved by a later write, covering review, or passing verification."""
     role_map = roles or {}
     entries_list = list(receipt_entries or ())
-    latest_write_seq = _latest_write_receipt_seq(entries_list, role_map)
-    superseded_reviews = _superseded_review_seqs(entries_list, role_map, latest_write_seq)
+    latest_write_seq = _latest_write_receipt_seq(entries_list, role_map, cwd=cwd)
+    superseded_reviews = _superseded_review_seqs(entries_list, role_map, latest_write_seq, cwd=cwd)
 
     def has_failure(entry):
         if precise_receipts:
-            return final_gate_evidence.extract_receipt_signals([entry], roles=role_map)['has_failure_signal']
+            return final_gate_evidence.extract_receipt_signals([entry], roles=role_map, cwd=cwd)['has_failure_signal']
         return _receipts_have_failure_signal([entry])
 
     indexed = []
@@ -7929,13 +7929,28 @@ def _preserve_warm_session_effort(board, root_sid, role, codex_options, existing
 
 
 def _coordinator_closing_is_all_green(receipts, roles, written_files, *, disqualified=False,
-                                      turn_read_only=False, has_proposal_request=False):
+                                      turn_read_only=False, has_proposal_request=False, cwd=None):
     """Require clean receipts, no exceptions, and independent review for production writes."""
     if disqualified or has_proposal_request or not receipts:
         return False
-    for entry in receipts:
+    superseded = (_superseded_review_seqs(
+        receipts, roles, _latest_write_receipt_seq(receipts, roles, cwd=cwd), cwd=cwd,
+    ) if cwd is not None else set())
+    active_receipts = []
+    for idx, entry in enumerate(receipts, start=1):
         meta = entry.get('meta') or {}
         status, _ = _step_status_and_progress(entry.get('text') or '', meta)
+        # Supersession closes a review finding, never cancellation or execution errors.
+        if _receipt_seq(entry, idx) in superseded and not (
+            meta.get('worker_error') or meta.get('canceled_by_coordinator')
+            or meta.get('merge_conflicts') or meta.get('redundant_ops_retry_blocked')
+            or meta.get('self_review_blocked')
+            or str(meta.get('step_status') or '').lower() in {'canceled', 'cancelled', 'waiting'}
+            or status == 'waiting' or not (entry.get('text') or '').strip()
+            or str(meta.get('action_mode') or '').lower() in {'plan', 'escalate'}
+        ):
+            continue
+        active_receipts.append(entry)
         if (str(meta.get('step_status') or '').lower() in {'canceled', 'cancelled'}
                 or status in {'failed', 'blocked', 'waiting'}
                 or meta.get('worker_error') or not (entry.get('text') or '').strip()
@@ -7950,12 +7965,12 @@ def _coordinator_closing_is_all_green(receipts, roles, written_files, *, disqual
                 or meta.get('review_gate') or receipt_role.get('review_gate')):
             if str(meta.get('verdict') or '').upper() != 'PASS':
                 return False
-    if _receipts_have_failure_signal(receipts):
+    if _receipts_have_failure_signal(active_receipts):
         return False
     if not written_files:
-        return bool(turn_read_only or _receipts_have_clean_independent_review(receipts, roles))
+        return bool(turn_read_only or _receipts_have_clean_independent_review(receipts, roles, cwd=cwd))
     return (all(_is_low_risk_asset_path(path) for path in written_files)
-            or _receipts_have_clean_independent_review(receipts, roles))
+            or _receipts_have_clean_independent_review(receipts, roles, cwd=cwd))
 
 
 @runtime_bridge.controlled_step
@@ -10408,28 +10423,27 @@ def _review_entry_is_clean(entry):
     return True
 
 
-def _review_entry_scope(entry):
+def _review_entry_scope(entry, *, cwd=None):
     meta = entry.get('meta') or {}
-    paths = teams.normalize_delegate_scope(meta.get('scope_paths'))
-    scopes = teams.normalize_delegate_scope([path.removesuffix(_DELETION_SUFFIX) for path in paths])
+    scopes = _normalize_review_rel_paths(meta.get('scope_paths'), cwd=cwd, keep_full_scope=True)
     return scopes, teams.normalize_delegate_slice(meta.get('slice_label'))
 
 
-def _review_entry_is_superseded(target_seq, target_entry, recent_reviews):
+def _review_entry_is_superseded(target_seq, target_entry, recent_reviews, *, cwd=None):
     """A later independent review must cover the full scope of this finding."""
     if _review_entry_is_clean(target_entry):
         return False
-    scopes, slice_label = _review_entry_scope(target_entry)
+    scopes, slice_label = _review_entry_scope(target_entry, cwd=cwd)
     later_clean = [
-        _review_entry_scope(entry) for seq, entry in recent_reviews
+        _review_entry_scope(entry, cwd=cwd) for seq, entry in recent_reviews
         if seq > target_seq and _review_entry_is_clean(entry)
     ]
     if any(not later_scopes and not later_slice for later_scopes, later_slice in later_clean):
         return True
     if scopes:
         reviewed_paths = {path for later_scopes, _ in later_clean for path in later_scopes}
-        return all(any(
-            path == '.' or target == path or target.startswith(path + '/') for path in reviewed_paths
+        return all(_path_covered_by_scopes(
+            target, reviewed_paths, allow_dot_for_external=cwd is None,
         ) for target in scopes)
     return bool(slice_label and any(
         not later_scopes and later_slice == slice_label for later_scopes, later_slice in later_clean
@@ -10446,39 +10460,39 @@ def _recent_independent_reviews(receipt_entries, role_map, latest_write_seq):
     return reviews
 
 
-def _superseded_review_seqs(receipt_entries, role_map, latest_write_seq):
+def _superseded_review_seqs(receipt_entries, role_map, latest_write_seq, *, cwd=None):
     reviews = _recent_independent_reviews(receipt_entries, role_map, latest_write_seq)
     return {
         seq for seq, entry in reviews if not (entry.get('meta') or {}).get('worker_error')
-        and _review_entry_is_superseded(seq, entry, reviews)
+        and _review_entry_is_superseded(seq, entry, reviews, cwd=cwd)
     }
 
 
-def _reviews_clean(recent_reviews):
+def _reviews_clean(recent_reviews, *, cwd=None):
     return any(_review_entry_is_clean(entry) for _, entry in recent_reviews) and all(
-        _review_entry_is_clean(entry) or _review_entry_is_superseded(seq, entry, recent_reviews)
+        _review_entry_is_clean(entry) or _review_entry_is_superseded(seq, entry, recent_reviews, cwd=cwd)
         for seq, entry in recent_reviews
     )
 
 
-def _receipts_have_clean_independent_review(receipt_entries, roles):
+def _receipts_have_clean_independent_review(receipt_entries, roles, *, cwd=None):
     """Require a clean review covering findings since the latest write (or post-PASS low-risk tweaks)."""
     role_map = roles or {}
     entries_list = list(receipt_entries or ())
-    latest_write_seq = _latest_write_receipt_seq(entries_list, role_map)
+    latest_write_seq = _latest_write_receipt_seq(entries_list, role_map, cwd=cwd)
     recent_reviews = _recent_independent_reviews(entries_list, role_map, latest_write_seq)
-    if _reviews_clean(recent_reviews):
+    if _reviews_clean(recent_reviews, cwd=cwd):
         return True
     if latest_write_seq <= 0:
         return False
-    latest_prod_write_seq = _latest_prod_write_receipt_seq(entries_list, role_map)
+    latest_prod_write_seq = _latest_prod_write_receipt_seq(entries_list, role_map, cwd=cwd)
     if latest_prod_write_seq >= latest_write_seq:
         return False
     first_write_seq = 0
     post_prod_files = []
     for idx, entry in enumerate(entries_list, start=1):
         seq = _receipt_seq(entry, idx)
-        is_write, is_prod, files = _write_receipt_files(entry, role_map)
+        is_write, is_prod, files = _write_receipt_files(entry, role_map, cwd=cwd)
         if not is_write:
             continue
         if first_write_seq == 0:
@@ -10491,9 +10505,9 @@ def _receipts_have_clean_independent_review(receipt_entries, roles):
         return False
     min_review_seq = latest_prod_write_seq if latest_prod_write_seq > 0 else first_write_seq
     prod_reviews = _recent_independent_reviews(entries_list, role_map, min_review_seq)
-    if not _reviews_clean(prod_reviews):
+    if not _reviews_clean(prod_reviews, cwd=cwd):
         return False
-    if _receipts_have_unresolved_failure_signal(entries_list, role_map):
+    if _receipts_have_unresolved_failure_signal(entries_list, role_map, cwd=cwd):
         return False
     return _receipts_have_passing_verification(
         entries_list, changed_files=post_prod_files, after_seq=latest_write_seq,
@@ -10519,11 +10533,11 @@ def _entry_model_and_host(entry, roles) -> tuple[str, str]:
     return model, host
 
 
-def _receipts_have_clean_heterogeneous_review(receipt_entries, roles) -> bool:
+def _receipts_have_clean_heterogeneous_review(receipt_entries, roles, *, cwd=None) -> bool:
     """Return True when every production write file is covered by a cross-family clean independent review."""
     role_map = roles or {}
     entries_list = list(receipt_entries or ())
-    if not _receipts_have_clean_independent_review(entries_list, role_map):
+    if not _receipts_have_clean_independent_review(entries_list, role_map, cwd=cwd):
         return False
     hetero_fn = getattr(team_policy, 'is_heterogeneous_pair', None)
     if not callable(hetero_fn):
@@ -10532,7 +10546,7 @@ def _receipts_have_clean_heterogeneous_review(receipt_entries, roles) -> bool:
     latest_prod_write_seq = 0
     for idx, entry in enumerate(entries_list, start=1):
         seq = _receipt_seq(entry, idx)
-        is_write, is_prod, files = _write_receipt_files(entry, role_map)
+        is_write, is_prod, files = _write_receipt_files(entry, role_map, cwd=cwd)
         if is_write and is_prod:
             latest_prod_write_seq = max(latest_prod_write_seq, seq)
             w_rid = str(entry.get('role_id') or '').strip()
@@ -10554,7 +10568,7 @@ def _receipts_have_clean_heterogeneous_review(receipt_entries, roles) -> bool:
         r_rid = str(r_entry.get('role_id') or '').strip()
         r_base = teams.base_role_id(r_rid)
         r_model, r_host = _entry_model_and_host(r_entry, role_map)
-        r_scopes, _ = _review_entry_scope(r_entry)
+        r_scopes, _ = _review_entry_scope(r_entry, cwd=cwd)
         clean_reviews.append((r_rid, r_base, r_model, r_host, r_scopes))
     if not clean_reviews:
         return False
@@ -10562,10 +10576,7 @@ def _receipts_have_clean_heterogeneous_review(receipt_entries, roles) -> bool:
     def _scope_covers(scopes, target_path):
         if not scopes:
             return True
-        return any(
-            path == '.' or target_path == path or target_path.startswith(path + '/')
-            for path in scopes
-        )
+        return _path_covered_by_scopes(target_path, scopes, allow_dot_for_external=cwd is None)
 
     for w_rid, w_base, w_model, w_host, prod_files in prod_writes:
         matching_reviews = [
@@ -10788,16 +10799,92 @@ def _closing_deterministic_issue(draft, *, review_history=None, worktree_deploy_
     return None
 
 
-def _delivery_has_current_clean_review(receipts, roles, review_history, current_tree, production_files):
-    if not _receipts_have_clean_independent_review(receipts, roles) or not current_tree:
+def _rebase_cow_slice_result_to_workspace(res, gate_cwd, *, slice_scope=None, sibling_scopes=None):
+    """Reattribute parent-workspace observations after an isolated write wave settles."""
+    if not gate_cwd:
+        return res
+    meta = res.setdefault('reply_meta', {})
+    own = _normalize_review_rel_paths(slice_scope, cwd=gate_cwd, keep_full_scope=True)
+    siblings = [
+        scope for raw in sibling_scopes or ()
+        if teams.is_narrow_scope(scope := _normalize_review_rel_paths(raw, cwd=gate_cwd, keep_full_scope=True))
+    ]
+
+    def keep(path):
+        clean = path.removesuffix(_DELETION_SUFFIX)
+        return (not own or _path_covered_by_scopes(clean, own)
+                or not any(_path_covered_by_scopes(clean, scope) for scope in siblings))
+
+    def canonical(paths):
+        return teams.canonicalize_workspace_paths(
+            paths, cwd=gate_cwd, preserve_deletion_suffix=True,
+        )
+
+    external = canonical([*(res.get('external_changed_files') or ()),
+                          *(meta.get('external_changed_files') or ())])
+    restored = [path for path in external if not os.path.isabs(path) and keep(path)]
+    external = [path for path in external if os.path.isabs(path)]
+    for key in ('changed_files', 'scoped_changed_files'):
+        values = [*(res.get(key) or ()), *(meta.get(key) or ())]
+        if key in res or key in meta or key == 'changed_files' or restored:
+            rebased = list(dict.fromkeys([*(path for path in canonical(values) if keep(path)), *restored]))
+            res[key] = rebased
+            meta[key] = rebased
+    res['external_changed_files'] = external
+    meta['external_changed_files'] = external
+    deltas = meta.get('commit_deltas') or res.get('commit_deltas') or ()
+    rebased_deltas = []
+    for delta in deltas:
+        if not isinstance(delta, dict):
+            rebased_deltas.append(delta)
+            continue
+        delta = dict(delta)
+        worktree = delta.get('worktree')
+        if worktree and teams.canonicalize_workspace_path(worktree, cwd=gate_cwd, keep_full_scope=True) == '.':
+            delta['worktree'] = None
+            delta['files'] = [path for path in canonical([
+                os.path.join(worktree, path) for path in delta.get('files') or ()
+            ]) if keep(path)]
+        elif not worktree:
+            delta['files'] = [path for path in canonical(delta.get('files')) if keep(path)]
+        rebased_deltas.append(delta)
+    if deltas:
+        res['commit_deltas'] = rebased_deltas
+        meta['commit_deltas'] = rebased_deltas
+    return res
+
+
+def _path_covered_by_scopes(target_path, scopes, *, allow_dot_for_external=False):
+    """A full workspace scope cannot certify a different repository."""
+    return any(
+        target_path == scope or target_path.startswith(scope.rstrip('/') + '/')
+        or (scope == '.' and (allow_dot_for_external or not os.path.isabs(target_path)))
+        for scope in scopes
+    )
+
+
+def _delivery_has_current_clean_review(
+    receipts, roles, review_history, current_tree, production_files, *, cwd=None,
+):
+    if not _receipts_have_clean_independent_review(receipts, roles, cwd=cwd) or not current_tree:
         return False
     covered = set()
     for entry in (review_history or {}).values():
         if (isinstance(entry, dict) and entry.get('verdict') in {'PASS', 'CLEAN'}
                 and entry.get('verified_tree_sha') == current_tree):
-            covered.update(entry.get('reviewed_files') or ())
-    return all(any(scope == '.' or path == scope or path.startswith(scope.rstrip('/') + '/')
-                   for scope in covered) for path in production_files)
+            covered.update(_normalize_review_rel_paths(
+                entry.get('reviewed_files'), cwd=cwd, keep_full_scope=True,
+            ))
+    files = _normalize_review_rel_paths(production_files, cwd=cwd)
+    # A root-only production scope is unknown/full, not an empty set of edits.
+    full_files = _normalize_review_rel_paths(production_files, cwd=cwd, keep_full_scope=True)
+    if '.' in full_files and '.' not in covered:
+        return False
+    if not files and production_files:
+        return '.' in covered
+    return all(_path_covered_by_scopes(
+        path, covered, allow_dot_for_external=cwd is None,
+    ) for path in files)
 
 
 def _record_deterministic_gate_rejection(board, root_sid, result, reason, round_number):
@@ -10833,10 +10920,10 @@ def _audit_closing_reply(
     cutoff = max((entry['seq'] for entry in entries if _is_gate_receipt_boundary(entry)), default=0)
     roles = {member['id']: member for member in teams.active_roles(team_cfg)}
 
-    closing_files = _step_changed_files(result)
+    closing_files = _step_changed_files(result, cwd=cwd)
     current_replies = [entry for entry in entries if entry['entry_kind'] == 'role_reply']
     attributed_changed_files = list(dict.fromkeys([
-        *closing_files, *(path for entry in current_replies for path in _step_changed_files(entry['meta'])),
+        *closing_files, *(path for entry in current_replies for path in _step_changed_files(entry['meta'], cwd=cwd)),
     ]))
     current_head = _git_head_sha(cwd)
     turn_committed = bool(
@@ -10880,7 +10967,7 @@ def _audit_closing_reply(
         meta = entry['meta']
         if meta.get('delegated_to') or meta.get('imported_baseline') or meta.get('is_mid_turn_reply'):
             return False
-        if _step_changed_files(meta) or meta.get('commit_deltas') or meta.get('worker_error'):
+        if _step_changed_files(meta, cwd=cwd) or meta.get('commit_deltas') or meta.get('worker_error'):
             return True
         if meta.get('is_coordinator') is not None:
             return not meta['is_coordinator'] or meta.get('step_status') in {'failed', 'blocked'}
@@ -10905,9 +10992,9 @@ def _audit_closing_reply(
 
     receipt_entries = [entry for entry in current_replies if entry['seq'] > cutoff and is_execution_receipt(entry)]
     receipts = [
-        *(_gate_receipt(entry, roles.get(entry['role_id']), phase=history_phase)
+        *(_gate_receipt(entry, roles.get(entry['role_id']), phase=history_phase, cwd=cwd)
           for entry in history if is_execution_receipt(entry)),
-        *(_gate_receipt(entry, roles.get(entry['role_id'])) for entry in receipt_entries),
+        *(_gate_receipt(entry, roles.get(entry['role_id']), cwd=cwd) for entry in receipt_entries),
     ]
     latest_write_seq = max((
         row['seq'] for row in receipts if row['meta'].get('commit_deltas')
@@ -10920,7 +11007,7 @@ def _audit_closing_reply(
             or result.get('commit_deltas') or (turn_committed and not has_attributed_commit)):
         # The draft's own edits have no persisted receipt yet.
         latest_write_seq = max((entry['seq'] for entry in ledger), default=start_seq) + 1
-    signals = final_gate_evidence.extract_receipt_signals(receipts, latest_write_seq=latest_write_seq, roles=roles)
+    signals = final_gate_evidence.extract_receipt_signals(receipts, latest_write_seq=latest_write_seq, roles=roles, cwd=cwd)
     unresolved_failure_seqs = signals.get('unresolved_failure_seqs', ())
     mid_turn_inputs = [
         goal_anchor.clean_goal_text(entry['text']) for entry in entries
@@ -10979,14 +11066,14 @@ def _audit_closing_reply(
             (str((entry.get('meta') or {}).get('verdict') or '').upper()
              in {'REVISE', 'CHANGES_REQUESTED', 'BLOCKED', 'FAIL', 'REJECT'}
              or teams.parse_verdict(entry.get('text') or '', default=None)[0] == 'REVISE')
-            and not _review_entry_is_superseded(seq, entry, reviews)
+            and not _review_entry_is_superseded(seq, entry, reviews, cwd=cwd)
             for seq, entry in reviews
         ):
             deterministic_issue = '存在未闭合审查打回，须完成集中独立复审后再交付。'
     if not deterministic_issue and _DELIVERY_TAG_RE.search(draft):
         production_files = [path for path in attributed_changed_files if not _is_low_risk_asset_path(path)]
         if production_files and not _delivery_has_current_clean_review(
-                receipt_entries, roles, team_state.get('recent_review_history'), current_tree, production_files):
+                receipt_entries, roles, team_state.get('recent_review_history'), current_tree, production_files, cwd=cwd):
             deterministic_issue = '交付合回或部署前，须补齐覆盖当前代码树的 CLEAN/PASS 集中独立审查。'
     if deterministic_issue:
         return _record_deterministic_gate_rejection(board, root_sid, result, deterministic_issue, round_number)
@@ -11184,7 +11271,7 @@ def _audit_closing_reply(
     return audit_meta
 
 
-def _gate_receipt(entry, role=None, *, phase='current_turn'):
+def _gate_receipt(entry, role=None, *, phase='current_turn', cwd=None):
     meta = entry.get('meta') or {}
     receipt_meta = {key: meta[key] for key in (
         'action_mode', 'permission_mode', 'review_gate', 'worker_error', 'verdict', 'step_status',
@@ -11193,11 +11280,15 @@ def _gate_receipt(entry, role=None, *, phase='current_turn'):
     for key in ('permission_mode', 'review_gate'):
         if key not in receipt_meta and key in (role or {}):
             receipt_meta[key] = role[key]
+    if cwd is not None and 'scope_paths' in receipt_meta:
+        receipt_meta['scope_paths'] = _normalize_review_rel_paths(
+            receipt_meta['scope_paths'], cwd=cwd, keep_full_scope=True,
+        )
     receipt = {
         'role': entry['role_id'],
         'seq': entry['seq'],
         'reply': entry['text'],
-        'changed_files': _step_changed_files(meta),
+        'changed_files': _step_changed_files(meta, cwd=cwd),
         'phase': phase,
         'meta': receipt_meta,
     }
@@ -13121,10 +13212,10 @@ def _maybe_schedule_async_code_review(
         return prev_sig
     try:
         receipt_entries = _turn_receipt_entries(root_sid, turn_start_seq, current_role['id'])
-        closing_files = _step_changed_files(closing_result)
+        closing_files = _step_changed_files(closing_result, cwd=cwd)
         changed_files = list(closing_files)
         for entry in receipt_entries:
-            changed_files.extend(_step_changed_files(entry.get('meta') or {}))
+            changed_files.extend(_step_changed_files(entry.get('meta') or {}, cwd=cwd))
         attributed_changed_files = list(dict.fromkeys(changed_files))
         real_files = team_policy.real_code_files_for_async_review(attributed_changed_files)
         if not real_files:
@@ -13134,7 +13225,7 @@ def _maybe_schedule_async_code_review(
         writer_models = []
         for idx, entry in enumerate(receipt_entries, start=1):
             meta = entry.get('meta') or {}
-            step_real = team_policy.real_code_files_for_async_review(_step_changed_files(meta))
+            step_real = team_policy.real_code_files_for_async_review(_step_changed_files(meta, cwd=cwd))
             if not step_real:
                 continue
             latest_code_write_seq = max(latest_code_write_seq, _receipt_seq(entry, idx))
@@ -13150,7 +13241,7 @@ def _maybe_schedule_async_code_review(
             host = rmeta.get('aiden_gemini_origin_host') or rmeta.get('host') or current_role.get('host') or ''
             if model or host:
                 writer_models.append((model, host))
-        has_failure_signal = _receipts_have_unresolved_failure_signal(receipt_entries, roles_by_id)
+        has_failure_signal = _receipts_have_unresolved_failure_signal(receipt_entries, roles_by_id, cwd=cwd)
         tests_passed = (not has_failure_signal) and _receipts_have_passing_verification(
             receipt_entries,
             changed_files=real_files,
@@ -13159,7 +13250,7 @@ def _maybe_schedule_async_code_review(
         if not tests_passed and not has_failure_signal and closing_real:
             cleaned_closing = _BENIGN_FAILURE_PHRASE_RE.sub(' ', str((closing_result or {}).get('clean_reply') or ''))
             tests_passed = bool(_PASSING_VERIFICATION_RE.search(cleaned_closing))
-        sync_review_already_ran = _receipts_have_clean_independent_review(receipt_entries, roles_by_id)
+        sync_review_already_ran = _receipts_have_clean_independent_review(receipt_entries, roles_by_id, cwd=cwd)
         snapshot = async_code_review.capture_diff_snapshot(
             cwd,
             changed_files=attributed_changed_files,
@@ -13501,7 +13592,7 @@ def _run_dynamic_flow(
                 meta = result.get('reply_meta') or {}
                 status, _ = _step_status_and_progress(result.get('raw_reply') or result.get('clean_reply') or '', meta)
                 step_mode = teams.normalize_action_mode(meta.get('action_mode') or step_role.get('action_mode'))
-                changed_files = _step_changed_files(result)
+                changed_files = _step_changed_files(result, cwd=gate_cwd)
                 real_files = team_policy.real_code_files_for_async_review(changed_files)
                 local_changed = any(not _external_path(gate_cwd, path) for path in real_files)
                 if step_mode not in {'research', 'review'} and local_changed:
@@ -13630,7 +13721,7 @@ def _run_dynamic_flow(
     def track_step_writer(role, result):
         meta = result['reply_meta']
         track_writer(
-            role['id'], meta['permission_mode'], _step_changed_files(result, scoped=True),
+            role['id'], meta['permission_mode'], _step_changed_files(result, scoped=True, cwd=gate_cwd),
             meta.get('tracked_doc_fetch_paths') or (),
         )
 
@@ -13655,7 +13746,7 @@ def _run_dynamic_flow(
                 changed = _exclude_scope_files(meta.get('changed_files') or [], sibling_scopes)
             track_writer(
                 entry['role_id'], meta.get('permission_mode'),
-                _step_changed_files(dict(meta, scoped_changed_files=changed), scoped=True),
+                _step_changed_files(dict(meta, scoped_changed_files=changed), scoped=True, cwd=gate_cwd),
                 meta.get('tracked_doc_fetch_paths') or (),
             )
 
@@ -14964,14 +15055,22 @@ def _run_dynamic_flow(
             completed_wave = last_wave_steps
             last_wave_steps = []
             receipt_entries = _turn_receipt_entries(root_sid, turn_start_seq, current_role['id'])
-            already_reviewed_clean = _receipts_have_clean_independent_review(receipt_entries, roles_by_id)
+            already_reviewed_clean = _receipts_have_clean_independent_review(receipt_entries, roles_by_id, cwd=gate_cwd)
             explicit_review_fn = getattr(team_policy, 'user_explicitly_requested_code_review', None)
             explicit_review_requested = bool(
                 callable(explicit_review_fn) and explicit_review_fn(turn_user_text or '')
             )
             wave_payload = _build_auto_chain_wave_payload(completed_wave)
-            wave_files = list(dict.fromkeys([*turn_written_files,
-                *(path for step in wave_payload for path in (step['changed_files'] or step['scope_paths']))]))
+            for step in wave_payload:
+                step['changed_files'] = teams.canonicalize_workspace_paths(
+                    step['changed_files'], cwd=gate_cwd, preserve_deletion_suffix=True,
+                )
+                step['scope_paths'] = _normalize_review_rel_paths(
+                    step['scope_paths'], cwd=gate_cwd, keep_full_scope=True,
+                )
+            wave_files = teams.canonicalize_workspace_paths([*turn_written_files,
+                *(path for step in wave_payload for path in (step['changed_files'] or step['scope_paths']))],
+                cwd=gate_cwd, preserve_deletion_suffix=True)
             production_files = [path for path in wave_files if not _is_low_risk_asset_path(path)]
             immediate_review = bool(
                 explicit_review_requested or len(production_files) >= 5
@@ -16299,6 +16398,13 @@ def _run_dynamic_flow(
                                 meta['scoped_changed_files'] = sorted(
                                     set(meta['scoped_changed_files']) | set(slice_files[_idx])
                                 )
+                        if integration['ok']:
+                            _rebase_cow_slice_result_to_workspace(
+                                _res, gate_cwd,
+                                slice_scope=batch_slot_infos[_idx].get('scope_paths'),
+                                sibling_scopes=[info.get('scope_paths') for i, info in enumerate(batch_slot_infos)
+                                                if i != _idx],
+                            )
                         elif not integration['ok']:
                             meta['step_status'] = 'blocked'
                             meta['error'] = '并行子副本合龙冲突，主工作区未落盘'
@@ -16519,7 +16625,7 @@ def _run_dynamic_flow(
         )
         all_green_closing = _coordinator_closing_is_all_green(
             _turn_receipt_entries(root_sid, turn_start_seq, current_role['id']), roles_by_id, turn_written_files,
-            turn_read_only=bool(initial_state.get('turn_read_only')),
+            turn_read_only=bool(initial_state.get('turn_read_only')), cwd=gate_cwd,
             has_proposal_request=proposal_review.has_proposal_request_signal(proposal_user_text),
             disqualified=bool(closing_disqualified or gate_rejects or unanswered_followups
                               or proposal_review_rejects or delegation_parse_rejects

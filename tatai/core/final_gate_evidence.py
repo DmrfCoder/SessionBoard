@@ -1,4 +1,5 @@
 """Extract structured execution facts for the closing review."""
+import os
 import re
 from collections.abc import Mapping
 
@@ -24,7 +25,7 @@ _VERIFICATION_ACTIONS = {'ops', 'verify', 'test', 'qa'}
 _READ_ONLY_ACTIONS = {'review', 'research', 'plan'}
 
 
-def _objective_steps(receipts, roles):
+def _objective_steps(receipts, roles, *, cwd=None):
     for index, receipt in enumerate(receipts or (), 1):
         if not isinstance(receipt, Mapping):
             continue
@@ -57,15 +58,25 @@ def _objective_steps(receipts, roles):
         files = teams.normalize_delegate_scope([
             *(fields.get('changed_files') or fields.get('scoped_changed_files') or ()),
             *(fields.get('external_changed_files') or ()),
-            *(path for delta in commits for path in delta.get('files') or ()),
+            *(os.path.join(delta['worktree'], path) if cwd is not None and delta.get('worktree') else path
+              for delta in commits for path in delta.get('files') or ()),
         ])
+        scopes = teams.normalize_delegate_scope(fields.get('scope_paths'))
+        if cwd is not None:
+            files = teams.canonicalize_workspace_paths(files, cwd=cwd)
+            scopes = teams.canonicalize_workspace_paths(
+                scopes, cwd=cwd, keep_full_scope=True,
+            )
+        changed_files = [path.removesuffix(' (已删除/还原)') for path in files]
+        if cwd is not None:
+            changed_files = list(dict.fromkeys(changed_files))
         yield {
             'seq': receipt['seq'] if type(receipt.get('seq')) is int else index,
             'role': role, 'action_mode': 'review' if review else action,
             'independent_review': review and permission not in {'write', 'standard'},
             'slice_label': fields.get('slice_label') or '',
-            'scope_paths': teams.normalize_delegate_scope(fields.get('scope_paths')),
-            'changed_files': [path.removesuffix(' (已删除/还原)') for path in files],
+            'scope_paths': scopes,
+            'changed_files': changed_files,
             'committed': bool(commits or fields.get('committed')),
             'tree_sha': fields.get('tree_sha') or fields.get('verified_tree_sha') or fields.get('code_version') or '',
             'step_status': status, 'verdict': verdict.upper(), 'reply': body,
@@ -175,9 +186,9 @@ def _current_steps(steps, writes, latest_write_seq):
     return [step for step in current if not step['tree_sha'] or step['tree_sha'] == tree]
 
 
-def summarize_objective_steps(receipts, *, latest_write_seq=0, roles=None) -> tuple[list[dict], list[int]]:
+def summarize_objective_steps(receipts, *, latest_write_seq=0, roles=None, cwd=None) -> tuple[list[dict], list[int]]:
     """Return ordered execution facts and failures without a matching applicable recovery."""
-    steps = sorted(_objective_steps(receipts, roles), key=lambda step: step['seq'])
+    steps = sorted(_objective_steps(receipts, roles, cwd=cwd), key=lambda step: step['seq'])
     writes = _code_writes(steps)
     current = _current_steps(steps, writes, latest_write_seq)
     unresolved = [
@@ -190,8 +201,8 @@ def summarize_objective_steps(receipts, *, latest_write_seq=0, roles=None) -> tu
     return steps, unresolved
 
 
-def extract_receipt_signals(receipts, *, latest_write_seq=0, roles=None) -> dict:
-    steps, unresolved = summarize_objective_steps(receipts, latest_write_seq=latest_write_seq, roles=roles)
+def extract_receipt_signals(receipts, *, latest_write_seq=0, roles=None, cwd=None) -> dict:
+    steps, unresolved = summarize_objective_steps(receipts, latest_write_seq=latest_write_seq, roles=roles, cwd=cwd)
     writes = _code_writes(steps)
     boundary = max(latest_write_seq, writes[-1]['seq'] if writes else 0)
     current = _current_steps(steps, writes, latest_write_seq)
