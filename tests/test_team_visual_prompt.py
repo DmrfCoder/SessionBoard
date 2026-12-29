@@ -253,13 +253,14 @@ class TeamVisualPromptTests(unittest.TestCase):
                                            prior_review_findings=prior, user_input=False)
             self.assertNotIn('上轮审查发现：', prompt)
 
-    def test_prior_hot_sessions_upgrade_to_v6_once_then_return_to_zero(self):
-        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '6')
+    def test_prior_hot_sessions_upgrade_to_v7_once_then_return_to_zero(self):
+        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '7')
         for old_version, role_id, rule, options in (
-            (version, role_id, rule, options) for version in ('3', '4', '5')
+            (version, role_id, rule, options) for version in ('3', '4', '5', '6')
             for role_id, rule, options in (
                 ('3-1', teams._COMPACT_DESIGN_CONFIRM_RULE, dict(is_coordinator=True)),
                 ('3-1', teams._COMPACT_COORD_GOVERNANCE_RULE, dict(is_coordinator=True)),
+                ('3-1', teams._COMPACT_PROPOSAL_SELF_CHECK_RULE, dict(is_coordinator=True)),
                 ('2-2', teams._COMPACT_FRONTLINE_BOUNDARY_RULE, dict(is_coordinator=True)),
                 ('2-1', teams._COMPACT_WORKER_VERIFY_LOG_RULE, dict(action_mode='code', user_input=False)))
         ):

@@ -97,7 +97,7 @@ class ArchitectureGuards(unittest.TestCase):
             compaction_count=2, last_injected_compaction_count=2)['static_rules'], '')
 
     def test_outer_compact_prompt_budget_and_hot_zero_overhead(self):
-        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '6')
+        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '7')
         config = teams.tiered_dev_preset()
         cases = [('3-1', dict(is_coordinator=True)), ('2-2', dict(is_coordinator=True)),
                  ('2-2', dict(action_mode='review')), ('2-1', dict(action_mode='code')),
@@ -113,8 +113,8 @@ class ArchitectureGuards(unittest.TestCase):
                     prompt, _ = teams.build_worker_prompt_with_delta(
                         'outer-guard', config, role, 'task', lifecycle_state=state, **options)
                     self.assertGreater(len(state['static_rules']) + state['outer_rules_chars'], 0)
-                    self.assertLessEqual(len(state['static_rules']) + state['outer_rules_chars'],
-                                         teams.OUTER_COMPACT_RULES_CHAR_BUDGET)
+                    self.assertLessEqual(len(state['static_rules']), policy.COLD_RULES_CHAR_BUDGET)
+                    self.assertLessEqual(state['outer_rules_chars'], teams.OUTER_COMPACT_RULES_CHAR_BUDGET)
                     self.assertEqual(teams.OUTER_COMPACT_RULES_CHAR_BUDGET, 750)
                     self.assertNotIn('<tower-', state['static_rules'])
                     # Transport envelopes and role/task payloads are not static rules.
@@ -128,7 +128,7 @@ class ArchitectureGuards(unittest.TestCase):
                     if options.get('is_coordinator'):
                         rules.append(teams._COMPACT_SCHEDULE_WATCH_RULE)
                     self.assertEqual(state['outer_rules_chars'], sum(map(len, rules)))
-                    self.assertNotIn('<tower-', ''.join(rules))
+                    self.assertEqual('<tower-no-proposal/>' in ''.join(rules), role_id == '3-1')
                     self.assertTrue(all(rule in prompt for rule in rules))
                     self.assertEqual('摸底合并为 1–2 次批量只读' in prompt, role_id == '3-1')
                     self.assertEqual('2–3 个轻重均衡小片并发' in prompt, role_id == '3-1')

@@ -32,24 +32,6 @@ _PROPOSAL_REQUEST = re.compile(
     r'方案|规划|架构设计|第一性原理|根治|机制改造|(?:闭环|系统性)(?:地|的)?(?:解决|修复|治理)'
     r'|\b(?:proposal|redesign|architecture plan|systemic fix)\b', re.I,
 )
-_PROPOSAL_SECTION = re.compile(
-    r'改造方向|(?:改造|治理|实施|修复|闭环|技术|优化)方案|(?:优化|闭环|目标|通用)架构'
-    r'|落地建议|分阶段|推进确认|(?:^|[、.)）\s])方案(?:[：:]|\s*$)'
-    r'|\b(?:proposal|redesign|implementation plan)\b', re.I | re.M,
-)
-_STRUCTURE_LINE = re.compile(
-    r'^\s*(?:#{1,6}\s+|[-*+]\s+|[\d一二三四五六七八九十]+[.、)）]\s*|\*\*[^*\n]+\*\*)', re.M,
-)
-_PROPOSAL_ACTIONS = re.compile(
-    r'治本动作|改造项|最小(?:完备)?改动|落地方向|下一批优化'
-    r'|收紧(?:后的)?\s*(?:[\d一二三四五六七八九十]+\s*项\s*)?方案', re.I,
-)
-_PROPOSAL_CONFIRMATION = re.compile(
-    r'确认后(?:我)?(?:再)?(?:落地|实施|推进)|回我[“「\s]*落地|你确认后|拍板即可', re.I,
-)
-_ACTION_LINE = re.compile(
-    r'^\s*(?:#{1,6}\s+)?(?:\*\*)?(?:[-*+]\s+|[\d一二三四五六七八九十]+[.、)）]\s*)', re.M,
-)
 _SMALL_FIX = re.compile(
     r'单点(?:小修|缺陷|修复|问题)|(?:只|仅)(?:需|要)?(?:改|修|修复)(?:这一|这|一)处'
     r'|(?:只|仅)(?:需|要)?(?:改|修)(?:一行|文案|样式|单测)|一行(?:小修|修复|改动)'
@@ -58,7 +40,6 @@ _SMALL_FIX = re.compile(
 _SYSTEM_PROPOSAL_REQUEST = re.compile(
     r'第一性原理|闭环|(?:系统性?|架构|机制|流程)(?:级)?(?:改造|优化|重构|方案)|\bsystemic\b', re.I,
 )
-_MIN_UNTAGGED_DRAFT = 300
 _APP_TITLE = 'tower-proposal-review-probe'
 _APP_PREAMBLE = '仅审阅提供的提问、证据及草稿，按指定结构返回裁决。'
 
@@ -113,7 +94,7 @@ def should_review_proposal(
     turn_user_text='', user_goal='', design_confirm_requested=False, has_spec=False,
     has_readonly_research=False, review_cfg=None, round_number=1,
 ) -> tuple[bool, str]:
-    """Route substantial proposals, including natural-language drafts without control tags."""
+    """Default to review unless the architect explicitly declares a non-proposal."""
     if not is_architect:
         return False, 'not_architect'
     if turn_read_only:
@@ -131,25 +112,16 @@ def should_review_proposal(
 
     spec, body = teams.extract_and_strip_spec(draft)
     tagged, confirmation, body = teams.extract_and_strip_design_confirm(body)
+    no_proposal, body = teams.extract_and_strip_no_proposal(body)
     if not (spec or confirmation or body.strip()):
         return False, 'empty_draft'
-    user_request = f'{turn_user_text}\n{user_goal}'
     if _is_small_fix(turn_user_text or user_goal):
         return False, 'small_fix'
     if tagged or spec or design_confirm_requested or has_spec:
         return True, 'structured_proposal'
-    if len(body) < _MIN_UNTAGGED_DRAFT:
-        return False, 'short_reply'
-    # A research receipt by itself never turns the current request into a proposal.
-    proposal_intent = bool(teams.is_planning_or_discussion_prompt(turn_user_text) or _PROPOSAL_REQUEST.search(user_request))
-    if proposal_intent and _PROPOSAL_SECTION.search(body) and len(_STRUCTURE_LINE.findall(body)) >= 2:
-        return True, 'substantive_proposal'
-    # The architect can enter proposal mode while answering a factual/review turn.
-    # Require an action list AND an invitation to implement, not metrics alone.
-    if ((_PROPOSAL_SECTION.search(body) or _PROPOSAL_ACTIONS.search(body))
-            and _PROPOSAL_CONFIRMATION.search(body) and len(_ACTION_LINE.findall(body)) >= 2):
-        return True, 'substantive_proposal'
-    return False, 'no_proposal'
+    if no_proposal:
+        return False, 'no_proposal_declared'
+    return True, 'default_proposal_review'
 
 
 def resolve_proposal_review_target(
@@ -212,6 +184,8 @@ def build_proposal_review_prompt(
     *, turn_user_text, user_goal='', recent_user_turns=(), evidence_excerpts=(), draft='',
 ) -> str:
     """Provide bounded evidence and require directly evidenced premise defects."""
+    _, draft = teams.extract_and_strip_no_proposal(draft)
+    draft = _strip_visual_blocks(draft)
     constraints = _bounded_excerpts(recent_user_turns, total=1500, per_item=600)
     evidence = _bounded_excerpts(evidence_excerpts, total=3500, per_item=3500)
     return '\n\n'.join((
@@ -220,22 +194,28 @@ def build_proposal_review_prompt(
         '严禁仅因仓库文件名、函数/字段名、既有代码路径或配置值未出现在摘要里就判 REJECT。'
         '只有证据或草稿明确表明该内部代码事实未知、未确认或相互矛盾时，才能认定该事实未证实。'
         '只有能引用草稿原句并说明具体后果的三类硬缺陷可判 REJECT，每条给出最小修订建议。\n'
-        '- legacy_frame_patch：用户要求通用、系统性或自动闭环地解决反复出现或结构性故障，'
-        '草稿仅在原有耦合流程上调超时/阈值、加重试/退避、拆错误码或补局部特判，'
-        '留下同一失效机制，且未说明为何无法根治或明确取舍边界。\n'
-        '- unverified_assumption：把未经用户或证据确认的外部前提、业务策略改变、替代渠道/数据源或特例绕行'
-        '当成已成立的实施前提。此项排除架构师引用的仓库内部源码实现事实。\n'
-        '- unproven_root_cause_or_boundary：证据或草稿自承原因未知，草稿仍跳过诊断，将猜测当作已证根因并'
-        '承诺修改校验/兼容逻辑。也包括宣称通用或自动闭环却缺关键成立条件、总预算/终止退出策略或不可达硬边界。\n'
+        '- unverified_assumption：自相矛盾或把未证实前提当已成立：草稿前文自承数据/占比/外部前提未知，'
+        '后文仍将其当已成立前提并计入当期方案或收益预期；或把未确认外部策略/渠道当既定事实。'
+        '此项排除架构师引用的仓库内部源码实现事实。\n'
+        '- legacy_frame_patch：暗中降质凑指标或打补丁掩盖根因：包括硬截断步数/范围/数据上限，'
+        '缺实测占比证据前直接下调核心主推理/分析链路的思考档位，用关键词/正则硬规则替代结构化状态契约；'
+        '或在旧耦合流程上仅靠调超时/阈值、盲重试、局部特判留下同一失效机制，'
+        '且未剥离出当期方案或明示取舍边界。\n'
+        '- unproven_root_cause_or_boundary：跳过诊断猜根因，或宣称通用/自动闭环却缺关键成立条件、'
+        '失败退出/预算上限或不可达硬边界。\n'
+        '非方案文本直接 PASS：纯事实汇报、纯进度同步、纯概念科普、纯确认反问，'
+        '不含任何方案/解法/优化方向/改造建议时直接 PASS。'
         '单点最小直修、纯事实汇报直接 PASS。方案已解耦核心失效机制，区分已确认约束与待确认假设，'
-        '对未证根因先诊断并标明硬边界时应 PASS。排除措辞、篇章结构和一般改进偏好。'
+        '对未证根因先诊断并标明硬边界时应 PASS。'
+        '若方案保留核心主推理深度，仅用轻量前置探路/路由辅助，或已将降档与激进项明确剥离出当期方案与收益预期、'
+        '单列为待观测后决策项，不属暗中降质，应 PASS。排除措辞、篇章结构和一般改进偏好。'
         '鼓励用精简大白话写方案。严禁因草稿省略内部文件路径、函数/字段名、行号或 file:// 链接而判 REJECT。'
         '材料无法直接证明上述硬缺陷时 PASS，不推测用户未表达的约束。',
         *(('近期用户约束\n' + constraints,) if constraints else ()),
         '用户提问\n' + _text(turn_user_text, 1600),
         '用户目标\n' + _text(user_goal, 1600),
         '证据摘要\n' + evidence,
-        '方案草稿\n' + _text(_strip_visual_blocks(draft), 10000),
+        '方案草稿\n' + _text(draft, 10000),
     ))
 
 
