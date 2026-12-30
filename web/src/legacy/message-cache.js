@@ -242,6 +242,16 @@ function prefixSigV2(list){
 }
 
 function mergeMessages(old,data,windowStart=0){
+  if(data.broker_tail_splice===true){
+    if(!Number.isInteger(data.start)||data.window_start!==windowStart||!Array.isArray(data.messages)||!data.messages.length)return null;
+    const localStart=data.start-windowStart;
+    if(localStart<0||localStart>=old.length)return null;
+    const overlapCount=old.length-localStart;
+    // Exclude the mutable streaming tail when there is a stable preceding anchor.
+    const anchorCount=overlapCount>=2?Math.min(3,overlapCount-1,data.messages.length):1;
+    if(prefixSigV2(old.slice(localStart,localStart+anchorCount))!==prefixSigV2(data.messages.slice(0,anchorCount)))return null;
+    return old.slice(0,localStart).concat(data.messages)
+  }
   if(data.window_reset===true)return data.messages||[];
   if(!Number.isInteger(data.start))return data.messages||[];
   if(data.start<0)return null;

@@ -385,11 +385,11 @@ test('fetchOnce rejects cloud miss, expires offline and supports unsubscribe', a
   f.broker.unsubscribe(f.topic);
   assert.equal(f.client.sent.at(-1)[3], F.UNSUBSCRIBE);
   const fetch = f.broker.fetchOnce(f.topic);
-  const rejected = assert.rejects(fetch, /503/);
+  const rejected = assert.rejects(fetch, { brokerStatus: C.BrokerStatus.MISS_TIMEOUT });
   await f.client.onBrokerEnvelope({ type: T.CLIENT_BROKER_SYNC, channelId, topicId: await B.topicIdFor(channelKey, f.topic), latestSeq: 0n, status: 503 });
   await rejected;
   const offline = new BrokerSubscriber({ agentId });
-  await assert.rejects(offline.fetchOnce('board:summary', { timeoutMs: 5 }), /timeout/);
+  await assert.rejects(offline.fetchOnce('board:summary', { timeoutMs: 5 }), { brokerCode: 'timeout' });
   assert.equal(offline.stats().pendingFetches, 0);
 });
 
@@ -538,6 +538,74 @@ test('watchSession releases both old topics and listeners fan out independently'
   off(); await deliver(f, {total_count: 3});
   assert.equal(events.length, 1); assert.equal(removed.length, 0);
   f.broker.close(); assert.equal(f.broker.hasGrant(), false);
+});
+
+test('inactive topics are recycled across more than 35 sessions and old sessions can reopen', async t => {
+  for (const mode of ['watchSession', 'fetchOnce']) {
+    await t.test(mode, async t => {
+      const f = await fixture('board:summary');
+      t.after(() => f.broker.close());
+      for (const topic of ['board:sessions', 'board:approvals']) await f.broker.subscribe(topic);
+      for (const topic of ['board:summary', 'board:sessions', 'board:approvals']) {
+        await deliver({ ...f, topic }, { state: topic });
+      }
+      const open = async (sid, reply) => {
+        const topic = `session:${sid}:messages`, json = { messages: [reply] };
+        let fetched;
+        if (mode === 'watchSession') await f.broker.watchSession(sid);
+        else fetched = f.broker.fetchOnce(topic);
+        await deliver({ ...f, topic }, json);
+        if (fetched) assert.deepEqual(await fetched, json);
+        assert.deepEqual(f.broker.getCachedJson(topic), json);
+        assert.equal(f.broker.isTopicLive(topic), true);
+        assert.ok(f.broker.stats().topics <= C.MAX_BROKER_DEMAND_TOPICS);
+      };
+      for (let i = 0; i < Math.max(36, C.MAX_BROKER_DEMAND_TOPICS + 4); i++) {
+        await open(`recycle-${i}`, `reply-${i}`);
+        if (mode === 'fetchOnce' && i === C.MAX_BROKER_DEMAND_TOPICS - 4) {
+          // A cache hit refreshes LRU order; the next insertion must evict session 1, not 0.
+          assert.deepEqual(await f.broker.fetchOnce('session:recycle-0:messages'), { messages: ['reply-0'] });
+        }
+        if (mode === 'fetchOnce' && i === C.MAX_BROKER_DEMAND_TOPICS - 3) {
+          assert.deepEqual(f.broker.getCachedJson('session:recycle-0:messages'), { messages: ['reply-0'] });
+          assert.equal(f.broker.getCachedJson('session:recycle-1:messages'), undefined);
+        }
+      }
+      assert.equal(f.broker.getCachedJson('session:recycle-1:messages'), undefined);
+      assert.ok(f.broker.stats().resets > 0);
+      assert.equal(f.broker.stats().topics, C.MAX_BROKER_DEMAND_TOPICS);
+      for (const topic of ['board:summary', 'board:sessions', 'board:approvals']) {
+        assert.deepEqual(f.broker.getCachedJson(topic), { state: topic });
+        assert.equal(f.broker.isTopicLive(topic), true);
+      }
+      await open('recycle-1', 'reopened final reply');
+      await open('recycle-new', 'new final reply');
+    });
+  }
+});
+
+test('topic limit still rejects a new subscription when every slot is wanted', async t => {
+  const f = await fixture('board:summary');
+  t.after(() => f.broker.close());
+  for (let i = 1; i < C.MAX_BROKER_DEMAND_TOPICS; i++) await f.broker.subscribe(`session:active-${i}:messages`);
+  assert.equal(f.broker.stats().topics, C.MAX_BROKER_DEMAND_TOPICS);
+  assert.equal(f.broker.stats().subscriptions, C.MAX_BROKER_DEMAND_TOPICS);
+  assert.throws(() => f.broker.subscribe('session:active-overflow:messages'), {
+    name: 'RangeError', message: 'too many broker topics',
+  });
+  assert.equal(f.broker.stats().topics, C.MAX_BROKER_DEMAND_TOPICS);
+  assert.equal(f.broker.stats().resets, 0);
+  await deliver(f, { state: 'still subscribed' });
+  assert.deepEqual(f.broker.getCachedJson(f.topic), { state: 'still subscribed' });
+  const pendingTopic = 'session:active-1:messages';
+  f.broker.unsubscribe(pendingTopic);
+  const fetched = f.broker.fetchOnce(pendingTopic);
+  assert.throws(() => f.broker.subscribe('session:active-overflow:messages'), {
+    name: 'RangeError', message: 'too many broker topics',
+  });
+  await deliver({ ...f, topic: pendingTopic }, { messages: ['pending fetch protected'] });
+  assert.deepEqual(await fetched, { messages: ['pending fetch protected'] });
+  assert.equal(f.broker.stats().resets, 0);
 });
 
 test('sliding message tail trims before append, preserves identities and excludes delta controls', async t => {

@@ -452,10 +452,7 @@ const inflightPrefetches=new Map();
 const completedPrefetchQueues=new Map();
 const CONVERSATION_PREFETCH_LIMIT=32;
 const REMOTE_PREFETCH_LIMIT=8;
-const REMOTE_OTHER_PREFETCH_LIMIT=4;
 const REMOTE_PREFETCH_CONCURRENCY=2;
-const REMOTE_RUNNING_PREFETCH_COOLDOWN_MS=9000;
-const remoteRunningPrefetchedAt=new Map();
 const LOCAL_PREFETCH_CONCURRENCY=3;
 let prefetchEpoch=null,prefetchAgain=false;
 
@@ -497,6 +494,12 @@ function releaseUnreadPrefetchHold(scope,id,stamp,{cached=false}={}){
   if(typeof syncActiveComputerMetrics==='function')syncActiveComputerMetrics();
   if(typeof renderList==='function')renderList();
 }
+function isActivelyRunningTask(task){
+  if(task.needs_input||task.needs_approval||Number(task.pending_approvals)>0||task.awaiting)return false;
+  if(task.team?.enabled)return task.team.status==='running';
+  return task.status==='running'||task.status==='starting'||task.status==='launching';
+}
+
 function applyUnreadPrefetchHolds(items,{scope=activeConversationCacheScope(),authoritative}={}){
   syncUnreadPrefetchHoldScope(scope);
   if(authoritative!==true||(typeof isShareGuest==='function'&&isShareGuest())
@@ -507,7 +510,7 @@ function applyUnreadPrefetchHolds(items,{scope=activeConversationCacheScope(),au
   }
   const eligible=task=>task?.unread&&!task.unread_viewed&&!task.board_archived&&task.is_repo_integrator!==true
     &&task.session_id!==selected&&task.content_stamp
-    &&!(typeof isRunning==='function'?isRunning(task):task.status==='running'||task.status==='starting'||task.status==='launching'||task.team?.status==='running')
+    &&!isActivelyRunningTask(task)&&!(typeof isRunning==='function'&&isRunning(task))
     &&!hasFreshPrefetch(task,messageCache.peek(task.session_id))
     &&releasedUnreadHolds.get(scope+task.session_id)!==task.content_stamp;
   const candidates=items.filter(eligible).sort((a,b)=>prefetchActivity(b)-prefetchActivity(a)).slice(0,UNREAD_PREFETCH_HOLD_MAX_TASKS);
@@ -758,12 +761,8 @@ async function prefetchConversations(completedIds=[]){
     const canContinue=()=>epoch===prefetchComputerEpoch()&&document.visibilityState!=='hidden';
     const canRequest=()=>canContinue()&&!foregroundMessagesBusy();
     const remote=isRemoteBoardTransport();
-    const cutoff=Date.now()-REMOTE_RUNNING_PREFETCH_COOLDOWN_MS;
-    for(const [key,at] of remoteRunningPrefetchedAt)if(at<=cutoff)remoteRunningPrefetchedAt.delete(key);
-    const running=task=>task.status==='running'||task.status==='launching'||task.team?.status==='running';
     const concurrency=remote?REMOTE_PREFETCH_CONCURRENCY:LOCAL_PREFETCH_CONCURRENCY;
     let remaining=remote?REMOTE_PREFETCH_LIMIT:CONVERSATION_PREFETCH_LIMIT;
-    let remoteOther=REMOTE_OTHER_PREFETCH_LIMIT;
     do{
       prefetchAgain=false;
       await messageCache.syncSources?.(tasks);
@@ -780,10 +779,12 @@ async function prefetchConversations(completedIds=[]){
         if(isUnreadPrefetchHeld(task.session_id)||!task.content_stamp)continue;
         const cached=messageCache.peek?.(task.session_id);
         if(hasFreshPrefetch(task,cached))completed.delete(task.session_id);
-        const priority=prefetchPriority(task,completed);
+        if(remote&&isActivelyRunningTask(task))continue;
+        const priority=remote?(task.unread||task._unreadPrefetchHeld||completed.has(task.session_id)
+          ||task.needs_input||task.needs_approval||Number(task.pending_approvals)>0||task.awaiting
+          ||task.team?.status==='paused_checkpoint'||task.team?.final_gate_state?.status==='fuse_warning'?0:2)
+          :prefetchPriority(task,completed);
         if(priority===2)continue;
-        if(remote&&priority===1&&running(task)&&cached&&
-          remoteRunningPrefetchedAt.has(prefetchSessionKey(task.session_id)))continue;
         byPriority[priority].push(task);
       }
       for(const id of completed)if(!available.has(id))completed.delete(id);
@@ -793,11 +794,10 @@ async function prefetchConversations(completedIds=[]){
       byPriority[1].sort((a,b)=>priorityActivity(b)-priorityActivity(a));
       for(const [priority,group] of byPriority.entries()){
         if(!remaining||!canRequest())break;
-        const canStart=()=>remaining>0&&(!remote||priority===0||remoteOther>0)&&canRequest();
+        const canStart=()=>remaining>0&&canRequest();
         const claimRequest=()=>{
           if(!canStart())return false;
           remaining--;
-          if(remote&&priority!==0)remoteOther--;
           return true
         };
         let batch=group;
@@ -807,15 +807,12 @@ async function prefetchConversations(completedIds=[]){
             const candidate=batch[next++];
             const task=tasks.find(t=>t.session_id===candidate.session_id);
             if(task?.content_stamp===candidate.content_stamp&&task.session_id!==selected&&!task.board_archived
+              &&(!remote||!isActivelyRunningTask(task))
               &&!isUnreadPrefetchHeld(task.session_id)
               &&!hasFreshPrefetch(task,messageCache.peek?.(task.session_id))){
-              const key=prefetchSessionKey(task.session_id);
-              const result=await prefetchSession(task,{
-                scheduled:true,incrementalOnly:remote&&priority===1&&!!messageCache.peek?.(task.session_id)?.messages?.length&&messageCache.peek(task.session_id).revision>=0,canRequest,claimRequest,
+              await prefetchSession(task,{
+                scheduled:true,canRequest,claimRequest,
               });
-              if(result&&remote&&running(task)&&canContinue()&&task.session_id!==selected){
-                remoteRunningPrefetchedAt.set(key,Date.now())
-              }
             }
           }
         }

@@ -114,8 +114,16 @@ export class BrokerSubscriber {
   #state(topic) {
     allowedScope(topic);
     let state = this.#topics.get(topic);
-    if (!state) {
-      if (this.#topics.size >= MAX_BROKER_DEMAND_TOPICS) throw new RangeError('too many broker topics');
+    if (state) {
+      this.#topics.delete(topic);
+      this.#topics.set(topic, state);
+    } else {
+      if (this.#topics.size >= MAX_BROKER_DEMAND_TOPICS) {
+        const oldest = [...this.#topics.entries()].find(([name, item]) => !item.wanted && !this.#fetches.has(name));
+        if (!oldest) throw new RangeError('too many broker topics');
+        this.#reset(oldest[1]);
+        this.#topics.delete(oldest[0]);
+      }
       state = { topic, wanted: false, grant: null, channelHex: null, epoch: null, key: null, topicId: null,
         lastSeq: 0n, json: undefined, bytes: 0, live: false, chunks: null, resync: false, awaiting: false };
       this.#topics.set(topic, state);
@@ -219,7 +227,7 @@ export class BrokerSubscriber {
     if (state.live && state.json !== undefined) return Promise.resolve(state.json);
     let resolve, reject;
     const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
-    const timer = setTimeout(() => this.#finishFetch(topicName, new Error('broker fetch timeout')), timeoutMs);
+    const timer = setTimeout(() => this.#finishFetch(topicName, Object.assign(new Error('broker fetch timeout'), { brokerCode: 'timeout' })), timeoutMs);
     this.#fetches.set(topicName, { promise, resolve, reject, timer });
     this.#enqueue(async () => {
       const grant = [...this.#grants.values()].find((item) => item.scope === allowedScope(topicName));
@@ -252,7 +260,7 @@ export class BrokerSubscriber {
           if (state.live) this.#finishFetch(state.topic);
         } else {
           state.live = false; state.awaiting = false;
-          this.#finishFetch(state.topic, new Error(`broker sync failed: ${envelope.status}`));
+          this.#finishFetch(state.topic, Object.assign(new Error(`broker sync failed: ${envelope.status}`), { brokerStatus: envelope.status }));
         }
         return;
       }

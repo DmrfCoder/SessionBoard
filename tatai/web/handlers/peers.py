@@ -354,6 +354,7 @@ class PeerHandlers:
                 self.send_json(400, {'error': str(exc)[:200]})
                 return
 
+        broker_watch = self.headers.get('X-Tower-Broker-Watch') != '0'
         fwd_headers = []
         for hname in (*REQUEST_HEADERS, 'if-none-match'):
             val = self.headers.get(hname)
@@ -367,7 +368,8 @@ class PeerHandlers:
             if method == 'POST' and PANEL_RPC_RE.fullmatch(inner_path):
                 proxy_timeout = 120.0
             status, resp_headers, resp_body = hub.proxy_http(
-                agent_id, method, target, headers=fwd_headers, body=body, timeout=proxy_timeout
+                agent_id, method, target, headers=fwd_headers, body=body, timeout=proxy_timeout,
+                broker_watch=broker_watch
             )
         except PeerError as exc:
             self.send_json(exc.status, {'error': str(exc), 'code': exc.code})

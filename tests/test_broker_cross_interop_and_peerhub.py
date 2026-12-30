@@ -11,10 +11,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from tatai.remote import broker_crypto as bc, envelope, mux
 from tatai.remote.constants import (BrokerGrantFlags as G, BrokerKind as K, BrokerScope,
-                                    BrokerSubFlags as F, EnvelopeType as E)
+                                    BrokerSubFlags as F, BrokerStatus, EnvelopeType as E)
 from tatai.remote.keys import Identity
 from tatai.remote.ids import agent_id_for
-from tatai.remote.peer_hub import _PeerWorker
+from tatai.remote.peer_hub import PeerError, _PeerWorker
 from tatai.remote.relay_server import RelayServer
 from tatai.remote.session import ChannelKeyReceived
 from tatai.remote.wire import b64url_encode
@@ -116,6 +116,32 @@ console.log(JSON.stringify({rows:rows.map(hex),types:parsed.map(v=>v.type)}));
         types.append(mux.parse_frame(bytes.fromhex(result['rows'][-1]),3).type)
         self.assertEqual(result['types'], types)
 
+    def test_local_manager_background_hint_is_immutable_and_local_untouched(self):
+        result = self.node(r"""
+import {createLocalComputerManager} from './web/src/computers/local-manager.js';
+const calls = [];
+const fetch = async (path, init) => {
+  calls.push({path, hint: new Headers(init?.headers).get('X-Tower-Broker-Watch')});
+  return {ok:true, json: async () => ({peers:[{id:'one',state:'connected'}]})};
+};
+const local = {request: fetch};
+const manager = createLocalComputerManager({directFetch:fetch,localTransport:local,net:{},doc:{}});
+await manager.refreshPeers();
+for (const headers of [{Accept:'application/json'}, [['Accept','application/json']], new Headers({Accept:'application/json'})]) {
+  for (const marker of [{brokerWatch:false}, {background:true}, {priority:'low'}]) {
+    const init = Object.freeze({...marker,headers});
+    await manager.transportFor('one').request('/api/summary',init);
+    if (new Headers(headers).has('X-Tower-Broker-Watch')) throw new Error('mutated headers');
+  }
+}
+await manager.transportFor('one').request('/api/summary');
+await manager.transportFor('local').request('/api/summary',{background:true});
+const hints = calls.slice(1).map(c=>c.hint);
+manager.dispose();
+console.log(JSON.stringify({hints}));
+""", {})
+        self.assertEqual(result['hints'], ['0'] * 9 + [None, None])
+
     def test_deploy_syntax_preflight_atomic_rollback_health_and_gates(self):
         subprocess.run(['bash','-n',str(ROOT/'.tower/deploy.sh')],check=True, capture_output=True)
         text = (ROOT/'.tower/deploy.sh').read_text()
@@ -156,6 +182,7 @@ class PeerMirrorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(e.flags==F.FETCH_ONCE for e in requests),1)
         await self.publish('session:one:messages',{'messages':[{'text':'first'}]})
         self.assertEqual(await task1,await task2)
+        self.w._viewer_active = True
         await self.w._broker_sub('session:one:messages',F.SUBSCRIBE)
         await self.publish('session:one:messages',{'delta':True,'base_count':1,'append':[{'text':'second'}]},2,K.DELTA)
         self.assertEqual(len((await self.w._broker_get('session:one:messages',1))['messages']),2)
@@ -216,7 +243,7 @@ class PeerMirrorTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(state['doc'], original)
             http.assert_not_awaited()
 
-    async def test_messages_http_changed_earlier_history_falls_back_to_e2ee(self):
+    async def test_messages_http_changed_earlier_history_splices_tail(self):
         doc = {'messages': [1, 2], 'window_start': 40, 'total': 42, 'stamp': 's', 'revision': 7}
         fallback = (200, (), b'{"delta":true}')
         with patch.object(self.w, '_begin_demand'), patch.object(self.w, '_end_demand'), \
@@ -231,9 +258,13 @@ class PeerMirrorTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(query=query):
                     http.reset_mock()
                     path = '/api/sessions/one/messages?' + query
-                    self.assertEqual(await self.w.request_http('GET', path), fallback)
-                    http.assert_awaited_once()
-                    self.assertEqual(http.call_args.args[2], path)
+                    response = await self.w.request_http('GET', path)
+                    self.assertEqual(response[0], 200)
+                    result = json.loads(response[2])
+                    self.assertTrue(result['broker_tail_splice'])
+                    self.assertEqual(result['window_start'], 10)
+                    self.assertEqual(result['start'], 40)
+                    http.assert_not_awaited()
 
     async def test_messages_http_ordinary_tail_hit_is_explicit_reset(self):
         doc = {'messages': [1, 2], 'window_start': 40, 'total': 42, 'stamp': 's', 'revision': 7}
@@ -253,7 +284,7 @@ class PeerMirrorTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn('window_reset', doc)
             http.assert_not_awaited()
 
-    async def test_messages_http_checks_known_list_stamp_before_cache_hit(self):
+    async def test_messages_http_known_list_stamp_never_bypasses_cache(self):
         doc = {'messages': [1, 2], 'window_start': 40, 'total': 42, 'stamp': 'old', 'revision': 7}
         fallback = (200, (), b'{"messages":[3],"stamp":"new"}')
         for source in ('mirror', 'broker'):
@@ -269,17 +300,12 @@ class PeerMirrorTests(unittest.IsolatedAsyncioTestCase):
                          patch.object(self.w, '_request_http', AsyncMock(return_value=fallback)) as http:
                         path = '/api/sessions/one/messages?tail=40&pv=3'
                         response = await self.w.request_http('GET', path)
-                        if expected == 'new':
-                            self.assertEqual(response, fallback)
-                            http.assert_awaited_once()
-                            self.assertEqual(http.call_args.args[2], path)
-                        else:
-                            self.assertEqual(dict(response[1])['x-tower-broker'], 'hit')
-                            self.assertEqual(json.loads(response[2])['stamp'], 'old')
-                            http.assert_not_awaited()
+                        self.assertEqual(dict(response[1])['x-tower-broker'], 'hit')
+                        self.assertEqual(json.loads(response[2])['stamp'], 'old')
+                        http.assert_not_awaited()
                         self.assertNotIn('window_reset', doc)
 
-    async def test_messages_http_new_mirror_stamp_overrides_old_matching_history(self):
+    async def test_messages_http_new_mirror_stamp_preserves_matching_history(self):
         self.w._sessions_mirror = {'rows_by_id': {'one': {'content_stamp': 'new'}}}
         self.w._broker_topics['board:sessions'] = {'doc': {'sessions': [{'session_id': 'one', 'content_stamp': 'old'}]}}
         doc = {'messages': [1, 2], 'window_start': 40, 'total': 42, 'stamp': 'old', 'revision': 7}
@@ -289,18 +315,194 @@ class PeerMirrorTests(unittest.IsolatedAsyncioTestCase):
              patch.object(self.w, '_broker_get', AsyncMock(return_value=doc)), \
              patch.object(self.w, '_request_http', AsyncMock(return_value=fallback)) as http:
             response = await self.w.request_http('GET', '/api/sessions/one/messages?ws=10&since=42&stamp=old&rev=7')
-            self.assertEqual(response, fallback)
-            http.assert_awaited_once()
+            self.assertEqual(response[0], 200)
+            self.assertTrue(json.loads(response[2])['unchanged'])
+            http.assert_not_awaited()
             self.assertNotIn('unchanged', doc)
+
+    async def respond_up_to_date(self, raw):
+        request = envelope.parse_envelope(raw)
+        if request.flags == F.SUBSCRIBE:
+            await self.w._broker_receive(envelope.parse_envelope(envelope.encode_client_broker_sync(
+                C, request.topic_id, request.since_seq, BrokerStatus.UP_TO_DATE)))
+
+    async def test_switch_back_waits_for_latest_snapshot_or_up_to_date(self):
+        self.w._viewer_active = True
+        one, two = 'session:one:messages', 'session:two:messages'
+        initial = {'messages': [{'role': 'assistant', 'text': 'in progress'}]}
+        final = {'messages': [{'role': 'assistant', 'text': 'final reply'}]}
+        for topic in (one, two):
+            await self.w._broker_sub(topic, F.FETCH_ONCE)
+            await self.publish(topic, initial)
+        self.w._ws.send.side_effect = self.respond_up_to_date
+        self.assertEqual(await self.w._broker_get(one, 1), initial)
+        self.assertEqual(await self.w._broker_get(two, 1), initial)
+        state = self.w._broker_topics[one]
+        self.assertFalse(state['subscribed'])
+        self.assertEqual(state['seq'], 1)
+        # The relay has seq=2 while this unsubscribed viewer still holds seq=1.
+        self.w._ws.send.side_effect = None
+        self.w._ws.send.reset_mock()
+        task = asyncio.create_task(self.w._broker_get(one, 1))
+        await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        sent = [envelope.parse_envelope(c.args[0]) for c in self.w._ws.send.call_args_list]
+        self.assertEqual([e.flags for e in sent], [F.UNSUBSCRIBE, F.UNSUBSCRIBE, F.SUBSCRIBE])
+        self.assertEqual(sent[-1].since_seq, 1)
+        await self.publish(one, final, seq=2)
+        self.assertEqual(await task, final)
+        self.assertEqual(state['seq'], 2)
+        # A live subscription is a true cache hit and sends no redundant SUBSCRIBE.
+        self.w._ws.send.reset_mock()
+        self.assertEqual(await self.w._broker_get(one, 1), final)
+        self.w._ws.send.assert_not_awaited()
+        self.w._ws.send.side_effect = self.respond_up_to_date
+        await self.w._broker_get(two, 1)
+        self.w._ws.send.side_effect = None
+        self.w._ws.send.reset_mock()
+        task = asyncio.create_task(self.w._broker_get(one, 1))
+        await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        sent = [envelope.parse_envelope(c.args[0]) for c in self.w._ws.send.call_args_list]
+        self.assertEqual(sent[-1].flags, F.SUBSCRIBE)
+        self.assertEqual(sent[-1].since_seq, 2)
+        await self.w._broker_receive(envelope.parse_envelope(envelope.encode_client_broker_sync(
+            C, state['id'], 2, BrokerStatus.UP_TO_DATE)))
+        self.assertIs(await task, state['doc'])
+        self.assertEqual(state['doc'], final)
+
+    async def test_watch_switch_releases_both_topics_and_background_is_fetch_once(self):
+        self.w._ws.send.side_effect = self.respond_up_to_date
+        self.w._viewer_active = True
+        for topic in ('session:one:messages', 'session:one:meta', 'session:two:messages'):
+            await self.w._broker_sub(topic, F.FETCH_ONCE)
+            await self.publish(topic, {'messages': [1]})
+        await self.w._broker_get('session:one:messages', 1)
+        await self.w._broker_get('session:one:meta', 1)
+        self.w._ws.send.reset_mock()
+        await self.w._broker_get('session:two:messages', 1)
+        sent = [envelope.parse_envelope(c.args[0]) for c in self.w._ws.send.call_args_list]
+        self.assertEqual([e.flags for e in sent], [F.UNSUBSCRIBE, F.UNSUBSCRIBE, F.SUBSCRIBE])
+        self.assertEqual(self.w._watched_session_id, 'two')
+        self.w._ws.send.reset_mock()
+        task = asyncio.create_task(self.w._broker_get('session:one:messages', 1, watch=False))
+        await asyncio.sleep(0)
+        sent = [envelope.parse_envelope(c.args[0]) for c in self.w._ws.send.call_args_list]
+        self.assertEqual([e.flags for e in sent], [F.FETCH_ONCE])
+        self.assertEqual(self.w._watched_session_id, 'two')
+        state = self.w._broker_topics['session:one:messages']
+        await self.w._broker_receive(envelope.parse_envelope(envelope.encode_client_broker_sync(
+            C, state['id'], state['seq'], BrokerStatus.UP_TO_DATE)))
+        self.assertEqual(await task, {'messages': [1]})
+        self.w._reset_broker()
+        self.assertIsNone(self.w._watched_session_id)
+
+    async def test_many_session_switches_never_fill_subscribed_budget(self):
+        self.w._ws.send.side_effect = self.respond_up_to_date
+        self.w._viewer_active = True
+        for i in range(40):
+            topic = f'session:s{i}:messages'
+            await self.w._broker_sub(topic, F.FETCH_ONCE)
+            await self.publish(topic, {'messages': [i]})
+            self.assertEqual(await self.w._broker_get(topic, 1), {'messages': [i]})
+            subscribed = {name for name, state in self.w._broker_topics.items() if state['subscribed']}
+            self.assertEqual(subscribed, {'board:summary', 'board:sessions', 'board:approvals', topic})
+            self.assertLessEqual(len(self.w._broker_topics), 32)
+
+    async def test_immediate_sync_is_not_lost_and_concurrent_switches_are_serialized(self):
+        async def respond(raw):
+            env = envelope.parse_envelope(raw)
+            await asyncio.sleep(0)
+            if env.flags != F.UNSUBSCRIBE:
+                await self.w._broker_receive(envelope.parse_envelope(envelope.encode_client_broker_sync(
+                    C, env.topic_id, 0, BrokerStatus.NOT_FOUND)))
+        self.w._ws.send.side_effect = respond
+        self.w._viewer_active = True
+        self.assertEqual(await asyncio.gather(
+            self.w._broker_get('session:one:messages', 1),
+            self.w._broker_get('session:two:meta', 1)), [None, None])
+        self.assertEqual(self.w._watched_session_id, 'two')
+        self.assertFalse(self.w._broker_topics['session:one:messages']['subscribed'])
+        self.assertTrue(self.w._broker_topics['session:two:meta']['subscribed'])
+
+    async def test_auxiliary_routes_cache_hits_and_null_fallback(self):
+        with patch.object(self.w, '_begin_demand'), patch.object(self.w, '_end_demand'), \
+             patch.object(self.w, '_ensure_connected', AsyncMock()), \
+             patch.object(self.w, '_broker_get', AsyncMock()) as get, \
+             patch.object(self.w, '_request_http', AsyncMock(return_value=(200, (), b'fallback'))) as http:
+            for leaf in ('questions', 'followup', 'confirmation', 'team'):
+                path = '/api/sessions/one/' + leaf
+                self.assertEqual(self.w._broker_route(path), ('session:one:meta', leaf))
+                get.return_value = {leaf: {'value': leaf}}
+                response = await self.w.request_http('GET', path, broker_watch=False)
+                self.assertEqual(json.loads(response[2]), {'value': leaf})
+                get.assert_awaited_with('session:one:meta', 25.0, watch=False)
+                http.assert_not_awaited()
+                get.return_value = {leaf: None}
+                self.assertEqual((await self.w.request_http('GET', path))[2], b'fallback')
+                http.assert_awaited_once()
+                http.reset_mock()
+                self.assertIsNone(self.w._broker_route(path + '?extra=1'))
+            for path in ('/api/approvals', '/api/approvals?state=pending'):
+                get.return_value = {'approvals': []}
+                self.assertEqual(self.w._broker_route(path), ('board:approvals', None))
+                self.assertEqual(json.loads((await self.w.request_http('GET', path))[2]), {'approvals': []})
+                http.assert_not_awaited()
+            self.assertIsNone(self.w._broker_route('/api/approvals?state=all'))
+
+    async def test_broker_miss_timeout_and_local_timeout_never_passthrough(self):
+        with patch.object(self.w, '_begin_demand'), patch.object(self.w, '_end_demand'), \
+             patch.object(self.w, '_ensure_connected', AsyncMock()), \
+             patch.object(self.w, '_request_http', AsyncMock(return_value=(200, (), b'fallback'))) as http:
+            for status in (BrokerStatus.MISS_TIMEOUT, BrokerStatus.NOT_FOUND, BrokerStatus.FORBIDDEN):
+                path = '/api/sessions/missing/messages'
+                task = asyncio.create_task(self.w.request_http('GET', path))
+                await asyncio.sleep(0)
+                state = self.w._broker_topics['session:missing:messages']
+                await self.w._broker_receive(envelope.parse_envelope(envelope.encode_client_broker_sync(
+                    C, state['id'], 0, status)))
+                if status == BrokerStatus.MISS_TIMEOUT:
+                    with self.assertRaises(PeerError) as ctx:
+                        await task
+                    self.assertEqual((ctx.exception.status, ctx.exception.code), (504, 'peer_timeout'))
+                    http.assert_not_awaited()
+                else:
+                    self.assertEqual((await task)[2], b'fallback')
+                    http.assert_awaited_once()
+                    http.reset_mock()
+                await asyncio.sleep(0)
+            with self.assertRaises(PeerError) as ctx:
+                await self.w.request_http('GET', path, timeout=0.01)
+            self.assertEqual(ctx.exception.status, 504)
+            http.assert_not_awaited()
+
+    async def test_tail_overlap_drops_signatures_and_gap_falls_back(self):
+        original = {'messages': [1, 2], 'window_start': 40, 'total': 42,
+                    'window_sig': 'x', 'prefix_sig': 'y', 'prefix_sig_v2': 'z'}
+        with patch.object(self.w, '_begin_demand'), patch.object(self.w, '_end_demand'), \
+             patch.object(self.w, '_ensure_connected', AsyncMock()), \
+             patch.object(self.w, '_broker_get', AsyncMock(return_value=original)), \
+             patch.object(self.w, '_request_http', AsyncMock(return_value=(200, (), b'fallback'))) as http:
+            response = await self.w.request_http('GET', '/api/sessions/one/messages?ws=10&since=41')
+            doc = json.loads(response[2])
+            self.assertTrue(doc['broker_tail_splice'])
+            for key in ('window_sig', 'prefix_sig', 'prefix_sig_v2'):
+                self.assertNotIn(key, doc)
+                self.assertIn(key, original)
+            http.assert_not_awaited()
+            for since in (39, 40):
+                response = await self.w.request_http('GET', f'/api/sessions/one/messages?ws=10&since={since}')
+                self.assertEqual(response[2], b'fallback')
+            self.assertEqual(http.await_count, 2)
 
     async def test_rotation_unsubscribes_before_resubscribe_and_revoke_clears(self):
         old_ids = [state['id'] for state in self.w._broker_topics.values()]
         self.w._ws.send.reset_mock()
         await self.w._broker_keys([ChannelKeyReceived(BrokerScope.OWNER,C,2,b'n'*32,G.READ)])
         sent = [envelope.parse_envelope(call.args[0]) for call in self.w._ws.send.call_args_list]
-        self.assertEqual([e.flags for e in sent],[F.UNSUBSCRIBE]*2+[F.SUBSCRIBE]*2)
-        self.assertEqual([e.topic_id for e in sent[:2]],old_ids)
-        self.assertNotIn(sent[2].topic_id,old_ids)
+        self.assertEqual([e.flags for e in sent],[F.UNSUBSCRIBE]*3+[F.SUBSCRIBE]*3)
+        self.assertEqual([e.topic_id for e in sent[:3]],old_ids)
+        self.assertNotIn(sent[3].topic_id,old_ids)
         await self.w._broker_keys([ChannelKeyReceived(BrokerScope.OWNER,C,2,b'n'*32,G.REVOKE)])
         self.assertIsNone(self.w._broker_grant)
         self.assertFalse(self.w._broker_topics)

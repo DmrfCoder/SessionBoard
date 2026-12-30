@@ -1,6 +1,6 @@
 const assert=require('node:assert/strict'),vm=require('node:vm');
 const {legacy}=require('./harness/frontend.cjs');
-const env={setTimeout};vm.createContext(env);
+const env={setTimeout,TextEncoder};vm.createContext(env);
 vm.runInContext(legacy('message-cache.js'),env);
 vm.runInContext(legacy('usage.js'),env);
 
@@ -385,4 +385,23 @@ async function testBoundedPrefetch(){
   assert.equal(env2.promptTime({status:'running',turn_started_at:50,created_at:10,last_activity_at:999}),50,'older running sessions use their turn start');
   assert.equal(env2.promptTime({status:'completed',last_activity_at:70}),70);
   console.log('list order ok');
+}
+
+
+{
+  const msg=text=>({role:'assistant',text});
+  const old=[msg('history'),msg('anchor'),msg('streaming')];
+  const reply={broker_tail_splice:true,start:6,window_start:5,messages:[msg('anchor'),msg('streaming updated'),msg('final')]};
+  const plain=value=>JSON.parse(JSON.stringify(value));
+  assert.deepEqual(plain(env.mergeMessages(old,reply,5)),[old[0],...reply.messages]);
+  assert.deepEqual(old,[msg('history'),msg('anchor'),msg('streaming')],'splice must not mutate local history');
+  assert.equal(env.mergeMessages(old,{...reply,messages:[msg('changed history'),msg('updated')]},5),null);
+  for(const extra of [{start:5.5},{start:4},{start:8},{window_start:0},{messages:[]},{messages:null}])
+    assert.equal(env.mergeMessages(old,{...reply,...extra},5),null);
+  assert.equal(env.mergeMessages([msg('only anchor')],{...reply,start:5,messages:[msg('changed')]},5),null);
+  assert.deepEqual(plain(env.mergeMessages([msg('only anchor')],{...reply,start:5,messages:[msg('only anchor'),msg('new')]},5)),[msg('only anchor'),msg('new')]);
+  const many=[msg('history'),msg('a'),msg('b'),msg('c'),msg('streaming')];
+  assert.deepEqual(plain(env.mergeMessages(many,{...reply,messages:[msg('a'),msg('b'),msg('c'),msg('updated')]},5)),
+    [msg('history'),msg('a'),msg('b'),msg('c'),msg('updated')]);
+  assert.equal(env.mergeMessages(many,{...reply,messages:[msg('a'),msg('b drift'),msg('c'),msg('updated')]},5),null);
 }

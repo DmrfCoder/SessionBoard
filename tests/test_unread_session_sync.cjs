@@ -445,3 +445,28 @@ for(const outcome of ['old','error','timeout']){
     if(outcome==='timeout'){f.requests[1].resolve(reply('running'));await turn();}
   });
 }
+
+test('远程运行中未读不预拉，完成后预拉最终回复并在点击时立即显示',async()=>{
+  const f=fixture({relay:true});
+  f.scope.tasks=f.scope.tasks.slice(0,1);
+  Object.assign(f.scope.tasks[0],{status:'running',content_stamp:'live'});
+  f.scope.tasks=f.scope.applyUnreadPrefetchHolds(f.scope.tasks,{authoritative:true});
+  f.scope.kickUnreadPrefetchHolds();
+  await f.scope.prefetchConversations();
+  assert.equal(f.requests.length,0);
+  assert.equal(f.scope.tasks[0]._unreadPrefetchHeld,undefined);
+  Object.assign(f.scope.tasks[0],{status:'completed',content_stamp:'done'});
+  f.scope.tasks=f.scope.applyUnreadPrefetchHolds(f.scope.tasks,{authoritative:true});
+  f.scope.kickUnreadPrefetchHolds();await turn();
+  assert.equal(f.requests.length,1);
+  assert.equal(f.requests[0].brokerWatch,false);
+  f.requests[0].resolve(reply());await turn();
+  assert.equal(f.scope.tasks[0].unread,true);
+  assert.equal(f.scope.tasks[0]._unreadPrefetchHeld,undefined);
+  assert.equal(f.cache.get('a').messages.at(-1).text,'最终回复');
+  f.scope.select('a',true);
+  assert.equal(f.rendered.at(-1),'最终回复');
+  // Foreground freshness confirmation, if issued, is independent of the cached first paint.
+  for(const request of f.requests.slice(1))request.resolve(reply());
+  if(f.scope.messagesBusy)await f.scope.messagesBusy;
+});

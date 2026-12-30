@@ -627,12 +627,13 @@ class PeerHubEndToEndTest(unittest.TestCase):
         self.peer_local.publish([{**updated, 'title': 'While hidden'}, archived])
         wait_for(lambda: worker.state == 'idle', timeout=4)
         self.assertEqual(self.peer_local.sessions_gets, before)
-        self.assertEqual(worker._sessions_mirror['remote_rev'], resume_rev)
+        # A disconnected worker clears its mirror along with Broker state.
+        wait_for(lambda: worker._sessions_mirror is None, timeout=2)
 
         hub.set_viewer_active(True)
         wait_for(lambda: worker.snapshot()['mirrorLive'] and worker._sessions_mirror
                  and worker._sessions_mirror['remote_rev'] != resume_rev, timeout=5)
-        self.assertEqual(self.peer_local.sessions_paths[before], f'{active}&since_rev={resume_rev}')
+        self.assertEqual(self.peer_local.sessions_paths[before], active)
         status, _, body = hub.proxy_http(self.peer_agent_id, 'GET', active)
         self.assertEqual(json.loads(body)['sessions'][0]['title'], 'While hidden')
 
@@ -842,6 +843,15 @@ class PeerHandlersHttpSecurityTest(unittest.TestCase):
         with closing(conn):
             self.assertEqual((resp.status, resp.read()), (304, b''))
         self.assertEqual(self.peer_local.sessions_gets, before)
+
+        # The local-only watch hint reaches the hub, never the remote headers.
+        for hint, expected in ((None, True), ('0', False), ('1', True)):
+            headers = {**local_headers, **({'X-Tower-Broker-Watch': hint} if hint is not None else {})}
+            with patch.object(hub, 'proxy_http', return_value=(200, (), b'{}')) as proxy:
+                self.assertEqual(self._req('GET', sessions_path, headers=headers)[0], 200)
+                self.assertEqual(proxy.call_args.kwargs['broker_watch'], expected)
+                self.assertNotIn('x-tower-broker-watch',
+                                 [key.lower() for key, value in proxy.call_args.kwargs['headers']])
 
         # An already open local stream receives the update without a separate peer connection.
         conn, resp = self._open_request('GET', '/api/events', headers=local_headers)

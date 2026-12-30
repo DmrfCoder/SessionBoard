@@ -945,6 +945,8 @@ test('five connected computers maintain isolated lists, counters, and incrementa
   const transports = new Map(ids.map(id => [id, {async request(url, opts) {
     requests.push({id, url});
     assert.equal(opts.priority, 'low');
+    assert.equal(opts.background, true);
+    assert.equal(opts.brokerWatch, false);
     const revision = revisions.get(id);
     if (url === '/api/sessions') {
       const focus = [
@@ -1020,7 +1022,7 @@ test('five connected computers maintain isolated lists, counters, and incrementa
   scope.messagesBusy = null;
   released();
   await settle();
-  assert.equal(requests.filter(({url}) => url.includes('/messages')).length, 40);
+  assert.equal(requests.filter(({url}) => url.includes('/messages')).length, 25);
   assert.equal(timers.size, 0);
   requests.length = 0;
   for (const id of ids.slice(1)) {
@@ -1043,10 +1045,10 @@ test('five connected computers maintain isolated lists, counters, and incrementa
     assert.equal(scope.messageCache.peekFor(id, 'same').messages.at(-1).text, id + ':2');
     assert.equal(scope.messageCache.peekFor(id, 'same').messages.length, 2);
     assert.equal(scope.messageCache.peekFor(id, 'unread').messages.length, 2);
-    assert.equal(scope.messageCache.peekFor(id, 'inactive').stamp, 'v2');
+    assert.equal(scope.messageCache.peekFor(id, 'inactive')?.stamp, id === 'local' ? 'v2' : undefined);
   }
   assert.equal(requests.filter(({url}) => url === '/api/sessions').length, 4);
-  assert.equal(requests.filter(({url}) => url.includes('since=1')).length, 40);
+  assert.equal(requests.filter(({url}) => url.includes('since=1')).length, 25);
   assert.equal(scope.tasks, foregroundTasks);
   assert.equal(scope.serverMessages, visibleMessages);
 
@@ -2110,4 +2112,47 @@ test('cross-device URL peer matching, initial load, popstate, URL sync, refresh,
       globalThis.location = prevLoc;
     }
   }
+});
+
+test('remote background focus skips running and read ordinary rows, keeps settled primary and final replies', () => {
+  const scope=vm.createContext({Tatai:{computers:{mode:'local'}}});
+  vm.runInContext(fs.readFileSync(path.join(ROOT,'web/src/legacy/computer-switch.js'),'utf8'),scope);
+  const rows=[
+    {session_id:'primary',status:'completed'},
+    {session_id:'read',status:'completed'},
+    ...['running','starting','launching'].map(status=>({session_id:status,status,unread:true})),
+    {session_id:'team-running',status:'completed',unread:true,team:{enabled:true,status:'running'}},
+    {session_id:'draft',status:'completed',unread:true,is_draft_creating:true},
+    {session_id:'done',status:'completed',unread:true},
+    {session_id:'input',status:'running',needs_input:true},
+    {session_id:'approval',status:'running',pending_approvals:'1'},
+    {session_id:'awaiting',status:'running',awaiting:'question'},
+    {session_id:'paused',status:'running',team:{enabled:true,status:'paused_checkpoint'}},
+    {session_id:'fuse',status:'completed',team:{enabled:true,final_gate_state:{status:'fuse_warning'}}},
+    {session_id:'transition',status:'completed'},
+  ];
+  const snapshot={selected:'primary',tasks:rows};
+  const previous={tasks:[{session_id:'transition',status:'running'}]};
+  const ids=(compId)=>Array.from(scope.backgroundFocusTasks(snapshot,previous,compId),task=>task.session_id);
+  assert.deepEqual(ids('peer'),['primary','done','input','approval','awaiting','paused','fuse','transition']);
+  assert.equal(ids('local').length,10,'local direct retains its old focus limit');
+  assert.ok(ids('local').includes('running'));
+  scope.Tatai.computers.mode='relay';
+  assert.deepEqual(ids('local'),ids('peer'),'relay applies remote policy to every source');
+  snapshot.selected='running';
+  assert.ok(!ids('peer').includes('running'),'a running primary is not an exception');
+  snapshot.tasks=[];
+  assert.deepEqual(ids('peer'),[]);
+});
+
+test('remote background focus is capped at eight settled replies and does not prefetch changed read history', () => {
+  const scope=vm.createContext({Tatai:{computers:{mode:'relay'}}});
+  vm.runInContext(fs.readFileSync(path.join(ROOT,'web/src/legacy/computer-switch.js'),'utf8'),scope);
+  const rows=Array.from({length:12},(_,i)=>({session_id:'done-'+i,status:'completed',unread:true,updated_at:i}));
+  rows.push({session_id:'read',status:'completed',content_stamp:'new'});
+  const result=scope.backgroundFocusTasks({tasks:rows,selected:'done-0'},
+    {tasks:[{session_id:'read',status:'completed',content_stamp:'old'}]},'peer');
+  assert.equal(result.length,8);
+  assert.equal(result[0].session_id,'done-0');
+  assert.ok(result.every(task=>task.unread));
 });

@@ -275,7 +275,7 @@ async function fetchBackgroundJson(transport,path,signal,current,ready=()=>true)
   if(!current()||!ready())return null;
   const request=(async()=>{
     try{
-      const response=await transport.request(path,{method:'GET',cache:'no-store',priority:'low',signal});
+      const response=await transport.request(path,{method:'GET',cache:'no-store',priority:'low',background:true,brokerWatch:false,signal});
       if(response?.status===400&&current())return {backgroundHttpStatus:400};
       if(response?.ok&&current())return await response.json();
       await response?.body?.cancel?.();
@@ -299,11 +299,29 @@ function primaryBackgroundTask(snapshot,ordinary=focusableBackgroundTasks(snapsh
     ||ordinary[0];
 }
 
-function backgroundFocusTasks(snapshot,previous){
+function backgroundFocusTasks(snapshot,previous,compId){
   const ordinary=focusableBackgroundTasks(snapshot);
   const primary=primaryBackgroundTask(snapshot,ordinary);
   const previousTasks=new Map((previous?.tasks||[]).map(task=>[task.session_id,task]));
   const activity=task=>Number(task.last_activity_at||task.updated_at||0);
+  if(Tatai.computers?.mode==='relay'||(compId&&compId!=='local')){
+    const running=task=>{
+      if(task.is_draft_creating)return true;
+      if(typeof isActivelyRunningTask==='function')return isActivelyRunningTask(task);
+      if(task.needs_input||task.needs_approval||Number(task.pending_approvals)>0||task.awaiting)return false;
+      if(task.team?.enabled)return task.team.status==='running';
+      return ['running','starting','launching'].includes(task.status);
+    };
+    const settled=task=>{
+      const old=previousTasks.get(task.session_id);
+      return task.unread||task._unreadPrefetchHeld||task.needs_input||task.needs_approval
+        ||Number(task.pending_approvals)>0||task.awaiting||task.team?.status==='paused_checkpoint'
+        ||task.team?.final_gate_state?.status==='fuse_warning'||old&&running(old);
+    };
+    const ranked=ordinary.filter(task=>task!==primary&&!running(task)&&settled(task))
+      .sort((a,b)=>activity(b)-activity(a));
+    return [primary&&!running(primary)?primary:null,...ranked].filter(Boolean).slice(0,8);
+  }
   const important=task=>{
     const old=previousTasks.get(task.session_id);
     return Boolean(['running','launching','starting'].includes(task.status)||task.is_draft_creating||task.team?.status==='running'
@@ -318,7 +336,7 @@ function backgroundFocusTasks(snapshot,previous){
 
 function warmBackgroundFocus(entry,snapshot,previous){
   if(typeof messageCache==='undefined'||typeof conversationMessagesPath!=='function')return;
-  entry.focusTarget={snapshot,tasks:backgroundFocusTasks(snapshot,previous)};
+  entry.focusTarget={snapshot,tasks:backgroundFocusTasks(snapshot,previous,entry.id)};
   if(entry.focus?.sessionId){
     const latest=snapshot.tasks.find(task=>task.session_id===entry.focus.sessionId);
     if(!latest||latest.content_stamp!==entry.focus.stamp)entry.focus.abort?.abort();

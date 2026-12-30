@@ -14,7 +14,7 @@ import {observeBlobUpload} from '../relay/client.js';
 // - image(): bytes over the relay, handed out as blob: URLs by an ImageCache (images.js).
 // Streams per session are limited to what the computer announced in ACCEPT (streams.js).
 
-import { BrokerScope, MAX_RESPONSE_BODY, REQUEST_HEADERS_V2 } from '../relay/constants.js';
+import { BrokerScope, BrokerStatus, MAX_RESPONSE_BODY, REQUEST_HEADERS_V2 } from '../relay/constants.js';
 import { RelayEventSource, dispatchRelayEvent } from './events.js';
 import { ImageCache, createIdbImageStore } from './images.js';
 import { RelayFetchResponse, RelayHeaders, abortError, networkError } from './response.js';
@@ -232,7 +232,7 @@ function brokerRoute(path, broker) {
         field: ['questions', 'followup', 'confirmation'].includes(leaf) ? leaf : null, messages: leaf === 'messages', params};
     }
   }
-  const match = /^\/api\/sessions\/([^/]+)\/(messages|questions|followup|confirmation)$/.exec(clean);
+  const match = /^\/api\/sessions\/([^/]+)\/(messages|questions|followup|confirmation|team)$/.exec(clean);
   if (!match) return null;
   let sid;
   try { sid = decodeURIComponent(match[1]); } catch { return null; }
@@ -242,7 +242,7 @@ function brokerRoute(path, broker) {
   if (!only(leaf === 'messages' ? ['include_meta', 'tail', 'since', 'rev', 'stamp', 'pv', 'ws', 'max_delta', 'tail_fallback'] : [])) return null;
   if (broker.hasGrant(BrokerScope.OWNER)) return {topic: `session:${sid}:${leaf === 'messages' ? 'messages' : 'meta'}`,
     sid, field: leaf === 'messages' ? null : leaf, messages: leaf === 'messages', params};
-  if (broker.hasGrant(BrokerScope.SHARE)) return {topic: leaf === 'messages' ? 'share:messages' : 'share:meta',
+  if (leaf !== 'team' && broker.hasGrant(BrokerScope.SHARE)) return {topic: leaf === 'messages' ? 'share:messages' : 'share:meta',
     shareSid: sid, field: leaf === 'messages' ? null : leaf, messages: leaf === 'messages', params};
   return null;
 }
@@ -264,15 +264,12 @@ async function brokerRead(connection, path, signal, init = {}) {
   if (!route) return null;
   const isBackground = init?.brokerWatch === false || init?.background === true || init?.priority === 'low';
   const read = async (topic) => broker.isTopicLive(topic) && broker.getCachedJson(topic) !== undefined
-    ? broker.getCachedJson(topic) : broker.fetchOnce(topic, {timeoutMs: init?.brokerTimeoutMs ?? (isBackground ? 3000 : 1800)});
+    ? broker.getCachedJson(topic) : broker.fetchOnce(topic, {timeoutMs: init?.brokerTimeoutMs ?? 9000});
   if (route.shareSid) {
     const data = await abortable(read('share:session'), signal);
     const sid = data?.session?.session_id ?? data?.session_id;
     if (sid !== route.shareSid) return null; // Never map a different session onto a shared plaintext mirror.
   }
-  const expectedStamp = route.messages && typeof init?.expectedStamp === 'string' ? init.expectedStamp : '';
-  if (expectedStamp && broker.isTopicLive(route.topic) && broker.getCachedJson(route.topic) !== undefined
-    && broker.getCachedJson(route.topic)?.stamp !== expectedStamp) return null;
   const expectedQuestionIds = route.field === 'questions' && Array.isArray(init?.expectedQuestionIds)
     ? init.expectedQuestionIds.filter((qid) => typeof qid === 'string' && qid) : [];
   const questionsMatchExpected = (value) => {
@@ -291,17 +288,24 @@ async function brokerRead(connection, path, signal, init = {}) {
   if (connection.broker !== broker || !broker.hasGrant(scope) || !broker.isTopicLive(route.topic)) return null;
   let json = route.field ? data?.[route.field] : data;
   if (json === undefined || json === null) return null;
-  if (expectedStamp && json?.stamp !== expectedStamp) return null;
   if (expectedQuestionIds.length && !questionsMatchExpected(json)) return null;
   if (route.messages && !Array.isArray(json)) {
     const params = route.params, cachedWs = json.window_start ?? json.start ?? 0;
     const cachedTotal = json.total ?? cachedWs + json.messages.length;
     const reqWs = Number(params.get('ws')), reqSince = Number(params.get('since'));
-    // A tail mirror cannot replace history that this browser has already loaded.
+    // Preserve loaded history when the cloud tail still overlaps its local window.
     if (params.has('ws') && params.has('since') && reqWs < cachedWs) {
-      if (params.get('stamp') !== json.stamp || params.get('rev') !== String(json.revision) || reqSince !== cachedTotal) return null;
-      json = {...json, messages: [], start: cachedTotal, total: cachedTotal, window_start: reqWs,
-        has_more: reqWs > 0, delta: false, unchanged: true, window_reset: false};
+      if (params.get('stamp') === json.stamp && params.get('rev') === String(json.revision) && reqSince === cachedTotal) {
+        json = {...json, messages: [], start: cachedTotal, total: cachedTotal, window_start: reqWs,
+          has_more: reqWs > 0, delta: false, unchanged: true, window_reset: false};
+      } else if (Number.isInteger(reqWs) && Number.isInteger(reqSince) && cachedWs < reqSince
+        && Array.isArray(json.messages) && json.messages.length > 0) {
+        json = {...json, start: cachedWs, total: cachedTotal, window_start: reqWs,
+          has_more: reqWs > 0, delta: false, unchanged: false, window_reset: false, broker_tail_splice: true};
+        delete json.window_sig;
+        delete json.prefix_sig_v2;
+        delete json.prefix_sig;
+      } else return null;
     } else json = {...json, delta: false, unchanged: false, window_reset: true};
   }
   return new RelayFetchResponse({status: 200, headers: [['content-type', 'application/json;charset=utf-8']]},
@@ -383,7 +387,15 @@ export async function relayFetch(connection, path, init = {}, etagCache = null) 
   const parts = requestParts(path, init);
   if (parts.method === 'GET') {
     try { const cached = await brokerRead(connection, path, signal, init); if (cached) return cached; }
-    catch { if (signal?.aborted) throw abortError(signal); /* cold miss/failure retains the E2EE fallback */ }
+    catch (err) {
+      if (signal?.aborted) throw abortError(signal);
+      if (connection.broker?.hasGrant()) {
+        // An online cloud timeout must not double the source's work with a direct retry.
+        if (err?.brokerCode === 'timeout' || err?.brokerStatus === BrokerStatus.MISS_TIMEOUT) throw networkError(err);
+        if (err?.brokerStatus !== BrokerStatus.NOT_FOUND && err?.brokerStatus !== BrokerStatus.FORBIDDEN
+          && !(err instanceof RangeError)) throw networkError(err);
+      }
+    }
   }
   // Separate observer identity for concurrent uploads of the same local File (slice is zero-copy).
   if (typeof init?.onUploadProgress === 'function' && parts.body instanceof Blob) parts.body = parts.body.slice(0, parts.body.size, parts.body.type);

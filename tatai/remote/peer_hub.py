@@ -441,6 +441,8 @@ class _PeerWorker:
         self._connected_event = None
         self._window_event = None
         self._broker_grant = None
+        self._watched_session_id = None
+        self._broker_watch_lock = asyncio.Lock()
         self._broker_topics = OrderedDict()
         self._broker_fetches = {}
         self._broker_ready = asyncio.Event()
@@ -928,6 +930,7 @@ class _PeerWorker:
     def _reset_broker(self):
         with self._lock:
             self._broker_grant = None
+            self._watched_session_id = None
             self._broker_topics.clear()
             self._broker_ready.clear()
             self._sessions_mirror = None
@@ -964,7 +967,7 @@ class _PeerWorker:
             self._broker_ready.set()
             self._cancel_mirror_tasks()
             if self._mirror_enabled:
-                for topic in ('board:summary', 'board:sessions'):
+                for topic in ('board:summary', 'board:sessions', 'board:approvals'):
                     await self._broker_sub(topic, BrokerSubFlags.SUBSCRIBE)
 
     async def _broker_sub(self, topic, flags, *, reset=False):
@@ -990,51 +993,84 @@ class _PeerWorker:
             state['subscribed'] = flags == BrokerSubFlags.SUBSCRIBE
 
     @staticmethod
-    def _broker_path(path):
+    def _broker_route(path):
         parsed = urlsplit(path)
         params = parse_qs(parsed.query, keep_blank_values=True)
         if parsed.path == '/api/summary' and not params:
-            return 'board:summary'
+            return 'board:summary', None
+        if parsed.path == '/api/approvals' and (not params or params == {'state': ['pending']}):
+            return 'board:approvals', None
         if parsed.path == '/api/sessions':
             if (params.keys() - {'detail', 'include_archived', 'since_rev'}
                     or params.get('include_archived') not in (['0'], ['false'], ['no'])
                     or params.get('detail', ['slim']) != ['slim']):
                 return None
-            return 'board:sessions'
+            return 'board:sessions', None
         match = re.fullmatch(r'/api/sessions/([a-zA-Z0-9-]+)/messages', parsed.path)
         if (match and not (params.keys() - {'tail', 'since', 'rev', 'stamp', 'pv', 'ws',
                                               'max_delta', 'tail_fallback', 'include_meta'})
                 and params.get('include_meta', ['0']) == ['0']):
-            return 'session:' + match[1] + ':messages'
-        match = re.fullmatch(r'/api/sessions/([a-zA-Z0-9-]+)/meta', parsed.path)
+            return 'session:' + match[1] + ':messages', None
+        match = re.fullmatch(r'/api/sessions/([a-zA-Z0-9-]+)/(meta|questions|followup|confirmation|team)', parsed.path)
         if match and not params:
-            return 'session:' + match[1] + ':meta'
+            return 'session:' + match[1] + ':meta', None if match[2] == 'meta' else match[2]
         return None
 
-    async def _broker_get(self, topic, timeout):
-        state = self._broker_topics.get(topic)
-        if state and state['doc'] is not None and state['subscribed']:
-            with self._lock:
-                return state['doc']
-        future = self._broker_fetches.get(topic)
-        if future is None:
-            future = asyncio.get_running_loop().create_future()
-            self._broker_fetches[topic] = future
+    @staticmethod
+    def _broker_path(path):
+        route = _PeerWorker._broker_route(path)
+        return route[0] if route else None
+
+    async def _broker_get(self, topic, timeout, *, watch=True):
+        # Switching and registering a fetch must be atomic with respect to other
+        # readers; install the future before sending so an immediate SYNC is kept.
+        async with self._broker_watch_lock:
+            flags = BrokerSubFlags.FETCH_ONCE
+            if topic.startswith('board:'):
+                if self._mirror_enabled:
+                    flags = BrokerSubFlags.SUBSCRIBE
+            else:
+                match = re.fullmatch(r'session:([^:]+):(messages|meta)', topic)
+                if match and watch and self._viewer_active:
+                    sid = match[1]
+                    if sid != self._watched_session_id:
+                        old = self._watched_session_id
+                        if old is not None:
+                            for leaf in ('messages', 'meta'):
+                                await self._broker_sub('session:' + old + ':' + leaf,
+                                                       BrokerSubFlags.UNSUBSCRIBE)
+                        self._watched_session_id = sid
+                    flags = BrokerSubFlags.SUBSCRIBE
+            state = self._broker_topics.get(topic)
+            if (flags == BrokerSubFlags.SUBSCRIBE and state and state['doc'] is not None
+                    and state['subscribed']):
+                with self._lock:
+                    return state['doc']
+            future = self._broker_fetches.get(topic)
+            created = future is None
+            if created:
+                future = asyncio.get_running_loop().create_future()
+                self._broker_fetches[topic] = future
+                def expire():
+                    if not future.done():
+                        future.set_exception(PeerError('远程电脑响应超时', status=504, code='peer_timeout'))
+                timer = asyncio.get_running_loop().call_later(timeout, expire)
+                def finished(done):
+                    timer.cancel()
+                    # Retrieve errors even if every waiter was cancelled.
+                    if not done.cancelled():
+                        done.exception()
+                    if self._broker_fetches.get(topic) is done:
+                        self._broker_fetches.pop(topic, None)
+                future.add_done_callback(finished)
             try:
-                await self._broker_sub(topic, BrokerSubFlags.SUBSCRIBE if self._viewer_active else BrokerSubFlags.FETCH_ONCE)
+                if created or flags == BrokerSubFlags.SUBSCRIBE:
+                    await self._broker_sub(topic, flags)
             except BaseException:
-                self._broker_fetches.pop(topic, None)
-                future.cancel()
-                raise
-            def expire():
-                if not future.done():
-                    future.set_result(None)
-            timer = asyncio.get_running_loop().call_later(timeout, expire)
-            def finished(done):
-                timer.cancel()
-                if self._broker_fetches.get(topic) is done:
+                if created:
                     self._broker_fetches.pop(topic, None)
-            future.add_done_callback(finished)
+                    future.cancel()
+                raise
         try:
             return await asyncio.wait_for(asyncio.shield(future), timeout)
         finally:
@@ -1055,6 +1091,8 @@ class _PeerWorker:
             if future and not future.done():
                 if env.status == BrokerStatus.UP_TO_DATE and state['doc'] is not None:
                     future.set_result(state['doc'])
+                elif env.status == BrokerStatus.MISS_TIMEOUT:
+                    future.set_exception(PeerError('远程电脑响应超时', status=504, code='peer_timeout'))
                 elif env.status not in (BrokerStatus.SENT, BrokerStatus.UP_TO_DATE):
                     future.set_result(None)
             return
@@ -1208,7 +1246,7 @@ class _PeerWorker:
                 pass
         if self._broker_grant is not None:
             grant = self._broker_grant
-            for topic in ('board:summary', 'board:sessions'):
+            for topic in ('board:summary', 'board:sessions', 'board:approvals'):
                 await self._broker_sub(topic, BrokerSubFlags.SUBSCRIBE)
             try:
                 await asyncio.Future()
@@ -1452,7 +1490,7 @@ class _PeerWorker:
             return 304, headers, b''
         return 200, headers, response
 
-    async def request_http(self, method, path_with_query, headers=(), body=b'', timeout=25.0):
+    async def request_http(self, method, path_with_query, headers=(), body=b'', timeout=25.0, *, broker_watch=True):
         self._begin_demand()
         writes = method not in ('GET', 'HEAD')
         if writes:
@@ -1462,24 +1500,15 @@ class _PeerWorker:
             self._invalidate_mirror()
         try:
             session = await self._ensure_connected(timeout=min(8.0, timeout))
-            topic = self._broker_path(path_with_query) if method == 'GET' and not body else None
-            if topic and self._broker_grant is not None:
-                doc = await self._broker_get(topic, timeout)
+            route = self._broker_route(path_with_query) if method == 'GET' and not body else None
+            if route and self._broker_grant is not None:
+                topic, field = route
+                doc = await self._broker_get(topic, timeout, watch=broker_watch)
+                if field is not None:
+                    doc = doc.get(field) if isinstance(doc, dict) else None
                 if doc is not None:
                     parsed = urlsplit(path_with_query)
                     params = parse_qs(parsed.query, keep_blank_values=True)
-                    if topic.endswith(':messages') and isinstance(doc, dict):
-                        sid = topic[len('session:'):-len(':messages')] if topic.startswith('session:') else None
-                        mirror = self._sessions_mirror or {}
-                        row = mirror.get('rows_by_id', {}).get(sid) or {}
-                        expected_stamp = row.get('content_stamp')
-                        if not expected_stamp and sid:
-                            board = self._broker_topics.get('board:sessions', {}).get('doc') or {}
-                            row = next((r for r in board.get('sessions', [])
-                                        if isinstance(r, dict) and r.get('session_id') == sid), {})
-                            expected_stamp = row.get('content_stamp')
-                        if expected_stamp and doc.get('stamp') != expected_stamp:
-                            doc = None
                     if topic.endswith(':messages') and isinstance(doc, dict):
                         cached_ws = (doc.get('window_start') if doc.get('window_start') is not None
                                      else doc.get('start', 0))
@@ -1502,6 +1531,13 @@ class _PeerWorker:
                                 doc = {**doc, 'messages': [], 'start': cached_total, 'total': cached_total,
                                        'window_start': req_ws, 'has_more': req_ws > 0, 'delta': False,
                                        'unchanged': True, 'window_reset': False}
+                            elif (req_since is not None and cached_ws < req_since
+                                  and isinstance(messages, list) and len(messages) > 0):
+                                doc = {**doc, 'start': cached_ws, 'total': cached_total,
+                                       'window_start': req_ws, 'has_more': req_ws > 0, 'delta': False,
+                                       'unchanged': False, 'window_reset': False, 'broker_tail_splice': True}
+                                for key in ('window_sig', 'prefix_sig_v2', 'prefix_sig'):
+                                    doc.pop(key, None)
                             else:
                                 doc = None
                         else:
@@ -2024,13 +2060,14 @@ class PeerHub:
             loop.call_soon_threadsafe(worker.reconnect)
         return worker.snapshot()
 
-    def proxy_http(self, agent_id, method, path_with_query, headers=(), body=b'', timeout=25.0):
+    def proxy_http(self, agent_id, method, path_with_query, headers=(), body=b'', timeout=25.0, *, broker_watch=True):
         with self._lock:
             worker = self._workers.get(agent_id)
         if worker is None:
             raise PeerError('未找到该远程电脑', status=404, code='not_found')
         return self._call_coro(
-            worker.request_http(method, path_with_query, headers=headers, body=body, timeout=timeout),
+            worker.request_http(method, path_with_query, headers=headers, body=body, timeout=timeout,
+                                broker_watch=broker_watch),
             timeout=timeout + 2.0,
         )
 

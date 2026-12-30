@@ -77,27 +77,21 @@ test('remote list cold start only fetches cold unread completions', async () => 
   f.scope.tasks[0].status = 'running';
   f.scope.tasks[1].unread = true;
   await f.scope.prefetchConversations(['s1', 's2']);
-  assert.deepEqual(f.requests, ['/api/sessions/s1/messages?tail=40&pv=3','/api/sessions/s0/messages?tail=40&pv=3']);
+  assert.deepEqual(f.requests, ['/api/sessions/s1/messages?tail=40&pv=3','/api/sessions/s2/messages?tail=40&pv=3']);
 });
 
-test('a remote computer refreshes at most four active stale caches, two at a time', async () => {
+test('a remote computer skips running and read opened caches', async () => {
   const f = fixture({remoteComputer: true});
   for (let i = 0; i < 5; i++) {f.warm('s' + i); f.scope.tasks[i].status='running';}
-  f.warm('s5', {stamp: 'new'});
-  f.warm('s6', {revision: -1});
-  f.warm('s7', {messages: []});
-  f.opened.add('s8');
-  f.cached.set('s9', f.cached.get('s0'));
-  for (const task of f.scope.tasks.slice(5, 10)) task.updated_at += 100;
+  f.warm('s5');
   await f.scope.prefetchConversations();
-  assert.deepEqual(f.requests, [
-    '/api/sessions/s0/messages?since=1&ws=0&max_delta=80&rev=1&stamp=old&pv=3',
-    '/api/sessions/s1/messages?since=1&ws=0&max_delta=80&rev=1&stamp=old&pv=3',
-    '/api/sessions/s2/messages?since=1&ws=0&max_delta=80&rev=1&stamp=old&pv=3',
-    '/api/sessions/s3/messages?since=1&ws=0&max_delta=80&rev=1&stamp=old&pv=3',
-  ]);
-  assert.equal(f.peak, 2);
+  assert.deepEqual(f.requests, []);
+  f.scope.tasks[0].status='completed';
+  f.scope.tasks[0].unread=true;
+  await f.scope.prefetchConversations();
+  assert.deepEqual(f.requests, ['/api/sessions/s0/messages?since=1&ws=0&max_delta=80&tail_fallback=40&rev=1&stamp=old&pv=3']);
   assert.equal(f.cached.get('s0').stamp, 'new');
+  assert.equal(f.requestOptions[0].brokerWatch, false);
 });
 
 test('remote row intent can fetch a cold conversation', async () => {
@@ -106,13 +100,13 @@ test('remote row intent can fetch a cold conversation', async () => {
   assert.deepEqual(f.requests, ['/api/sessions/s12/messages?tail=40&pv=3']);
 });
 
-test('remote background prefix drift does not retry with full history', async () => {
+test('remote running prefix drift causes no background request', async () => {
   const f = fixture({relay: true});
   f.warm('s0');
   f.scope.tasks[0].status='running';
   f.messageResponse = () => ({start: 1, prefix_sig: 'changed', messages: [], revision: 2, stamp: 'new'});
   await f.scope.prefetchConversations();
-  assert.deepEqual(f.requests, ['/api/sessions/s0/messages?since=1&ws=0&max_delta=80&rev=1&stamp=old&pv=3']);
+  assert.deepEqual(f.requests, []);
   assert.equal(f.cached.get('s0').stamp, 'old');
 });
 
@@ -120,7 +114,7 @@ test('background prefetch waits for the selected message request', async () => {
   const f = fixture({relay: true});
   f.scope.selected = 's0';
   f.warm('s1');
-  f.scope.tasks[1].status='running';
+  f.scope.tasks[1].unread=true;
   const foreground = deferred();
   f.scope.messagesBusy = foreground.promise;
   const scheduled = f.scope.prefetchConversations();
@@ -129,7 +123,7 @@ test('background prefetch waits for the selected message request', async () => {
   f.scope.messagesBusy = null;
   foreground.resolve();
   await scheduled;
-  assert.deepEqual(f.requests, ['/api/sessions/s1/messages?since=1&ws=0&max_delta=80&rev=1&stamp=old&pv=3']);
+  assert.deepEqual(f.requests, ['/api/sessions/s1/messages?since=1&ws=0&max_delta=80&tail_fallback=40&rev=1&stamp=old&pv=3']);
 });
 
 for (const relay of [false, true]) {
@@ -226,7 +220,7 @@ for (const [reason, interrupt] of [
     f.warm('s1');
     f.warm('s2');
     f.warm('s3');
-    for(const task of f.scope.tasks.slice(0,4))task.status='running';
+    for(const task of f.scope.tasks.slice(0,4))task.unread=true;
     const gate = deferred();
     f.gate = () => gate.promise;
     const scheduled = f.scope.prefetchConversations();
@@ -243,7 +237,7 @@ for (const autoSelect of [false, true]) {
   test((autoSelect ? 'desktop auto-selection' : 'selected session refresh') + ' synchronizes before background prefetch', async () => {
     const f = fixture({relay: true, desktop: autoSelect});
     f.warm('s1');
-    f.scope.tasks[1].status='running';
+    f.scope.tasks[1].needs_input=true;
     const gate = deferred();
     f.gate = url => url.split('?')[0].endsWith('/s0/messages') ? gate.promise : undefined;
     f.scope.loadMessages = () => f.scope.fetchBoardJson('/api/sessions/s0/messages?tail=40&pv=3');
@@ -263,7 +257,7 @@ for (const autoSelect of [false, true]) {
     await turn();
     assert.deepEqual(f.requests, [
       '/api/sessions/s0/messages?tail=40&pv=3',
-      '/api/sessions/s1/messages?since=1&ws=0&max_delta=80&rev=1&stamp=old&pv=3',
+      '/api/sessions/s1/messages?since=1&ws=0&max_delta=80&tail_fallback=40&rev=1&stamp=old&pv=3',
     ]);
   });
 }
@@ -281,18 +275,18 @@ for (const intent of [false, true]) {
   });
 }
 
-test('running remote prefetch retains its cooldown after the concurrency increase', async () => {
+test('running remote sessions are never prefetched, even unread or newly completed candidates', async () => {
   const f = fixture({relay: true});
   f.scope.tasks[0].status = 'running';
+  f.scope.tasks[0].unread = true;
   f.warm('s0');
+  await f.scope.prefetchConversations(['s0']);
+  await f.scope.prefetchConversations();
+  assert.deepEqual(f.requests, []);
+  f.scope.tasks[0].status = 'completed';
   await f.scope.prefetchConversations();
   assert.equal(f.requests.length, 1);
-  f.warm('s0');
-  await f.scope.prefetchConversations();
-  assert.equal(f.requests.length, 1);
-  vm.runInContext('for(const [key,at] of remoteRunningPrefetchedAt)remoteRunningPrefetchedAt.set(key,at-10000)', f.scope);
-  await f.scope.prefetchConversations();
-  assert.equal(f.requests.length, 2);
+  assert.equal(f.cached.get('s0').stamp, 'new');
 });
 
 test('canceling a hover prefetch aborts its read and prevents a late cache write', async () => {
@@ -371,4 +365,37 @@ test('unread holds exclude guests, selected, viewed, running and integrator sess
   f.scope.releaseUnreadPrefetchHold('','s5','new',{cached:false});
   f.scope.isShareGuest=()=>true;
   assert.equal(f.scope.applyUnreadPrefetchHolds(f.scope.tasks,{authoritative:true}),f.scope.tasks);
+});
+
+for (const remote of [{relay:true}, {remoteComputer:true}]) {
+  test(`remote scheduled prefetch selects only settled unread and human-action replies (${JSON.stringify(remote)})`, async () => {
+    const f=fixture({...remote,count:14});
+    const states=[
+      {status:'running',unread:true}, {status:'starting',unread:true}, {status:'launching',unread:true},
+      {team:{enabled:true,status:'running'},unread:true},
+      {unread:true}, {status:'running',needs_input:true}, {status:'running',needs_approval:true},
+      {status:'running',pending_approvals:'2'}, {status:'running',awaiting:'question'},
+      {team:{enabled:true,status:'paused_checkpoint'}},
+      {team:{enabled:true,final_gate_state:{status:'fuse_warning'}}},
+      {status:'completed'}, {status:'completed'}, {status:'completed',pinned:true},
+    ];
+    states.forEach((state,i)=>Object.assign(f.scope.tasks[i],state));
+    f.opened.add('s13');
+    await f.scope.prefetchConversations(['s11','s0']);
+    assert.deepEqual(f.requests.map(url=>url.split('/')[3]),['s11','s4','s5','s6','s7','s8','s9','s10']);
+    assert.ok(f.requestOptions.every(opts=>opts.brokerWatch===false&&opts.background===true&&opts.priority==='low'));
+  });
+}
+
+test('running classifier respects enabled team state, human action and legacy hold override',()=>{
+  const f=fixture({count:1});
+  for(const status of ['running','starting','launching'])assert.equal(f.scope.isActivelyRunningTask({status}),true);
+  for(const action of [{needs_input:true},{needs_approval:true},{pending_approvals:'1'},{awaiting:'question'}])
+    assert.equal(f.scope.isActivelyRunningTask({status:'running',...action}),false);
+  assert.equal(f.scope.isActivelyRunningTask({status:'completed',team:{enabled:true,status:'running'}}),true);
+  assert.equal(f.scope.isActivelyRunningTask({status:'running',team:{enabled:true,status:'paused_checkpoint'}}),false);
+  assert.equal(f.scope.isActivelyRunningTask({status:'completed',team:{status:'running'}}),false);
+  f.scope.tasks[0].unread=true;
+  f.scope.isRunning=()=>true;
+  assert.equal(f.scope.applyUnreadPrefetchHolds(f.scope.tasks,{authoritative:true})[0]._unreadPrefetchHeld,undefined);
 });

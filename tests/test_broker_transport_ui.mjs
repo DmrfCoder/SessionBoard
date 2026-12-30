@@ -10,7 +10,7 @@ import {ShareRelayConnection} from '../web/src/remote/share-connection.js';
 import {generateIdentity} from '../web/src/relay/crypto.js';
 import {b64urlEncode} from '../web/src/relay/bytes.js';
 import {relayFetch, createRelayTransport} from '../web/src/net/relay.js';
-import {BrokerKind as K, BrokerScope as S, BrokerSubFlags as F, EnvelopeType as T} from '../web/src/relay/constants.js';
+import {BrokerKind as K, BrokerStatus as BS, BrokerScope as S, BrokerSubFlags as F, EnvelopeType as T} from '../web/src/relay/constants.js';
 import {sealBrokerBlob, splitBrokerChunks, topicIdFor} from '../web/src/relay/broker_crypto.js';
 
 const agentId = new Uint8Array(32).fill(7), channelId = new Uint8Array(16).fill(9), channelKey = new Uint8Array(32).fill(13);
@@ -54,7 +54,7 @@ test('canonical owner reads and compatibility message cursors use the mirror wit
     'board:sessions': {sessions: [{session_id: 'a'}], sessions_rev: 'r1', include_archived: false},
     'board:approvals': {approvals: []},
     'session:a:messages': {messages: [{text: 'cached'}], revision: 1, stamp: 'new'},
-    'session:a:meta': {session_id: 'a', questions: {questions: []}, followup: {followup: null, outbox: []}, confirmation: {enabled: false}},
+    'session:a:meta': {session_id: 'a', questions: {questions: []}, followup: {followup: null, outbox: []}, confirmation: {enabled: false}, team: {enabled: true, status: 'running'}},
   };
   for (const [topic, value] of Object.entries(data)) await f.cache(topic, value);
   for (const [path, expected] of [
@@ -64,6 +64,7 @@ test('canonical owner reads and compatibility message cursors use the mirror wit
     ['/api/sessions/a/questions', data['session:a:meta'].questions],
     ['/api/sessions/a/followup', data['session:a:meta'].followup],
     ['/api/sessions/a/confirmation', data['session:a:meta'].confirmation],
+    ['/api/sessions/a/team', data['session:a:meta'].team],
   ]) assert.deepEqual(await (await relayFetch(f.connection, path)).json(), expected);
   for (const path of ['/api/sessions/a/messages', '/api/sessions/a/messages?tail=40&pv=3',
     '/api/sessions/a/messages?since=1&ws=0&max_delta=80&tail_fallback=40&rev=1&stamp=old&pv=3']) {
@@ -130,9 +131,9 @@ test('independent share mirror serves only its session, never owner data or anot
     const json = await (await relayFetch(f.connection, path)).json(); assert.equal(json.fallback, undefined);
   }
   assert.equal(f.client.requests.length, 0);
-  for (const path of ['/api/summary', '/api/sessions', '/api/approvals', '/api/sessions/other/messages', '/api/sessions/other/questions'])
+  for (const path of ['/api/summary', '/api/sessions', '/api/approvals', '/api/sessions/other/messages', '/api/sessions/other/questions', '/api/sessions/shared/team', '/api/share/team'])
     assert.equal((await (await relayFetch(f.connection, path)).json()).fallback, true);
-  assert.equal(f.client.requests.length, 5);
+  assert.equal(f.client.requests.length, 7);
   assert.equal(f.broker.hasGrant(S.OWNER), false);
 });
 
@@ -154,15 +155,16 @@ test('writes, search, archive, media and historical windows retain E2EE, as do v
   assert.equal(f.client.requests.length, 14);
 });
 
-test('cold broker sync failure falls back, while an aborted reader does not open an E2EE stream', async t => {
+test('cold broker 503 and aborted readers never open an E2EE stream', async t => {
   const f = await fixture(); t.after(() => f.broker.close());
-  const read = relayFetch(f.connection, '/api/summary'); await turn();
+  const read = relayFetch(f.connection, '/api/summary');
+  const rejected = assert.rejects(read, err => err instanceof TypeError && err.cause?.brokerStatus === BS.MISS_TIMEOUT); await turn();
   await f.client.onBrokerEnvelope({type: T.CLIENT_BROKER_SYNC, channelId, topicId: await topicIdFor(channelKey, 'board:summary'), status: 503, latestSeq: 0n});
-  assert.equal((await (await read).json()).fallback, true);
+  await rejected;
   const controller = new AbortController();
   const aborted = relayFetch(f.connection, '/api/sessions/a/messages', {signal: controller.signal});
   await turn(); controller.abort(); await assert.rejects(aborted, {name: 'AbortError'});
-  assert.equal(f.client.requests.length, 1);
+  assert.equal(f.client.requests.length, 0);
 });
 
 test('legacy remote message quiet window is device/stamp specific and explicit full reload bypasses it', async () => {
@@ -340,18 +342,21 @@ test('explicit metadata, history and final-only messages bypass owner and share 
   }
 });
 
-test('older loaded windows stay unchanged only for matching version and total; changes use E2EE', async t => {
+test('older loaded windows stay unchanged for matching version and splice overlapping updates', async t => {
   const f = await fixture(); t.after(() => f.broker.close());
   const cached = {messages: ['a', 'b'], window_start: 10, total: 12, stamp: 'same', revision: 3};
   await f.cache('session:a:messages', cached);
   const query = '/api/sessions/a/messages?ws=2&since=12&stamp=same&rev=3&pv=3';
   assert.deepEqual(await (await relayFetch(f.connection, query)).json(), {...cached, messages: [], start: 12,
     window_start: 2, has_more: true, delta: false, unchanged: true, window_reset: false});
-  for (const path of [query.replace('stamp=same', 'stamp=old'), query.replace('rev=3', 'rev=2'), query.replace('since=12', 'since=11')])
-    assert.equal((await (await relayFetch(f.connection, path)).json()).fallback, true);
+  for (const path of [query.replace('stamp=same', 'stamp=old'), query.replace('rev=3', 'rev=2'), query.replace('since=12', 'since=11')]) {
+    const json = await (await relayFetch(f.connection, path)).json();
+    assert.equal(json.broker_tail_splice, true); assert.equal(json.start, 10); assert.equal(json.window_start, 2);
+    assert.equal(json.window_reset, false); assert.deepEqual(json.messages, cached.messages);
+  }
   const sameWindow = await (await relayFetch(f.connection, query.replace('ws=2', 'ws=10'))).json();
   assert.equal(sameWindow.window_reset, true); assert.deepEqual(sameWindow.messages, cached.messages);
-  assert.equal(f.client.requests.length, 3);
+  assert.equal(f.client.requests.length, 0);
   assert.deepEqual(f.broker.getCachedJson('session:a:messages'), cached);
 });
 
@@ -364,33 +369,33 @@ test('history guard supports legacy start and inferred totals in the share mirro
   assert.deepEqual(json.messages, []); assert.equal(f.client.requests.length, 0);
 });
 
-test('broker timeout budgets distinguish foreground, prefetch and override; timeouts fall back', async t => {
+test('broker timeout budgets align all reads at 9000ms, retain overrides and never penetrate', async t => {
   const f = await fixture(); t.after(() => f.broker.close());
   const budgets = [];
-  f.broker.fetchOnce = async (topic, options) => { budgets.push(options.timeoutMs); throw new Error('broker fetch timeout'); };
+  f.broker.fetchOnce = async (topic, options) => { budgets.push(options.timeoutMs); throw Object.assign(new Error('broker fetch timeout'), {brokerCode: 'timeout'}); };
   for (const init of [{}, {priority: 'low'}, {background: true}, {brokerWatch: false}, {brokerTimeoutMs: 7}])
-    assert.equal((await (await relayFetch(f.connection, '/api/sessions/a/messages', init)).json()).fallback, true);
-  assert.deepEqual(budgets, [1800, 3000, 3000, 3000, 7]);
-  assert.equal(f.client.requests.length, 5);
+    await assert.rejects(relayFetch(f.connection, '/api/sessions/a/messages', init), err => err.cause?.brokerCode === 'timeout');
+  assert.deepEqual(budgets, [9000, 9000, 9000, 9000, 7]);
+  assert.equal(f.client.requests.length, 0);
 });
 
-test('real cold fetch deadline promptly opens E2EE fallback', async t => {
+test('real cold fetch deadline rejects without E2EE fallback', async t => {
   const f = await fixture(); t.after(() => f.broker.close());
-  const json = await (await relayFetch(f.connection, '/api/sessions/a/messages', {brokerTimeoutMs: 5})).json();
-  assert.equal(json.fallback, true); assert.equal(f.broker.stats().pendingFetches, 0);
-  assert.equal(f.client.requests.length, 1);
+  await assert.rejects(relayFetch(f.connection, '/api/sessions/a/messages', {brokerTimeoutMs: 5}), err => err.cause?.brokerCode === 'timeout');
+  assert.equal(f.broker.stats().pendingFetches, 0);
+  assert.equal(f.client.requests.length, 0);
 });
 
 for(const source of ['live','fetch']){
-  test(`expected stamp rejects stale ${source} broker snapshots and immediately falls back`,async t=>{
+  test(`expected stamp mismatch accepts ${source} broker snapshots without penetration`,async t=>{
     const f=await fixture();t.after(()=>f.broker.close());
     const topic='session:a:messages';
     if(source==='live')await f.cache(topic,{stamp:'old',revision:1,messages:[{text:'old'}]});
     else f.broker.fetchOnce=async()=>{await f.cache(topic,{stamp:'old',revision:1,messages:[{text:'old'}]});return f.broker.getCachedJson(topic);};
     const response=await relayFetch(f.connection,'/api/sessions/a/messages?tail=40&pv=3',
       {expectedStamp:'new',brokerWatch:false});
-    assert.deepEqual(await response.json(),{fallback:true});
-    assert.equal(f.client.requests.length,1);
+    assert.deepEqual((await response.json()).messages,[{text:'old'}]);
+    assert.equal(f.client.requests.length,0);
   });
 }
 test('matching expected stamp retains broker history-page protection',async t=>{
@@ -416,4 +421,45 @@ test('expectedQuestionIds rejects stale empty broker meta cache and falls back t
   assert.equal(freshJson.pending.length,1);
   assert.equal(freshJson.pending[0].id,'q-1');
   assert.equal(f.client.requests.length,1);
+});
+
+
+test('explicit cloud refusal or mirror budget failure retains E2EE, other live failures do not', async t => {
+  for (const status of [BS.NOT_FOUND, BS.FORBIDDEN, BS.MISS_TIMEOUT, 500]) {
+    const f = await fixture(); t.after(() => f.broker.close());
+    const read = relayFetch(f.connection, '/api/summary');
+    const outcome = status === BS.NOT_FOUND || status === BS.FORBIDDEN
+      ? read.then(async response => assert.deepEqual(await response.json(), {fallback: true}))
+      : assert.rejects(read, err => err instanceof TypeError && err.cause?.brokerStatus === status);
+    await turn();
+    await f.client.onBrokerEnvelope({type: T.CLIENT_BROKER_SYNC, channelId,
+      topicId: await topicIdFor(channelKey, 'board:summary'), status, latestSeq: 0n});
+    await outcome;
+    assert.equal(f.client.requests.length, status === BS.NOT_FOUND || status === BS.FORBIDDEN ? 1 : 0);
+  }
+  const f = await fixture(); t.after(() => f.broker.close());
+  f.broker.fetchOnce = async () => { throw new RangeError('mirror budget exceeded'); };
+  assert.deepEqual(await (await relayFetch(f.connection, '/api/summary')).json(), {fallback: true});
+  f.broker.fetchOnce = async () => { await f.client.onChannelKey(grant(S.OWNER, {flags: 2})); throw new Error('revoked'); };
+  assert.deepEqual(await (await relayFetch(f.connection, '/api/summary')).json(), {fallback: true});
+  assert.equal(f.client.requests.length, 2);
+});
+
+test('tail splice removes incompatible prefix signatures and only a real gap uses E2EE', async t => {
+  for (const scope of [S.OWNER, S.SHARE]) {
+    const f = await fixture(scope); t.after(() => f.broker.close());
+    const topic = scope === S.OWNER ? 'session:a:messages' : 'share:messages';
+    const path = scope === S.OWNER ? '/api/sessions/a/messages' : '/api/share/messages';
+    const cached = {messages: [{text: 'anchor'}, {text: 'streaming updated'}], window_start: 10,
+      total: 12, stamp: 'new', revision: 2, window_sig: 'tail', prefix_sig_v2: 'tail', prefix_sig: 'tail'};
+    await f.cache(topic, cached);
+    const json = await (await relayFetch(f.connection, `${path}?ws=2&since=12&stamp=old&rev=1`)).json();
+    assert.equal(json.broker_tail_splice, true); assert.equal(json.start, 10); assert.equal(json.window_start, 2);
+    for (const key of ['window_sig', 'prefix_sig_v2', 'prefix_sig']) assert.equal(Object.hasOwn(json, key), false);
+    assert.equal(f.client.requests.length, 0);
+    for (const since of [10, 9])
+      assert.deepEqual(await (await relayFetch(f.connection, `${path}?ws=2&since=${since}&stamp=old&rev=1`)).json(), {fallback: true});
+    assert.equal(f.client.requests.length, 2);
+    assert.deepEqual(f.broker.getCachedJson(topic), cached);
+  }
 });

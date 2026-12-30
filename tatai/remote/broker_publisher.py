@@ -11,6 +11,7 @@ import os
 import threading
 import time
 from collections import OrderedDict
+from copy import deepcopy
 
 from . import broker_crypto as bc
 from .agent import (BrokerReady, BrokerDemandChanged, BrokerPullRequested, SessionOpened,
@@ -106,7 +107,7 @@ class _Channel:
 
 class BrokerPublisher:
     def __init__(self, connector, local_server, data_dir, connector_token, *, call=None,
-                 reader=None, stamp_reader=None, debounce=0.6, max_hot_sessions=16):
+                 reader=None, stamp_reader=None, debounce=0.5, min_interval=5.0, max_hot_sessions=8):
         self.connector = connector
         self.server = local_server
         self.keys = BrokerKeyStore(data_dir)
@@ -115,6 +116,10 @@ class BrokerPublisher:
         self._reader = reader
         self._stamp_reader = stamp_reader
         self.debounce = debounce
+        self.min_interval = min_interval
+        self._dirty_since = time.monotonic()
+        self._last_flush_at = None
+        self._urgent_dirty = False
         self.max_hot_sessions = max(0, min(32, max_hot_sessions))
         self._condition = threading.Condition(threading.RLock())
         self._channels = {}
@@ -158,6 +163,8 @@ class BrokerPublisher:
         if changed_sids is None and seq is not None and not isinstance(seq, int):
             changed_sids = seq
         with self._condition:
+            if self._dirty_since is None:
+                self._dirty_since = time.monotonic()
             self._dirty = True
             self._change_seq += 1
             if changed_sids is None:
@@ -282,6 +289,8 @@ class BrokerPublisher:
                 if channel is not None:
                     demanded = set(event.topic_ids) if event.subscriber_count else set()
                     if demanded - channel.demanded or (event.subscriber_count and not channel.subscribers):
+                        self._urgent_dirty = True
+                        self._dirty_since = time.monotonic()
                         self._dirty = True
                         self._all_sids_dirty = True
                     channel.subscribers = event.subscriber_count
@@ -502,7 +511,7 @@ class BrokerPublisher:
             if indexed is not None:
                 indexed[1].snapshot = None
 
-    def _publish(self, channel, topic, generation, force=False):
+    def _publish(self, channel, topic, generation, force=False, prepared=None):
         from tatai.web.inprocess import ResponseTooLarge
         with self._condition:
             if generation != self._generation or not self._ready or self._stopping:
@@ -531,7 +540,7 @@ class BrokerPublisher:
                 and topic.payload_hash is not None and topic.stamp == stamp):
             return
         try:
-            payload = self._read(channel, topic)
+            payload = self._read(channel, topic) if prepared is None else prepared
             if topic.name == 'board:sessions':
                 payload = dict(payload, rev=payload['sessions_rev'])
                 if (not force and isinstance(topic.snapshot, dict)
@@ -602,23 +611,6 @@ class BrokerPublisher:
                 self._metrics['publications'] += 1
                 self._metrics['delta' if kind == K.DELTA else 'snapshot'] += 1
                 self._metrics['bytes'] += len(blob)
-                if topic.name == 'board:sessions':
-                    rows = payload.get('sessions', [])
-                    hot = sorted((row for row in rows if row.get('status') in {'running', 'starting', 'launching'}
-                                  or row.get('needs_input') or row.get('needs_approval') or row.get('awaiting')
-                                  or row.get('unread')),
-                                 key=lambda row: (bool(row.get('needs_input') or row.get('needs_approval') or row.get('awaiting')),
-                                 row.get('status') in {'running', 'starting', 'launching'}, bool(row.get('unread')),
-                                 row.get('last_activity_at') or row.get('updated_at') or 0), reverse=True)
-                    completed = sorted((r for r in rows if r.get('status') == 'completed' and r.get('unread')),
-                                       key=lambda r: r.get('last_activity_at') or r.get('updated_at') or 0,
-                                       reverse=True)
-                    selected = dict.fromkeys(r['session_id'] for r in completed[:self.max_hot_sessions // 2])
-                    for row in hot:
-                        if len(selected) >= self.max_hot_sessions:
-                            break
-                        selected.setdefault(row['session_id'], None)
-                    channel.hot = {self._register(channel, 'session:' + sid + ':messages') for sid in selected}
         self._call(commit)
         return changed_session_ids
 
@@ -656,8 +648,41 @@ class BrokerPublisher:
                     self._pulls.discard(pair)
                 done.add(pair)
 
+    @staticmethod
+    def _is_actively_running(row):
+        if row.get('needs_input') or row.get('needs_approval') or row.get('awaiting'):
+            return False
+        team = row.get('team') or {}
+        if team.get('enabled'):
+            return team.get('status') == 'running'
+        return row.get('status') in {'running', 'starting', 'launching'}
+
+    def _select_hot(self, channel, payload, previous):
+        before = {r['session_id']: r for r in (previous or {}).get('sessions', ())}
+        candidates = []
+        changed = set()
+        for row in payload.get('sessions', ()):
+            sid = row['session_id']
+            old = before.get(sid)
+            if old != row:
+                changed.add(sid)
+            team = row.get('team') or {}
+            human = bool(row.get('needs_input') or row.get('needs_approval') or row.get('awaiting')
+                         or team.get('status') == 'paused_checkpoint'
+                         or (team.get('final_gate_state') or {}).get('status') == 'fuse_warning')
+            completed = bool(old and self._is_actively_running(old) and not self._is_actively_running(row))
+            if (row.get('archived') or row.get('is_repo_integrator') or self._is_actively_running(row)
+                    or not (human or completed or row.get('unread'))):
+                continue
+            candidates.append((row, human, completed))
+        candidates.sort(key=lambda item: (item[1], item[2], bool(item[0].get('unread')),
+                         item[0].get('last_activity_at') or item[0].get('updated_at') or 0), reverse=True)
+        hot = {self._register(channel, 'session:' + row['session_id'] + ':messages')
+               for row, _, _ in candidates[:self.max_hot_sessions]}
+        return hot, changed
+
     def flush_once(self):
-        """A synchronous batch, preempted between every background read by foreground pulls."""
+        """Final replies reach the cache before the list can announce completion."""
         with self._condition:
             if not self._ready or self._stopping:
                 return
@@ -665,60 +690,90 @@ class BrokerPublisher:
         done = self._drain_pulls(generation)
         with self._condition:
             dirty, self._dirty = self._dirty, False
+            self._dirty_since = None
+            self._urgent_dirty = False
             all_dirty, self._all_sids_dirty = self._all_sids_dirty, False
             dirty_sids, self._dirty_sids = self._dirty_sids, set()
-        if dirty:
-            if not all_dirty and dirty_sids:
-                try:
-                    from tatai.core import teams
-                    extra_roots = {
-                        root_sid for sid in dirty_sids
-                        if (root_sid := teams.root_for_worker_session(sid))
-                    }
-                    if extra_roots:
-                        dirty_sids = dirty_sids | extra_roots
-                except Exception:
-                    pass
-            self._refresh_index(all_dirty, dirty_sids)
+        if not dirty:
+            return
+        if not all_dirty and dirty_sids:
+            try:
+                from tatai.core import teams
+                dirty_sids = dirty_sids | {root_sid for sid in dirty_sids
+                                          if (root_sid := teams.root_for_worker_session(sid))}
+            except Exception:
+                pass
+        self._refresh_index(all_dirty, dirty_sids)
         done.update(self._drain_pulls(generation))
         with self._condition:
-            jobs = {(channel.id, topic_id): (channel, channel.topics[topic_id])
-                    for channel in self._channels.values() if dirty and channel.subscribers
-                    for topic_id in (channel.demanded | channel.hot) if topic_id in channel.topics
-                    and (all_dirty or (channel.topics[topic_id].payload_hash is None
-                                      and not channel.topics[topic_id].oversized)
-                         or channel.topics[topic_id].name.startswith('board:')
-                         or (channel.scope.session_id if channel.scope is not None else
-                             channel.topics[topic_id].name.split(':')[1]) in dirty_sids)}
-        for pair, (channel, topic) in jobs.items():
+            channels = [c for c in self._channels.values() if c.subscribers]
+            jobs = {(c.id, tid): (c, c.topics[tid]) for c in channels
+                    for tid in c.demanded if tid in c.topics
+                    and (all_dirty or (c.topics[tid].payload_hash is None and not c.topics[tid].oversized)
+                         or c.topics[tid].name.startswith('board:')
+                         or (c.scope.session_id if c.scope is not None else
+                             c.topics[tid].name.split(':')[1]) in dirty_sids)}
+
+        def publish(channel, topic, prepared=None):
+            pair = (channel.id, topic.id)
             done.update(self._drain_pulls(generation))
             if pair not in done:
-                changed_session_ids = self._publish(channel, topic, generation) or ()
-                if topic.name == 'board:sessions' and changed_session_ids:
-                    with self._condition:
-                        follow_meta = [
-                            (channel, channel.topics[meta_tid])
-                            for changed_sid in changed_session_ids
-                            if (meta_tid := bc.topic_id_for(channel.key.channel_key, f'session:{changed_sid}:meta')) in channel.demanded
-                            and meta_tid in channel.topics
-                            and (channel.id, meta_tid) not in jobs
-                            and (channel.id, meta_tid) not in done
-                        ]
-                    for meta_channel, meta_topic in follow_meta:
-                        done.update(self._drain_pulls(generation))
-                        if (meta_channel.id, meta_topic.id) not in done:
-                            self._publish(meta_channel, meta_topic, generation)
-                        done.update(self._drain_pulls(generation))
+                self._publish(channel, topic, generation, prepared=prepared)
+                done.add(pair)
             done.update(self._drain_pulls(generation))
-        with self._condition:
-            warm = [(c, c.topics[t]) for c in self._channels.values() if dirty and c.subscribers for t in c.hot
-                    if c.topics[t].payload_hash is None and not c.topics[t].oversized
-                    and (c.id, t) not in jobs and (c.id, t) not in done]
-        for channel, topic in warm:
+
+        # Explicitly watched messages take priority over all background work.
+        for channel, topic in jobs.values():
+            if topic.name.endswith(':messages'):
+                publish(channel, topic)
+        for channel in channels:
+            if channel.scope is not None:
+                continue
+            tid = bc.topic_id_for(channel.key.channel_key, 'board:sessions')
+            if tid not in channel.demanded:
+                continue
+            topic = channel.topics[tid]
+            if (topic.error_count and topic.error_stamp == self._change_seq
+                    and time.monotonic() < topic.error_until):
+                continue
             done.update(self._drain_pulls(generation))
-            if (channel.id, topic.id) not in done:
-                self._publish(channel, topic, generation)
+            try:
+                payload = self._read(channel, topic)
+                # Freeze before subsequent reads, which can mutate test or external readers' objects.
+                payload = deepcopy(payload)
+                with self._condition:
+                    if generation != self._generation or not self._ready or self._stopping:
+                        return
+                    new_hot, changed_sids = self._select_hot(channel, payload, topic.snapshot)
+                    old_hot = channel.hot
+            except Exception:
+                self._record_error(channel, topic, generation, self._change_seq, False)
+                continue
             done.update(self._drain_pulls(generation))
+            for hot_tid in sorted(new_hot):
+                with self._condition:
+                    if generation != self._generation:
+                        return
+                    hot_topic = channel.topics.get(hot_tid)
+                if hot_topic is None:
+                    continue
+                sid = hot_topic.name.split(':')[1]
+                if (((hot_topic.payload_hash is None or hot_tid not in old_hot)
+                        and not hot_topic.oversized) or all_dirty
+                        or sid in dirty_sids or sid in changed_sids):
+                    # _publish retains the stamp-aware oversize guard, including unknown stamps.
+                    publish(channel, hot_topic)
+            publish(channel, topic, prepared=payload)
+            with self._condition:
+                if generation == self._generation and self._ready:
+                    channel.hot = new_hot
+            for sid in changed_sids:
+                meta_tid = bc.topic_id_for(channel.key.channel_key, 'session:' + sid + ':meta')
+                if meta_tid in channel.demanded and meta_tid in channel.topics:
+                    jobs.setdefault((channel.id, meta_tid), (channel, channel.topics[meta_tid]))
+        for channel, topic in jobs.values():
+            if not topic.name.endswith(':messages') and topic.name != 'board:sessions':
+                publish(channel, topic)
 
     def _pull_error(self, pair, generation, code):
         def send():
@@ -731,18 +786,36 @@ class BrokerPublisher:
     def _run(self):
         while True:
             with self._condition:
-                while not self._stopping and (not self._ready or not (self._pulls or (self._dirty and any(
-                        c.subscribers for c in self._channels.values())))):
-                    self._condition.wait()
-                if self._stopping:
-                    return
-                deadline = time.monotonic() + self.debounce
-                while not self._stopping and not self._pulls and time.monotonic() < deadline:
-                    self._condition.wait(max(0, deadline - time.monotonic()))
-                if self._stopping:
-                    return
+                while True:
+                    if self._stopping:
+                        return
+                    if not self._ready:
+                        self._condition.wait()
+                        continue
+                    if self._pulls:
+                        generation = self._generation
+                        pull_only = True
+                        break
+                    if not (self._dirty and any(c.subscribers for c in self._channels.values())):
+                        self._condition.wait()
+                        continue
+                    now = time.monotonic()
+                    if self._dirty_since is None:
+                        self._dirty_since = now
+                    deadline = self._dirty_since + self.debounce
+                    if not self._urgent_dirty and self._last_flush_at is not None:
+                        deadline = max(deadline, self._last_flush_at + self.min_interval)
+                    if now < deadline:
+                        self._condition.wait(deadline - now)
+                        continue
+                    pull_only = False
+                    self._last_flush_at = now
+                    break
             try:
-                self.flush_once()
+                if pull_only:
+                    self._drain_pulls(generation)
+                else:
+                    self.flush_once()
             except Exception:
                 LOG.exception('broker publisher batch failed')
 

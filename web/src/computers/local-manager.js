@@ -238,7 +238,15 @@ export function createLocalComputerManager({
             store: createIdbImageStore(),
           })
         : null;
-      entry = createDirectTransport({base: peerBase, fetch: directFetch, images: peerImages});
+      const peerFetch = (path, init) => {
+        if (init?.brokerWatch === false || init?.background === true || init?.priority === 'low') {
+          const headers = new Headers(init.headers);
+          headers.set('X-Tower-Broker-Watch', '0');
+          return directFetch(path, {...init, headers});
+        }
+        return directFetch(path, init);
+      };
+      entry = createDirectTransport({base: peerBase, fetch: peerFetch, images: peerImages});
       peerTransports.set(id, entry);
     }
     return entry;

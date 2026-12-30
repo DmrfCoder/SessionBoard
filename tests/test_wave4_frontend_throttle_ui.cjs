@@ -143,7 +143,7 @@ test('a background request arriving during a list read cannot create an immediat
   assert.equal(f.calls.filter(call => call === 'list').length, 2);
 });
 
-test('remote running prefetch cools down by session and scope, with immediate completion and unread priority', async () => {
+test('remote running prefetch is zero across scopes, with immediate final reply prefetch', async () => {
   const cache = new Map();
   const requests = [];
   let now = 100000, computer = 'pc:a:';
@@ -169,24 +169,24 @@ test('remote running prefetch cools down by session and scope, with immediate co
     task.content_stamp = 'running-' + i;
     await scope.prefetchConversations();
   }
-  assert.equal(requests.length, 4);
+  assert.equal(requests.length, 0);
   task.status = 'completed';
   task.content_stamp = 'completed';
   await scope.prefetchConversations(['s2']);
-  assert.equal(requests.length, 4, 'read completion does not trigger background prefetch');
+  assert.equal(requests.length, 1, 'a just-completed candidate immediately fetches its final reply');
   task.unread = true;
   await scope.prefetchConversations();
-  assert.equal(requests.length, 5, 'unread completion immediately bypasses running cooldown');
+  assert.equal(requests.length, 1, 'the completed reply is already fresh');
   task.status = 'running';
   task.unread = true;
   task.content_stamp = 'unread';
   await scope.prefetchConversations();
-  assert.equal(requests.length, 6);
+  assert.equal(requests.length, 1);
   task.unread = false;
   task.content_stamp = 'different-device';
   computer = 'pc:b:';
   await scope.prefetchConversations();
-  assert.equal(requests.length, 7);
+  assert.equal(requests.length, 1);
 });
 
 test('archive binding refresh uses 30s and 60s windows and keeps force and selection immediate', async () => {

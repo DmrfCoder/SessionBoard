@@ -170,15 +170,190 @@ class PublisherTest(unittest.TestCase):
         tids = [bc.topic_id_for(self.channel.key.channel_key, name) for name in names]
         self.publisher.on_event(BrokerDemandChanged(self.channel.id, 5, tids))
         self.publisher.flush_once()
-        self.assertEqual(len(self.channel.hot), 2)
+        self.assertEqual(len(self.channel.hot), 1)
         self.assertTrue(all(self.channel.topics[t].name.endswith(':messages') for t in self.channel.hot))
         self.reads.clear()
         self.stamps['session:' + SID + ':messages'] += 1
         self.publisher.board_changed(42, changed_sids=[SID])
         self.publisher.flush_once()
-        self.assertEqual(set(self.reads), set(names[:4] + ['session:' + SID + ':messages']))
+        self.assertEqual(set(self.reads), set(names[:4]))
         self.assertEqual(self.reads['session:' + SID2 + ':messages'], 0)
         self.assertEqual(self.reads['session:' + SID2 + ':meta'], 0)
+
+    def sent_names(self):
+        return [self.publisher._index[item[0], item[1]][1].name for item in self.source.sent]
+
+    def test_running_background_has_zero_message_reads_or_publications(self):
+        for status in ('running', 'starting', 'launching'):
+            with self.subTest(status=status):
+                self.payloads['board:sessions'] = {'sessions': [
+                    {'session_id': SID, 'status': status, 'unread': True}], 'sessions_rev': status}
+                self.demand('board:sessions')
+                self.publisher.board_changed({SID})
+                self.publisher.flush_once()
+                self.assertEqual(self.channel.hot, set())
+        self.assertFalse(any(name.endswith(':messages') for name in self.reads))
+        self.assertFalse(any(name.endswith(':messages') for name in self.sent_names()))
+
+    def test_final_reply_precedes_completed_list_across_two_turns(self):
+        name = 'session:' + SID + ':messages'
+        self.payloads['board:sessions'] = {'sessions': [
+            {'session_id': SID, 'status': 'running'}], 'sessions_rev': 'running-1'}
+        self.demand('board:sessions')
+        self.publisher.flush_once()
+        for turn in (1, 2):
+            with self.subTest(turn=turn):
+                self.source.sent.clear()
+                self.payloads[name] = {'messages': [{'text': 'final-' + str(turn)}]}
+                self.stamps[name] += 1
+                self.payloads['board:sessions'] = {'sessions': [
+                    {'session_id': SID, 'status': 'completed', 'unread': turn == 1}],
+                    'sessions_rev': 'completed-' + str(turn)}
+                self.publisher.board_changed({SID})
+                self.publisher.flush_once()
+                self.assertEqual(self.sent_names(), [name, 'board:sessions'])
+                self.assertEqual(self.decode(self.source.sent[0]), self.payloads[name])
+                tid = bc.topic_id_for(self.channel.key.channel_key, name)
+                self.assertIsNotNone(self.channel.topics[tid].payload_hash)
+                self.source.sent.clear()
+                self.reads.clear()
+                self.payloads['board:sessions'] = {'sessions': [
+                    {'session_id': SID, 'status': 'running', 'unread': True}],
+                    'sessions_rev': 'running-' + str(turn + 1)}
+                self.stamps[name] += 1
+                self.publisher.board_changed({SID})
+                self.publisher.flush_once()
+                self.assertEqual(self.sent_names(), ['board:sessions'])
+                self.assertEqual(self.reads[name], 0)
+                self.assertEqual(self.channel.hot, set())
+
+    def test_waiting_human_final_reply_precedes_list(self):
+        name = 'session:' + SID + ':messages'
+        for flag in ('needs_input', 'needs_approval', 'awaiting'):
+            with self.subTest(flag=flag):
+                self.payloads['board:sessions'] = {'sessions': [
+                    {'session_id': SID, 'status': 'running', flag: True}],
+                    'sessions_rev': flag}
+                self.payloads[name] = {'messages': [{'text': flag}]}
+                self.stamps[name] += 1
+                self.demand('board:sessions')
+                self.publisher.board_changed({SID})
+                self.source.sent.clear()
+                self.publisher.flush_once()
+                self.assertEqual(self.sent_names(), [name, 'board:sessions'])
+
+    def test_watched_messages_then_final_reply_then_list_then_other_topics(self):
+        watched = 'session:' + SID + ':messages'
+        final = 'session:' + SID2 + ':messages'
+        names = [watched, 'board:sessions', 'board:summary']
+        self.publisher.on_event(BrokerDemandChanged(self.channel.id, 1, [
+            bc.topic_id_for(self.channel.key.channel_key, name) for name in names]))
+        self.publisher.flush_once()
+        self.assertEqual(self.sent_names(), [watched, final, 'board:sessions', 'board:summary'])
+
+    def test_hot_priority_and_team_running_exclusions(self):
+        rows = [
+            {'session_id': SID, 'status': 'running'},
+            {'session_id': SID2, 'status': 'idle', 'unread': True, 'updated_at': 100},
+            {'session_id': 'human', 'status': 'running', 'needs_approval': True},
+            {'session_id': 'team-running', 'status': 'completed', 'unread': True,
+             'team': {'enabled': True, 'status': 'running'}},
+            {'session_id': 'paused', 'status': 'completed', 'team': {'enabled': True,
+             'status': 'paused_checkpoint'}},
+            {'session_id': 'fused', 'status': 'idle', 'team': {'enabled': True,
+             'final_gate_state': {'status': 'fuse_warning'}}},
+            {'session_id': 'archived', 'archived': True, 'unread': True},
+            {'session_id': 'integrator', 'is_repo_integrator': True, 'unread': True},
+        ]
+        old = {'sessions': [{'session_id': SID, 'status': 'running'}]}
+        rows[0]['status'] = 'completed'
+        self.publisher.max_hot_sessions = 4
+        hot, changed = self.publisher._select_hot(self.channel, {'sessions': rows}, old)
+        chosen = {self.channel.topics[tid].name.split(':')[1] for tid in hot}
+        self.assertEqual(chosen, {'human', 'paused', 'fused', SID})
+        self.assertIn(SID, changed)
+        self.assertFalse(BrokerPublisher._is_actively_running(rows[2]))
+
+    def run_with_clock(self, on_flush, on_pull=None):
+        publisher = self.publisher
+        clock = [100.0]
+        class Condition:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def notify_all(self):
+                pass
+            def wait(self, timeout=None):
+                if timeout is None:
+                    raise AssertionError('worker slept without scheduled work')
+                clock[0] += timeout
+        flush = publisher.flush_once
+        drain = publisher._drain_pulls
+        times, pulls = [], []
+        def batch():
+            times.append(clock[0])
+            flush()
+            on_flush(len(times), clock[0])
+        def pull(generation):
+            if publisher._pulls:
+                pulls.append(clock[0])
+                if on_pull:
+                    on_pull(clock[0])
+            return drain(generation)
+        with patch.object(publisher, '_condition', Condition()), \
+             patch('tatai.remote.broker_publisher.time.monotonic', side_effect=lambda: clock[0]), \
+             patch.object(publisher, 'flush_once', side_effect=batch), \
+             patch.object(publisher, '_drain_pulls', side_effect=pull):
+            publisher._last_flush_at = None
+            publisher._dirty_since = None
+            publisher.board_changed({SID})
+            publisher._run()
+        return times, pulls
+
+    def test_run_idle_first_change_and_continuous_five_second_cadence(self):
+        self.assertEqual((self.publisher.debounce, self.publisher.min_interval,
+                          self.publisher.max_hot_sessions), (0.5, 5.0, 8))
+        self.demand('board:summary')
+        self.publisher.flush_once()
+        def flushed(count, now):
+            if count == 3:
+                self.publisher._stopping = True
+            else:
+                self.publisher.board_changed({SID})
+        times, pulls = self.run_with_clock(flushed)
+        self.assertEqual(times, [100.5, 105.5, 110.5])
+        self.assertEqual(pulls, [])
+
+    def test_run_cold_pull_is_immediate_and_does_not_flush_or_reset_cadence(self):
+        self.demand('board:summary')
+        self.publisher.flush_once()
+        tid = bc.topic_id_for(self.channel.key.channel_key, 'session:' + SID + ':messages')
+        def flushed(count, now):
+            if count == 2:
+                self.publisher._stopping = True
+            else:
+                self.publisher.board_changed({SID})
+                self.publisher.on_event(BrokerPullRequested(self.channel.id, tid))
+        def pulled(now):
+            self.assertTrue(self.publisher._dirty)
+            self.assertEqual(self.publisher._last_flush_at, 100.5)
+        times, pulls = self.run_with_clock(flushed, pulled)
+        self.assertEqual(times, [100.5, 105.5])
+        self.assertEqual(pulls, [100.5])
+
+    def test_run_new_demanded_topic_wakes_after_debounce_not_five_seconds(self):
+        summary = self.demand('board:summary')
+        self.publisher.flush_once()
+        other = bc.topic_id_for(self.channel.key.channel_key, 'session:' + SID + ':messages')
+        def flushed(count, now):
+            if count == 2:
+                self.publisher._stopping = True
+            else:
+                self.publisher.on_event(BrokerDemandChanged(self.channel.id, 5, [summary, other]))
+                self.assertTrue(self.publisher._urgent_dirty)
+        times, _ = self.run_with_clock(flushed)
+        self.assertEqual(times, [100.5, 101.0])
 
     def test_hot_sessions_never_prewarm_unsubscribed_meta(self):
         self.demand('board:sessions')
@@ -331,6 +506,42 @@ class PublisherTest(unittest.TestCase):
                     self.publisher.flush_once()
                     self.assertEqual(reader.call_count, reads + 2)
 
+    def test_oversized_unread_hot_topic_skips_unrelated_changes_and_recovers(self):
+        name = 'session:' + SID2 + ':messages'
+        self.demand('board:sessions')
+        original_read = self.publisher._read
+        def oversized_read(channel, topic):
+            if topic.name == name:
+                raise bc.BrokerBlobTooLarge('too large')
+            return original_read(channel, topic)
+        with patch.object(self.publisher, '_read', side_effect=oversized_read), \
+             patch('tatai.remote.broker_publisher.LOG.warning'):
+            self.publisher.flush_once()
+        tid = bc.topic_id_for(self.channel.key.channel_key, name)
+        topic = self.channel.topics[tid]
+        self.assertIn(tid, self.channel.hot)
+        self.assertTrue(topic.oversized)
+        self.assertIsNone(topic.payload_hash)
+        self.reads.clear()
+        with patch.object(self.publisher, '_stamp_reader', wraps=self.publisher._stamp_reader) as stamps:
+            for seq in range(1, 4):
+                self.payloads['board:sessions']['sessions'][0]['content_stamp'] = str(seq)
+                self.payloads['board:sessions']['sessions_rev'] = str(seq + 1)
+                self.publisher.board_changed(seq, [SID])
+                self.publisher.flush_once()
+            self.assertEqual(self.reads[name], 0)
+            self.assertEqual(sum(call.args[0] == name for call in stamps.call_args_list), 0)
+            self.stamps[name] += 1
+            self.payloads[name] = {'messages': [{'role': 'assistant', 'text': 'final reply'}]}
+            self.publisher.board_changed(4, [SID2])
+            self.publisher.flush_once()
+            self.assertEqual(self.reads[name], 1)
+            self.assertEqual(sum(call.args[0] == name for call in stamps.call_args_list), 1)
+        self.assertFalse(topic.oversized)
+        self.assertIsNotNone(topic.payload_hash)
+        latest = next(item for item in reversed(self.source.sent) if item[1] == tid)
+        self.assertEqual(self.decode(latest), self.payloads[name])
+
     def test_compressed_ciphertext_budget_is_still_four_mib(self):
         from tatai.remote.constants import MAX_BROKER_OBJECT_BYTES
         with self.assertRaises(bc.BrokerBlobTooLarge):
@@ -404,13 +615,13 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(self.source.sent[-1][4], K.SNAPSHOT)
 
     def test_hot_prewarm_bounded_to_default_and_sleep_stops_work(self):
-        rows = [{'session_id': '00000000-0000-0000-0000-%012d' % i, 'status': 'running'} for i in range(25)]
+        rows = [{'session_id': '00000000-0000-0000-0000-%012d' % i, 'status': 'completed', 'unread': True} for i in range(25)]
         self.board.sessions = {row['session_id']: row for row in rows}
         self.payloads['board:sessions']['sessions'] = rows
         self.demand('board:sessions')
         self.publisher.flush_once()
-        self.assertEqual(self.publisher.metrics()['hot_sessions'], 16)
-        self.assertEqual(sum(n for topic, n in self.reads.items() if topic.endswith(':messages')), 16)
+        self.assertEqual(self.publisher.metrics()['hot_sessions'], 8)
+        self.assertEqual(sum(n for topic, n in self.reads.items() if topic.endswith(':messages')), 8)
         self.demand('board:sessions', 0)
         reads = sum(self.reads.values())
         self.publisher.flush_once()
@@ -643,7 +854,7 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(order[0], 'board:sessions')
         first_warm = next(i for i, name in enumerate(order) if name.endswith(':messages'))
         self.assertEqual(order[first_warm + 1], 'board:summary')
-        self.assertEqual(sum(name.endswith(':messages') for name in order), 2)
+        self.assertEqual(sum(name.endswith(':messages') for name in order), 1)
 
     def test_completed_unread_hot_quota_respects_explicit_limit(self):
         for limit in (0, 8, 16, 32):
@@ -658,9 +869,9 @@ class PublisherTest(unittest.TestCase):
                 self.publisher.flush_once()
                 chosen = [self.channel.topics[tid].name.split(':')[1] for tid in self.channel.hot]
                 self.assertEqual(len(chosen), limit)
-                self.assertGreaterEqual(sum(int(sid[-12:]) >= 40 for sid in chosen), limit // 2)
                 if limit:
-                    self.assertIn(rows[-1]['session_id'], chosen)
+                    self.assertIn(rows[39]['session_id'], chosen)
+                    self.assertTrue(all(int(sid[-12:]) < 40 for sid in chosen))
         self.assertEqual(BrokerPublisher(self.source, self.board, self.temp.name, 'token',
                                         max_hot_sessions=8).max_hot_sessions, 8)
         self.assertEqual(BrokerPublisher(self.source, self.board, self.temp.name, 'token',
@@ -678,8 +889,8 @@ class PublisherTest(unittest.TestCase):
         self.demand('board:sessions')
         self.publisher.flush_once()
         chosen = {self.channel.topics[tid].name for tid in self.channel.hot}
-        self.assertEqual(chosen, {'session:' + row['session_id'] + ':messages' for row in rows[:8]})
-        self.assertFalse(any(self.reads['session:' + row['session_id'] + ':messages'] for row in rows[8:]))
+        self.assertEqual(chosen, {'session:' + row['session_id'] + ':messages' for row in rows[3:8]})
+        self.assertFalse(any(self.reads['session:' + row['session_id'] + ':messages'] for row in rows[:3] + rows[8:]))
 
     def test_integrator_index_and_cold_disk_and_ledger_resolution(self):
         sid3 = '00000000-0000-0000-0000-000000000003'
