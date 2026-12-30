@@ -843,7 +843,14 @@ function refreshQuestions(opts={}){
   questionLoading=true;
   const load=(async()=>{
     try{
-      const data=await fetchBoardJson('/api/sessions/'+id+'/questions');
+      const currentTask=typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(t=>t.session_id===id):null;
+      const expectedQuestionIds=Array.isArray(currentTask?.pending_questions)
+        ?currentTask.pending_questions
+          .filter(g=>g&&g.id&&!(typeof isQuestionAnsweredLocally==='function'&&isQuestionAnsweredLocally(id,g.id)))
+          .map(g=>String(g.id))
+        :[];
+      const fetchOpts=expectedQuestionIds.length?{expectedQuestionIds}:undefined;
+      const data=await fetchBoardJson('/api/sessions/'+id+'/questions',fetchOpts);
       if(!isCurrent())return;
       questionConnected=!!data.connected;
       if(data.connected){

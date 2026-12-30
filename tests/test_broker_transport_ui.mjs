@@ -402,3 +402,18 @@ test('matching expected stamp retains broker history-page protection',async t=>{
   assert.equal(data.unchanged,true);assert.equal(data.window_reset,false);assert.equal(data.window_start,0);
   assert.equal(f.client.requests.length,0);
 });
+test('expectedQuestionIds rejects stale empty broker meta cache and falls back to live E2EE',async t=>{
+  const f=await fixture();t.after(()=>f.broker.close());
+  await f.cache('session:a:meta',{session_id:'a',questions:{connected:true,pending:[]}});
+  const staleRes=await relayFetch(f.connection,'/api/sessions/a/questions',{expectedQuestionIds:['q-1']});
+  assert.deepEqual(await staleRes.json(),{fallback:true});
+  assert.equal(f.client.requests.length,1);
+
+  await f.deliver('session:a:meta',{session_id:'a',questions:{connected:true,pending:[{id:'q-1',questions:[]}]}},2n);
+  const freshRes=await relayFetch(f.connection,'/api/sessions/a/questions',{expectedQuestionIds:['q-1']});
+  const freshJson=await freshRes.json();
+  assert.equal(freshJson.connected,true);
+  assert.equal(freshJson.pending.length,1);
+  assert.equal(freshJson.pending[0].id,'q-1');
+  assert.equal(f.client.requests.length,1);
+});

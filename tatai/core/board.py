@@ -2460,7 +2460,20 @@ class Board(ThreadingHTTPServer):
         """Publish a change to SSE and optionally invalidate the signature watcher."""
         if changed_sids is not None:
             sids = changed_sids
-        scope_sids = (frozenset(sids) if sids is not None else None) or (frozenset({sid}) if sid else None)
+        raw_sids = (frozenset(sids) if sids is not None else None) or (frozenset({sid}) if sid else None)
+        if raw_sids is not None:
+            expanded = set(raw_sids)
+            try:
+                from tatai.core import teams
+                for changed_sid in raw_sids:
+                    root_sid = teams.root_for_worker_session(changed_sid)
+                    if root_sid:
+                        expanded.add(root_sid)
+            except Exception:
+                pass
+            scope_sids = frozenset(expanded)
+        else:
+            scope_sids = None
         wake = getattr(self, 'event_wake', None) if wake_watcher else None
         if wake is not None and scope_sids is not None:
             for changed_sid in scope_sids:

@@ -185,6 +185,34 @@ class PublisherTest(unittest.TestCase):
         self.publisher.flush_once()
         self.assertFalse(any(name.endswith(':meta') for name in self.reads))
 
+    def test_worker_change_republishes_demanded_root_meta_in_same_batch(self):
+        worker_sid = '22222222-2222-4222-8222-222222222222'
+        names = ['board:sessions', 'session:' + SID + ':meta']
+        tids = [bc.topic_id_for(self.channel.key.channel_key, name) for name in names]
+        self.publisher.on_event(BrokerDemandChanged(self.channel.id, 5, tids))
+        self.publisher.flush_once()
+        self.reads.clear()
+        self.source.sent.clear()
+        # Simulate a team worker raising ask_question: dirty_sids only carries worker_sid,
+        # while board:sessions reflects the updated pending_questions on the team root SID.
+        self.payloads['board:sessions'] = {
+            'sessions': [
+                {'session_id': SID, 'status': 'running', 'awaiting': 'question',
+                 'pending_questions': [{'id': 'q-1'}]},
+                {'session_id': SID2, 'status': 'completed'},
+            ],
+            'sessions_rev': 'r-q1',
+        }
+        self.payloads['session:' + SID + ':meta'] = {
+            'session_id': SID, 'questions': {'connected': True, 'pending': [{'id': 'q-1'}]},
+        }
+        self.publisher.board_changed(43, changed_sids=[worker_sid])
+        self.publisher.flush_once()
+        self.assertEqual(self.reads['board:sessions'], 1)
+        self.assertEqual(self.reads['session:' + SID + ':meta'], 1)
+        meta_tid = bc.topic_id_for(self.channel.key.channel_key, 'session:' + SID + ':meta')
+        self.assertTrue(any(item[1] == meta_tid for item in self.source.sent))
+
     def test_real_large_inprocess_json_compresses_and_publishes(self):
         from tatai.web import handler
         from tatai.web.inprocess import dispatch_inprocess

@@ -273,6 +273,16 @@ async function brokerRead(connection, path, signal, init = {}) {
   const expectedStamp = route.messages && typeof init?.expectedStamp === 'string' ? init.expectedStamp : '';
   if (expectedStamp && broker.isTopicLive(route.topic) && broker.getCachedJson(route.topic) !== undefined
     && broker.getCachedJson(route.topic)?.stamp !== expectedStamp) return null;
+  const expectedQuestionIds = route.field === 'questions' && Array.isArray(init?.expectedQuestionIds)
+    ? init.expectedQuestionIds.filter((qid) => typeof qid === 'string' && qid) : [];
+  const questionsMatchExpected = (value) => {
+    if (!expectedQuestionIds.length) return true;
+    const pending = Array.isArray(value?.pending) ? value.pending : [];
+    const seen = new Set(pending.map((item) => item?.id).filter(Boolean));
+    return expectedQuestionIds.every((qid) => seen.has(qid));
+  };
+  if (expectedQuestionIds.length && broker.isTopicLive(route.topic) && broker.getCachedJson(route.topic) !== undefined
+    && !questionsMatchExpected(broker.getCachedJson(route.topic)?.questions)) return null;
   if (route.sid && route.messages && !isBackground) await abortable(broker.watchSession(route.sid), signal);
   const data = await abortable(read(route.topic), signal);
   if (signal?.aborted) throw abortError(signal);
@@ -282,6 +292,7 @@ async function brokerRead(connection, path, signal, init = {}) {
   let json = route.field ? data?.[route.field] : data;
   if (json === undefined || json === null) return null;
   if (expectedStamp && json?.stamp !== expectedStamp) return null;
+  if (expectedQuestionIds.length && !questionsMatchExpected(json)) return null;
   if (route.messages && !Array.isArray(json)) {
     const params = route.params, cachedWs = json.window_start ?? json.start ?? 0;
     const cachedTotal = json.total ?? cachedWs + json.messages.length;

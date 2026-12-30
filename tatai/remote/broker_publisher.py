@@ -540,7 +540,8 @@ class BrokerPublisher:
                         if generation == self._generation:
                             topic.stamp = stamp
                             self._clear_error(topic)
-                    return
+                    return ()
+            prev_sessions_snapshot = topic.snapshot if topic.name == 'board:sessions' and isinstance(topic.snapshot, dict) else None
             encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False,
                                  separators=(',', ':')).encode()
             # External readers may return mutable board objects. Built-in reads already own JSON.
@@ -553,8 +554,15 @@ class BrokerPublisher:
                         topic.stamp = stamp
                         topic.oversized = False
                         self._clear_error(topic)
-                return
+                return ()
             kind, body = (K.SNAPSHOT, payload) if force else self._delta(topic, payload)
+            changed_session_ids = ()
+            if prev_sessions_snapshot is not None:
+                prev_rows = {row['session_id']: row for row in prev_sessions_snapshot.get('sessions', ()) if isinstance(row, dict) and row.get('session_id')}
+                changed_session_ids = tuple(
+                    row['session_id'] for row in payload.get('sessions', ())
+                    if isinstance(row, dict) and row.get('session_id') and prev_rows.get(row['session_id']) != row
+                )
             seq = topic.seq + 1
             body_bytes = encoded if kind == K.SNAPSHOT else json.dumps(
                 body, ensure_ascii=False, separators=(',', ':')).encode()
@@ -612,6 +620,7 @@ class BrokerPublisher:
                         selected.setdefault(row['session_id'], None)
                     channel.hot = {self._register(channel, 'session:' + sid + ':messages') for sid in selected}
         self._call(commit)
+        return changed_session_ids
 
     def _record_error(self, channel, topic, generation, stamp, force):
         with self._condition:
@@ -659,6 +668,17 @@ class BrokerPublisher:
             all_dirty, self._all_sids_dirty = self._all_sids_dirty, False
             dirty_sids, self._dirty_sids = self._dirty_sids, set()
         if dirty:
+            if not all_dirty and dirty_sids:
+                try:
+                    from tatai.core import teams
+                    extra_roots = {
+                        root_sid for sid in dirty_sids
+                        if (root_sid := teams.root_for_worker_session(sid))
+                    }
+                    if extra_roots:
+                        dirty_sids = dirty_sids | extra_roots
+                except Exception:
+                    pass
             self._refresh_index(all_dirty, dirty_sids)
         done.update(self._drain_pulls(generation))
         with self._condition:
@@ -673,7 +693,22 @@ class BrokerPublisher:
         for pair, (channel, topic) in jobs.items():
             done.update(self._drain_pulls(generation))
             if pair not in done:
-                self._publish(channel, topic, generation)
+                changed_session_ids = self._publish(channel, topic, generation) or ()
+                if topic.name == 'board:sessions' and changed_session_ids:
+                    with self._condition:
+                        follow_meta = [
+                            (channel, channel.topics[meta_tid])
+                            for changed_sid in changed_session_ids
+                            if (meta_tid := bc.topic_id_for(channel.key.channel_key, f'session:{changed_sid}:meta')) in channel.demanded
+                            and meta_tid in channel.topics
+                            and (channel.id, meta_tid) not in jobs
+                            and (channel.id, meta_tid) not in done
+                        ]
+                    for meta_channel, meta_topic in follow_meta:
+                        done.update(self._drain_pulls(generation))
+                        if (meta_channel.id, meta_topic.id) not in done:
+                            self._publish(meta_channel, meta_topic, generation)
+                        done.update(self._drain_pulls(generation))
             done.update(self._drain_pulls(generation))
         with self._condition:
             warm = [(c, c.topics[t]) for c in self._channels.values() if dirty and c.subscribers for t in c.hot
