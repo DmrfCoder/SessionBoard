@@ -51,7 +51,7 @@ from tatai.remote.settings import (
 )
 from tatai.remote.storage import StorageError as RemoteStorageError
 from tatai.storage.db import effective_observed_db_signature, observed_domain_revision
-from tatai.web.auth import AuthManager, load_or_create_connector_token
+from tatai.web.auth import AuthManager, load_or_create_connector_token, load_or_create_session_secret
 
 _INITIAL_CREATED_THREADS_FILE = paths.CREATED_THREADS_FILE
 _INITIAL_READ_MARKERS_FILE = paths.READ_MARKERS_FILE
@@ -971,7 +971,9 @@ class Board(ThreadingHTTPServer):
         self.aiden_usage_lock = threading.Lock()
         self.token = secrets.token_urlsafe(32)
         self.connector_token = load_or_create_connector_token(paths.DATA_DIR)
-        self.auth = AuthManager(board_token=self.token, connector_token=self.connector_token)
+        self.session_secret = load_or_create_session_secret(paths.DATA_DIR)
+        self.auth = AuthManager(board_token=self.token, connector_token=self.connector_token,
+                                session_secret=self.session_secret)
         self._relay_lock = threading.RLock()
         self._relay_service = None
         self._relay_settings = None

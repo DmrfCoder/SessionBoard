@@ -319,6 +319,10 @@ class FilePreviewHttpTests(unittest.TestCase):
         tunnel_key = self.data / 'tunnel-ed25519'
         tunnel_key.write_text('tunnel-key', encoding='utf-8')
 
+        session_secret = self.data / 'session-secret'
+        session_secret.write_text('a' * 64, encoding='utf-8')
+        (self.workspace / 'session-link.txt').symlink_to(session_secret)
+
         # Symlink inside workspace escaping to ~/.ssh/id_rsa
         escape_link = self.workspace / 'innocent.txt'
         escape_link.symlink_to(id_rsa)
@@ -333,6 +337,8 @@ class FilePreviewHttpTests(unittest.TestCase):
             '~/.local-credentials',
             str(creds),
             str(token_file),
+            str(session_secret),
+            'session-link.txt',
             str(tunnel_key),
             'innocent.txt',
             '../../.ssh/config',

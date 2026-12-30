@@ -2,7 +2,7 @@
 
 Three authenticated principal kinds are supported:
 
-- ``browser``: local browser authenticated via an in-memory HMAC-signed HttpOnly, SameSite=Strict
+- ``browser``: local browser authenticated via an expiring HMAC-signed HttpOnly, SameSite=Strict
   session cookie obtained through a single-use bootstrap link (``/auth/bootstrap``).
 - ``local_tool``: local host hooks, CLI helpers and the menu bar app authenticated via the 0600
   ``X-Board-Token`` file with no browser ``Origin`` header.
@@ -57,6 +57,10 @@ ALLOWED_REMOTE_HEADERS = frozenset({
 
 CONNECTOR_TOKEN_FILENAME = 'connector-token'
 AUTH_SETTINGS_FILENAME = 'auth-settings.json'
+SESSION_SECRET_FILENAME = 'session-secret'
+MIN_SESSION_SECRET_HEX_CHARS = 64
+DEFAULT_SESSION_COOKIE_TTL = 30 * 24 * 3600
+DEFAULT_SESSION_COOKIE_REFRESH_WINDOW = 15 * 24 * 3600
 MIN_CONNECTOR_TOKEN_HEX_CHARS = 64  # 32 bytes hex
 
 DEFAULT_BOOTSTRAP_TTL = 300
@@ -71,6 +75,7 @@ _SHARE_HOST_ICON_RE = re.compile(r'^/api/host-icons/(?:codex|claude|antigravity)
 _SHARE_IMAGE_SUFFIX_RE = re.compile(r'^/images/[0-9]+/[0-9]+$')
 _SHARE_UPLOAD_GET_SUFFIX_RE = re.compile(r'^/uploads/[A-Za-z0-9_-]{24}\.(?:jpg|png|webp|gif|mp4|mov|webm|m4v|poster\.jpg)$')
 _COOKIE_NONCE_RE = re.compile(r'^[A-Za-z0-9_-]{16,128}$')
+_COOKIE_EXP_RE = re.compile(r'^[1-9][0-9]{0,19}$')
 _COOKIE_MAC_RE = re.compile(r'^[0-9a-f]{64}$')
 _TASK_PAGE_RE = re.compile(r'^/tasks/[0-9a-f-]{36}$')
 _REMOTE_PAIRING_ACTION_RE = re.compile(r'^/api/remote/pairing/requests/[0-9a-f]{16}/(?:confirm|reject)$')
@@ -224,6 +229,35 @@ def load_or_create_connector_token(data_dir=None):
     token = secrets.token_hex(32)
     write_private_text(token_path, token)
     return token
+
+
+def valid_session_secret_hex(value):
+    return (
+        isinstance(value, str)
+        and len(value) >= MIN_SESSION_SECRET_HEX_CHARS
+        and len(value) % 2 == 0
+        and bool(_HEX_RE.fullmatch(value))
+    )
+
+
+def load_or_create_session_secret(data_dir=None) -> bytes:
+    """Reuse an owner-only signing key; repair missing, damaged or loosely protected files."""
+    base = Path(data_dir) if data_dir is not None else paths.DATA_DIR
+    secret_path = base / SESSION_SECRET_FILENAME
+    text, status = _read_private_text_checked(secret_path)
+    if status == 'ok' and valid_session_secret_hex(text.strip()):
+        return bytes.fromhex(text.strip())
+    return rotate_session_secret(base)
+
+
+def rotate_session_secret(data_dir=None) -> bytes:
+    """Atomically replace the signing key, refusing unsafe existing targets."""
+    base = Path(data_dir) if data_dir is not None else paths.DATA_DIR
+    secret_path = base / SESSION_SECRET_FILENAME
+    _read_private_text_checked(secret_path)
+    secret = secrets.token_bytes(32)
+    write_private_text(secret_path, secret.hex())
+    return secret
 
 
 def auth_settings_path(data_dir=None):
@@ -480,17 +514,33 @@ def _constant_time_equal(provided, expected):
 
 
 class AuthManager:
-    """In-memory session cookie signer and single-use bootstrap ticket manager for one Board instance."""
+    """Expiring session cookie signer and single-use bootstrap ticket manager."""
 
     def __init__(self, board_token=None, connector_token=None, data_dir=None, enforce=None,
-                 clock=time.monotonic, max_tickets=MAX_BOOTSTRAP_TICKETS):
+                 clock=time.monotonic, max_tickets=MAX_BOOTSTRAP_TICKETS,
+                 session_secret=None, session_ttl=DEFAULT_SESSION_COOKIE_TTL,
+                 session_refresh_window=DEFAULT_SESSION_COOKIE_REFRESH_WINDOW, wall_clock=time.time):
         self._board_token = board_token
         self._connector_token = connector_token
         self._data_dir = Path(data_dir) if data_dir is not None else None
         self._enforce_override = bool(enforce) if enforce is not None else None
         self._clock = clock
         self._max_tickets = max(1, int(max_tickets))
-        self._session_secret = secrets.token_bytes(32)
+        self._wall_clock = wall_clock
+        self._session_ttl = int(session_ttl)
+        self._session_refresh_window = int(session_refresh_window)
+        if self._session_ttl <= 0 or self._session_refresh_window < 0:
+            raise ValueError('invalid session lifetime or refresh window')
+        if session_secret is not None:
+            if isinstance(session_secret, str) and valid_session_secret_hex(session_secret):
+                session_secret = bytes.fromhex(session_secret)
+            if not isinstance(session_secret, (bytes, bytearray)) or len(session_secret) < 32:
+                raise ValueError('session_secret must contain at least 32 bytes')
+            self._session_secret = bytes(session_secret)
+        elif self._data_dir is not None:
+            self._session_secret = load_or_create_session_secret(self._data_dir)
+        else:
+            self._session_secret = secrets.token_bytes(32)
         self._tickets = {}  # sha256(ticket) -> (expires_at, next_path)
         self._lock = threading.Lock()
 
@@ -512,27 +562,50 @@ class AuthManager:
         else:
             raise ValueError('enforce must be a boolean or None')
 
-    def _sign_session_nonce(self, nonce):
-        return hmac.new(self._session_secret, nonce.encode('ascii'), hashlib.sha256).hexdigest()
+    def _sign_session_nonce(self, payload):
+        with self._lock:
+            return hmac.new(self._session_secret, payload.encode('ascii'), hashlib.sha256).hexdigest()
 
-    def issue_session_cookie_value(self):
+    def issue_session_cookie_value(self, ttl=None):
+        actual_ttl = self._session_ttl if ttl is None else int(ttl)
+        if actual_ttl <= 0:
+            raise ValueError('session ttl must be positive')
+        exp = int(self._wall_clock()) + actual_ttl
         nonce = secrets.token_urlsafe(24)
-        return f'{nonce}.{self._sign_session_nonce(nonce)}'
+        payload = f'v1.{exp}.{nonce}'
+        return f'{payload}.{self._sign_session_nonce(payload)}'
 
-    def session_cookie_header(self, value=None):
-        token = value if value is not None else self.issue_session_cookie_value()
-        return f'{identity.COOKIE_SESSION}={token}; HttpOnly; SameSite=Strict; Path=/'
+    def session_cookie_header(self, value=None, max_age=None):
+        actual_max_age = self._session_ttl if max_age is None else int(max_age)
+        token = value if value is not None else self.issue_session_cookie_value(ttl=actual_max_age)
+        return f'{identity.COOKIE_SESSION}={token}; Max-Age={actual_max_age}; HttpOnly; SameSite=Strict; Path=/'
 
     def verify_session_cookie(self, value):
-        if not isinstance(value, str) or '.' not in value:
+        if not isinstance(value, str):
             return False
-        nonce, sep, provided_mac = value.partition('.')
-        if not sep or '.' in provided_mac:
+        parts = value.split('.')
+        if len(parts) != 4:
             return False
-        if not _COOKIE_NONCE_RE.fullmatch(nonce) or not _COOKIE_MAC_RE.fullmatch(provided_mac):
+        version, exp, nonce, provided_mac = parts
+        if (version != 'v1' or not _COOKIE_EXP_RE.fullmatch(exp)
+                or not _COOKIE_NONCE_RE.fullmatch(nonce) or not _COOKIE_MAC_RE.fullmatch(provided_mac)):
             return False
-        expected_mac = self._sign_session_nonce(nonce)
-        return hmac.compare_digest(provided_mac, expected_mac)
+        expected_mac = self._sign_session_nonce(f'{version}.{exp}.{nonce}')
+        return hmac.compare_digest(provided_mac, expected_mac) and int(exp) > int(self._wall_clock())
+
+    def refresh_cookie_header_if_needed(self, headers):
+        for value in _extract_cookie_values(headers, identity.COOKIE_SESSION):
+            if self.verify_session_cookie(value):
+                if int(value.split('.')[1]) - int(self._wall_clock()) <= self._session_refresh_window:
+                    return self.session_cookie_header()
+                return None
+        return None
+
+    def rotate_session_secret(self):
+        with self._lock:
+            secret = (rotate_session_secret(self._data_dir) if self._data_dir is not None
+                      else secrets.token_bytes(32))
+            self._session_secret = secret
 
     def _prune_locked(self, now):
         expired = [digest for digest, (expires_at, _) in self._tickets.items() if expires_at <= now]

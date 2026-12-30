@@ -94,6 +94,91 @@ class AuthUnitTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             web_auth.load_or_create_connector_token(self.data_dir)
 
+    def test_session_secret_storage_reuse_repair_and_rejection(self):
+        secret = web_auth.load_or_create_session_secret(self.data_dir)
+        target = self.data_dir / web_auth.SESSION_SECRET_FILENAME
+        self.assertEqual(len(secret), 32)
+        self.assertEqual(target.read_text(), secret.hex())
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        self.assertEqual(web_auth.load_or_create_session_secret(self.data_dir), secret)
+        os.chmod(target, 0o644)
+        repaired = web_auth.load_or_create_session_secret(self.data_dir)
+        self.assertNotEqual(repaired, secret)
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        for damaged in (b'short', b'f' * 65, b'g' * 64, b'\xff', b'a' * 4097):
+            target.write_bytes(damaged)
+            new_secret = web_auth.load_or_create_session_secret(self.data_dir)
+            self.assertEqual(len(new_secret), 32)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        decoy = self.data_dir / 'decoy'
+        decoy.write_text('a' * 64)
+        target.unlink()
+        target.symlink_to(decoy)
+        for loader in (web_auth.load_or_create_session_secret, web_auth.rotate_session_secret):
+            with self.assertRaises(PermissionError):
+                loader(self.data_dir)
+        self.assertEqual(decoy.read_text(), 'a' * 64)
+        target.unlink()
+        target.write_text('a' * 64)
+        os.chmod(target, 0o600)
+        with patch.object(web_auth.os, 'getuid', return_value=os.getuid() + 1):
+            with self.assertRaises(PermissionError):
+                web_auth.load_or_create_session_secret(self.data_dir)
+
+    def test_expiring_cookie_format_tampering_headers_and_rotation(self):
+        now = [1000000]
+        auth = web_auth.AuthManager(data_dir=self.data_dir, wall_clock=lambda: now[0])
+        token = auth.issue_session_cookie_value()
+        version, exp, nonce, mac = token.split('.')
+        self.assertEqual(version, 'v1')
+        self.assertEqual(int(exp), now[0] + 2592000)
+        self.assertTrue(auth.verify_session_cookie(token))
+        for fragment in ('Max-Age=2592000', 'HttpOnly', 'SameSite=Strict', 'Path=/'):
+            self.assertIn(fragment, auth.session_cookie_header(token))
+        for bad in (f'v1.{int(exp) + 1}.{nonce}.{mac}', f'{nonce}.{mac}',
+                    f'v2.{exp}.{nonce}.{mac}', f'v1.0{exp}.{nonce}.{mac}',
+                    f'v1.-1.{nonce}.{mac}', f'v1.{exp}.!.{mac}', token + '.extra',
+                    f'v1.{"9" * 5000}.{nonce}.{mac}'):
+            self.assertFalse(auth.verify_session_cookie(bad))
+        now[0] = int(exp)
+        self.assertFalse(auth.verify_session_cookie(token))
+        now[0] -= 1
+        auth.rotate_session_secret()
+        self.assertFalse(auth.verify_session_cookie(token))
+        fresh = auth.issue_session_cookie_value()
+        restarted = web_auth.AuthManager(data_dir=self.data_dir, wall_clock=lambda: now[0])
+        self.assertTrue(restarted.verify_session_cookie(fresh))
+        self.assertNotIn(auth._session_secret.hex(), repr(auth))
+
+    def test_explicit_secret_and_isolated_no_disk_instances(self):
+        for value in (b'a' * 32, bytearray(b'a' * 32), (b'a' * 32).hex()):
+            auth = web_auth.AuthManager(session_secret=value)
+            self.assertEqual(auth._session_secret, b'a' * 32)
+        for bad in (b'a' * 31, 'a' * 63, 'a' * 65, 123):
+            with self.assertRaises(ValueError):
+                web_auth.AuthManager(session_secret=bad)
+        with patch.object(web_auth, 'load_or_create_session_secret', side_effect=AssertionError('disk read')), \
+                patch.object(web_auth, 'write_private_text', side_effect=AssertionError('disk write')):
+            first, second = web_auth.AuthManager(), web_auth.AuthManager()
+            token = first.issue_session_cookie_value()
+            self.assertFalse(second.verify_session_cookie(token))
+            first.rotate_session_secret()
+            self.assertFalse(first.verify_session_cookie(token))
+
+    def test_refresh_uses_first_valid_cookie_across_duplicate_headers(self):
+        from email.message import Message
+        now = [1000000]
+        auth = web_auth.AuthManager(wall_clock=lambda: now[0])
+        token = auth.issue_session_cookie_value()
+        headers = Message()
+        headers.add_header('Cookie', f'{identity.COOKIE_SESSION}=invalid')
+        headers.add_header('Cookie', f'other=bad; {identity.COOKIE_SESSION}={token}')
+        self.assertIsNone(auth.refresh_cookie_header_if_needed(headers))
+        now[0] += 15 * 24 * 3600
+        self.assertIsNotNone(auth.refresh_cookie_header_if_needed(headers))
+        now[0] += 15 * 24 * 3600
+        self.assertIsNone(auth.refresh_cookie_header_if_needed(headers))
+
     def test_auth_enforce_default_file_and_env_precedence(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop(identity.ENV_AUTH_ENFORCE, None)
@@ -332,6 +417,49 @@ class LocalAuthHTTPTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(token_file.stat().st_mode), 0o600)
         self.assertEqual(token_file.read_text(encoding='utf-8').strip(), self.board.connector_token)
         self.assertGreaterEqual(len(self.board.connector_token), 64)
+
+    def test_browser_cookie_survives_board_restart(self):
+        web_auth.set_auth_enforce(True, data_dir=self.folder)
+        cookie, _, _ = self.bootstrap_cookie()
+        secret = self.board.session_secret
+        sessions = dict(self.board.sessions)
+        self.stop()
+        self.board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
+        self.port = self.board.server_address[1]
+        self.board.sessions.update(sessions)
+        self.thread = threading.Thread(target=self.board.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
+        self.thread.start()
+        self.assertEqual(self.board.session_secret, secret)
+        with patch.object(paths, 'PORT', self.port):
+            for page in (f'/?task={SID}', f'/tasks/{SID}', '/api/sessions'):
+                status, _, body = self.call('GET', page, headers={'Cookie': cookie})
+                self.assertEqual(status, 200, (page, body))
+
+    def test_page_cookie_sliding_refresh_and_head(self):
+        web_auth.set_auth_enforce(True, data_dir=self.folder)
+        now = [1000000]
+        self.board.auth._wall_clock = lambda: now[0]
+        cookie, header, _ = self.bootstrap_cookie()
+        self.assertIn('Max-Age=2592000', header)
+        status, headers, _ = self.call('GET', '/', headers={'Cookie': cookie})
+        self.assertEqual(status, 200)
+        self.assertIsNone(headers.get('Set-Cookie'))
+        now[0] += 15 * 24 * 3600
+        for page in ('/', f'/tasks/{SID}'):
+            status, headers, _ = self.call('GET', page, headers={'Cookie': cookie})
+            self.assertEqual(status, 200)
+            refreshed = headers.get('Set-Cookie')
+            self.assertIsNotNone(refreshed)
+            self.assertTrue(self.board.auth.verify_session_cookie(refreshed.split(';')[0].split('=', 1)[1]))
+            self.assertEqual(headers.get('X-Frame-Options'), 'DENY')
+            self.assertEqual(headers.get('Referrer-Policy'), 'no-referrer')
+            self.assertEqual(headers.get('Cache-Control'), 'no-store')
+        for method, page in (('HEAD', '/'), ('GET', '/api/sessions')):
+            status, headers, _ = self.call(method, page, headers={'Cookie': cookie})
+            self.assertEqual(status, 200)
+            self.assertIsNone(headers.get('Set-Cookie'))
+        self.board.auth.rotate_session_secret()
+        self.assertEqual(self.call('GET', '/', headers={'Cookie': cookie})[0], 401)
 
     def test_enforce_true_blocks_unauthenticated_api_writes_pages_and_internal(self):
         web_auth.set_auth_enforce(True, data_dir=self.folder)

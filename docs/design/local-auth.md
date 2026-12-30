@@ -25,7 +25,7 @@ Principal(kind, is_local, via, device_id=None, authenticated=True)
 
 | 主体类别 | `kind` | `is_local` | `via` | `device_id` | `authenticated` | 认证依据 |
 |---|---|---|---|---|---|---|
-| 本机浏览器 | `browser` | `True` | `local` | `None` | `True` | `HttpOnly; SameSite=Strict; Path=/` 会话 Cookie（内存随机密钥 HMAC-SHA256 校验） |
+| 本机浏览器 | `browser` | `True` | `local` | `None` | `True` | `Max-Age=2592000; HttpOnly; SameSite=Strict; Path=/` 会话 Cookie（持久化密钥 HMAC-SHA256 与过期时间校验） |
 | 钩子与本机工具 | `local_tool` | `True` | `local` | `None` | `True` | `X-Board-Token` 与 `board.token`（`DATA_DIR/token`，0600）常数时间比较通过，且**无** `Origin` 头 |
 | 远程设备 | `remote_device` | `False` | `remote` | 43 字符规范 base64url | `True` | `X-Tatai-Connector-Token` 与 `board.connector_token`（`DATA_DIR/connector-token`，0600）常数时间比较通过，且 `X-Tatai-Principal: remote-device`、`X-Tatai-Device-Id` 合法 |
 | 过渡期匿名请求（仅 `auth.enforce=False`） | `legacy` | `bool(User-Agent)` | `local` / `remote` | `None` | `False` | 仅在无凭据且无 `X-Tatai-*` 头时回退 |
@@ -40,10 +40,11 @@ Principal(kind, is_local, via, device_id=None, authenticated=True)
 
 ### 3.1 会话密钥与 Cookie
 
-- `Board` 启动时在内存中为 `board.auth`（`AuthManager`）生成 32 字节随机密钥（`secrets.token_bytes(32)`），不落盘、不写入日志、不出现在 `repr` 中；服务重启后旧 Cookie 自动失效。
+- `Board` 启动时加载 `DATA_DIR/session-secret` 中的至少 32 字节十六进制密钥；首次启动生成 32 字节随机密钥，以 `0600` 临时文件原子替换落盘。读取拒绝符号链接、非普通文件和异主文件；缺失、权限过宽或内容损坏时轮换修复。密钥不写入日志、不出现在 `repr` 中，并加入文件预览硬封禁清单。
+- 服务重启或升级复用同一密钥，未过期 Cookie 仍可访问页面和接口；主动轮换密钥会立即使旧 Cookie 失效。孤立的 `AuthManager()` 未传密钥与数据目录时仍仅使用内存随机密钥，不读写磁盘。
 - Cookie 名定义在 `tatai/identity.py`：`COOKIE_SESSION = 'session_board_auth'`（按 D2 暂沿用旧命名，待 M4-7 统一更名）。
-- Cookie 值为 `<nonce>.<hmac_sha256_hex>`，验证使用 `hmac.compare_digest` 常数时间比较；Cookie 解析逐段切分 `Cookie` 头，避免同主机的其他本地开发服务种下的非规范 Cookie 导致整条头解析失败。
-- `Set-Cookie` 固定携带：`HttpOnly; SameSite=Strict; Path=/`。
+- Cookie 值为 `v1.<exp_unix>.<nonce>.<hmac_sha256_hex>`，HMAC 覆盖版本、过期时间与随机 nonce；服务端严格校验格式、以 `hmac.compare_digest` 常数时间验签，并要求 `exp > 当前 Unix 时间`。不接受旧的无过期格式。Cookie 解析逐段切分所有 `Cookie` 头，兼容同主机其他开发服务的非规范 Cookie。
+- 默认有效期 30 天，`Set-Cookie` 固定携带：`Max-Age=2592000; HttpOnly; SameSite=Strict; Path=/`。有效浏览器 Cookie 剩余有效期不超过 15 天时，`GET /`（含查询参数）与 `GET /tasks/<uuid>` 自动下发新 Cookie 滑动续期；窗口外、`HEAD` 和 API 请求不续期。页面继续返回 `Cache-Control: no-store`。
   - 因本机服务跑在 `http://127.0.0.1:<port>`，不设 `Secure` 属性。
   - `SameSite=Strict` 防止任意外部网页通过表单、图片或跨站跳转携带本机 Cookie；用户从菜单栏或命令行打开一次性引导链接后，`/auth/bootstrap` 返回同源 `302 Found` 跳转到 `/`，浏览器会在同源跟随跳转及后续全部 `fetch`/`EventSource` 请求中正常发送该 Cookie。
 

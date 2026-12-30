@@ -165,15 +165,18 @@ RUNTIME = None
 
 
 def get_page(self, path, match):
-    self.send_bytes(
-        200,
-        LOCAL_PAGE_BYTES,
-        'text/html; charset=utf-8',
-        extra_headers={
-            'X-Frame-Options': 'DENY',
-            'Referrer-Policy': 'no-referrer',
-        },
-    )
+    extra_headers = {
+        'X-Frame-Options': 'DENY',
+        'Referrer-Policy': 'no-referrer',
+    }
+    if getattr(self, 'command', 'GET') == 'GET':
+        principal = self.current_principal()
+        auth = getattr(self.server, 'auth', None)
+        if auth is not None and principal.authenticated and principal.kind == 'browser':
+            cookie = auth.refresh_cookie_header_if_needed(getattr(self, 'headers', None))
+            if cookie:
+                extra_headers['Set-Cookie'] = cookie
+    self.send_bytes(200, LOCAL_PAGE_BYTES, 'text/html; charset=utf-8', extra_headers=extra_headers)
 
 
 MERMAID_ASSET_HEADERS = {

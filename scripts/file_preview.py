@@ -56,6 +56,7 @@ HOME_SENSITIVE_REL_PREFIXES = (
 BOARD_SECRET_FILES = frozenset({
     'token',
     'connector-token',
+    'session-secret',
     'feishu-settings.json',
     'feishu-secret.json',
     'remote-settings.json',
