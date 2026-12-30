@@ -176,18 +176,13 @@
 .task.has-group-meta.selected:not(:hover):not(:focus-within) .row-actions{display:none}
 .task.has-group-meta:hover .row-actions,.task.has-group-meta:focus-within .row-actions{display:inline-flex}
 .task-bottom:has(+ .task-worktree-row):has(.state-tag[hidden]):not(:has(.task-meta-info)) .task-sep{display:none}
-.mark-read,.row-rename,.row-archive{flex:none;border:1px solid var(--border-default);background:var(--bg-surface);color:var(--text-secondary);border-radius:6px;padding:1px 6px;font-size:10.5px;font-weight:600;line-height:1.45;cursor:pointer;box-shadow:0 1px 2px rgba(15,23,42,.04);transition:background .1s ease,color .1s ease,border-color .1s ease}
+.mark-read,.row-rename,.row-archive{display:inline-flex;align-items:center;justify-content:center;min-height:20px;white-space:nowrap;flex:none;border:1px solid var(--border-default);background:var(--bg-surface);color:var(--text-secondary);border-radius:6px;padding:0 6px;font-size:10.5px;font-weight:600;line-height:1;cursor:pointer;box-shadow:0 1px 2px rgba(15,23,42,.04);transition:background .1s ease,color .1s ease,border-color .1s ease}
 .mark-read:hover{background:var(--blue-50);border-color:#BFDBFE;color:var(--status-run)}
 .row-rename:hover,.row-archive:hover{background:var(--bg-muted);color:var(--text-primary);border-color:var(--border-strong)}
 
-.recent-finished-group .task .row-actions:has(.mark-read){
-  position:static;transform:none;display:inline-flex;order:6;flex:none;margin-left:auto;padding:0;background:none
-}
-.recent-finished-group .mark-read{min-height:24px;white-space:nowrap}
-.recent-finished-group .task:not(:hover):not(:focus-within) .row-actions:has(.mark-read)>:not(.mark-read){display:none}
-@media(min-width:761px){
-  .recent-finished-group .task:is(:hover,:focus-within) .task-bottom>.row-actions:has(.mark-read){position:absolute;right:0;top:50%;transform:translateY(-50%);padding:1px 0 1px 16px;background:linear-gradient(90deg,transparent 0%,var(--bg-hover) 24%,var(--bg-hover) 100%)}
-  .recent-finished-group .task.selected:is(:hover,:focus-within) .task-bottom>.row-actions:has(.mark-read){background:linear-gradient(90deg,transparent 0%,var(--bg-selected) 24%,var(--bg-selected) 100%)}
+.recent-finished-group .task .row-actions:has(.mark-read),
+.recent-finished-group .task.has-group-meta.selected:not(:hover):not(:focus-within) .row-actions:has(.mark-read){
+  position:static;transform:none;display:inline-flex;align-items:center;order:6;flex:none;margin-left:auto;padding:0;background:none
 }
 @media(max-width:760px){
   .recent-finished-group .task .row-actions:has(.mark-read),.recent-finished-group .mark-read{display:inline-flex!important;align-items:center}
