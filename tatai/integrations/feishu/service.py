@@ -642,6 +642,7 @@ class FeishuService:
             'started_at': self._clock(),
             'last_completion_keys': {},
             'deploy_notice_keys': {},
+            'sent_confirmation_keys': {},
             'active_sessions': [],
             'completion_cards': {},
             'approvals': {},
@@ -667,6 +668,8 @@ class FeishuService:
             merged['last_completion_keys'] = dict(saved['last_completion_keys'])
         if isinstance(saved.get('deploy_notice_keys'), dict):
             merged['deploy_notice_keys'] = dict(saved['deploy_notice_keys'])
+        if isinstance(saved.get('sent_confirmation_keys'), dict):
+            merged['sent_confirmation_keys'] = dict(saved['sent_confirmation_keys'])
         if isinstance(saved.get('active_sessions'), list):
             merged['active_sessions'] = [s for s in saved['active_sessions'] if isinstance(s, str)]
         if isinstance(saved.get('completion_cards'), dict):
@@ -704,11 +707,17 @@ class FeishuService:
                 oldest = sorted(approvals.items(), key=lambda kv: kv[1].get('at', 0))[:-MAX_APPROVAL_HISTORY]
                 for k, _ in oldest:
                     approvals.pop(k, None)
+            sent_confirmations = self._state.setdefault('sent_confirmation_keys', {})
+            if len(sent_confirmations) > MAX_COMPLETION_KEYS:
+                drop = list(sent_confirmations.keys())[:-MAX_COMPLETION_KEYS]
+                for k in drop:
+                    sent_confirmations.pop(k, None)
             snapshot = {
                 'version': 1,
                 'started_at': self._state.get('started_at'),
                 'last_completion_keys': dict(comp_keys),
                 'deploy_notice_keys': dict(self._state.get('deploy_notice_keys') or {}),
+                'sent_confirmation_keys': dict(sent_confirmations),
                 'active_sessions': list(self._state.get('active_sessions') or [])[-200:],
                 'completion_cards': dict(comp_cards),
                 'approvals': dict(approvals),
@@ -2393,6 +2402,21 @@ class FeishuService:
         except (OSError, sqlite3.Error) as exc:
             log.warning('feishu deployment notice seed failed: %s', scrub(exc, 140))
         now = self._clock()
+        preexisting_ckeys = []
+        for task in sessions:
+            sid = task['session_id']
+            with self.board.lock:
+                fstate = dict(self.board.followups.get(sid) or {})
+            if task.get('status') == 'completed' and fstate.get('status') == 'completed' and fstate.get('confirmation_pending'):
+                req_tag = str(fstate.get('client_request_id') or task.get('turn_id') or int(fstate.get('updated_at') or 0))
+                preexisting_ckeys.append('confirm:%s:%s' % (sid, req_tag))
+            tpub = _team_public(sid, _UNSET)
+            cp = tpub.get('checkpoint')
+            if teams.checkpoint_requires_human(cp):
+                cp_dict = cp if isinstance(cp, dict) else {}
+                cp_id = cp_dict.get('checkpoint_id')
+                cp_tag = str(cp_id or cp_dict.get('id') or tpub.get('round') or tpub.get('updated_at') or 'cp')
+                preexisting_ckeys.append('checkpoint:%s:%s' % (sid, cp_tag))
         changed = False
         with self._state_lock:
             if not self._state.get('started_at'):
@@ -2401,6 +2425,11 @@ class FeishuService:
             recent_cutoff = max(started_at, now) - 600
             active = set(self._state.get('active_sessions') or [])
             keys = self._state.setdefault('last_completion_keys', {})
+            sent_confirmations = self._state.setdefault('sent_confirmation_keys', {})
+            for ckey in preexisting_ckeys:
+                if ckey not in sent_confirmations:
+                    sent_confirmations[ckey] = now
+                    changed = True
             for task in sessions:
                 sid = task['session_id']
                 if task.get('status') == 'running':
@@ -2972,13 +3001,14 @@ class FeishuService:
             cwd=task.get('cwd'),
         )
         device = self._card_device_label()
+        delivered_any = False
         for item in items:
             ckey = item['ckey']
             active_c_keys.add(ckey)
             if not allow_send:
                 continue
             with self._state_lock:
-                if ckey in self._confirmation_by_key:
+                if ckey in self._confirmation_by_key or ckey in (self._state.get('sent_confirmation_keys') or {}):
                     continue
             request_id = 'cfm_' + secrets.token_hex(8)
             card_data = {
@@ -3002,6 +3032,7 @@ class FeishuService:
             except Exception as exc:
                 log.warning('feishu confirmation card deliver failed for %s: %s', sid, scrub(exc, 160))
                 continue
+            created_at = self._clock()
             record = {
                 'request_id': request_id,
                 'ckey': ckey,
@@ -3012,11 +3043,15 @@ class FeishuService:
                 'card_data': card_data,
                 'delivery': delivery,
                 'state': 'pending',
-                'created_at': self._clock(),
+                'created_at': created_at,
             }
             with self._state_lock:
                 self._confirmations[request_id] = record
                 self._confirmation_by_key[ckey] = request_id
+                self._state.setdefault('sent_confirmation_keys', {})[ckey] = created_at
+            delivered_any = True
+        if delivered_any:
+            self._save_state()
 
     def _scan_task_stage_notices(self, task, settings, channel, *, team_pub=_UNSET):
         """Push non-blocking long-running stage duration reminders without pausing the team."""

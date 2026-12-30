@@ -539,6 +539,44 @@ class FeishuEventDrivenScanTests(unittest.TestCase):
                 self.assertEqual(channel.delivered[0][1]['checkpoint_kind'], kind)
                 svc.stop()
 
+    def test_restart_does_not_resend_existing_or_delivered_checkpoint_confirmation(self):
+        from tatai.integrations.feishu import service as feishu_service
+        board = _ObservableFakeBoard()
+        sid = '12121212-1212-4212-8212-121212121212'
+        task = board.sessions[sid] = {
+            'session_id': sid,
+            'provider': 'codex',
+            'status': 'completed',
+            'observed_by_board': True,
+        }
+        old_tpub = {
+            'enabled': True,
+            'status': 'paused_checkpoint',
+            'checkpoint': {'kind': 'company_channel', 'checkpoint_id': 'cp-old', 'reason': '公司渠道已暂停'},
+        }
+        # 1. Pre-existing paused checkpoint before Tower startup must be seeded and never sent.
+        svc1, ch1 = self._make_ready_service(board)
+        with patch.object(feishu_service, '_team_public', return_value=old_tpub):
+            svc1.seed_existing()
+            svc1._scan_task_confirmations(task, svc1._settings, ch1, set(), team_pub=old_tpub)
+        self.assertEqual(ch1.delivered, [])
+
+        # 2. A genuinely new checkpoint delivers once and persists its key across service restarts.
+        new_tpub = {
+            'enabled': True,
+            'status': 'paused_checkpoint',
+            'checkpoint': {'kind': 'company_channel', 'checkpoint_id': 'cp-new', 'reason': '公司渠道已暂停'},
+        }
+        svc1._scan_task_confirmations(task, svc1._settings, ch1, set(), team_pub=new_tpub)
+        self.assertEqual([card[0] for card in ch1.delivered], ['confirmation'])
+        svc1.stop()
+
+        # Simulate Tower restart: fresh FeishuService instance with empty in-memory dicts.
+        svc2, ch2 = self._make_ready_service(board)
+        svc2._scan_task_confirmations(task, svc2._settings, ch2, set(), team_pub=new_tpub)
+        self.assertEqual(ch2.delivered, [])
+        svc2.stop()
+
     def test_design_confirm_checkpoint_card_and_no_duplicate_completion(self):
         from tatai.core import team_orchestrator
 
