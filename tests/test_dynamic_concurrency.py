@@ -17,16 +17,16 @@ class DynamicConcurrencyTests(unittest.TestCase):
                                      (2.49, 9, 'throttled_load'), (2.5, 6, 'throttled_pressure')]:
             with self.subTest(load=load):
                 ctrl = concurrency._SystemResourceController(sampler=lambda: {
-                    'load_ratio': load, 'mem_pressure': 'normal', 'mem_available_gb': 20.7})
+                    'cpu_busy_pct': None, 'load_ratio': load, 'mem_pressure': 'normal', 'mem_available_gb': 20.7})
+                self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True, force_sample=True), 12)
                 self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True, force_sample=True), expected)
                 self.assertEqual(ctrl._mode, mode)
 
     def test_memory_protection_still_overrides_load(self):
-        for pressure, available, load, expected in [('critical', 20, 0, 4), ('normal', 1.4, 0, 4),
-                ('warn', 20, 1.5, 4), ('normal', 2.5, 1.5, 4), ('warn', 20, 1.4, 6)]:
-            with self.subTest(pressure=pressure, available=available, load=load):
-                ctrl = concurrency._SystemResourceController(sampler=lambda: {
-                    'load_ratio': load, 'mem_pressure': pressure, 'mem_available_gb': available})
+        for sample, expected in [({'mem_pressure_raw': 'critical', 'mem_available_gb': 20}, 4),
+                                 ({'mem_available_gb': 1.4}, 4), ({'mem_free_pct': 10}, 4)]:
+            with self.subTest(sample=sample):
+                ctrl = concurrency._SystemResourceController(sampler=lambda: sample)
                 self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True, force_sample=True), expected)
 
     def test_abundant_memory_does_not_disable_provider_backoff(self):
@@ -97,17 +97,331 @@ class DynamicConcurrencyTests(unittest.TestCase):
         ctrl = concurrency._SystemResourceController(sampler=sampler)
         # Idle start -> full configured ceiling (12)
         self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True, force_sample=True), 12)
-        # Warning pressure -> immediate fast drop to ceiling // 2 = 6
-        self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True, force_sample=True), 6)
+        # Single warning sample is held pending confirmation
+        self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True, force_sample=True), 12)
         # Critical pressure -> immediate fast drop to floor = 4
         self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True, force_sample=True), 4)
         # 1st idle sample -> hysteresis holds at 4
         self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True, force_sample=True), 4)
-        # 2nd consecutive idle sample -> steps up +2 to 6
-        self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True, force_sample=True), 6)
+        # 2nd consecutive idle sample -> steps up max(2, ceiling // 4)
+        self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True, force_sample=True), 7)
 
         # Fixed mode always honors configured ceiling immediately
         self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=False, force_sample=True), 12)
+
+    def test_compressed_memory_warning_and_distorted_load_are_diagnostic_only(self):
+        ctrl = concurrency._SystemResourceController(sampler=lambda: {
+            'cpu_busy_pct': 30, 'load_ratio': 3.1, 'mem_pressure_raw': 'warn',
+            'mem_free_pct': 47, 'mem_available_gb': 12, 'mem_total_gb': 48})
+        for _ in range(3):
+            snapshot = ctrl.snapshot(12, dynamic_enabled=True, force_sample=True)
+            self.assertEqual(snapshot['effective_codex_total'], 12)
+            self.assertEqual(snapshot['mem_pressure_raw'], 'warn')
+            self.assertEqual(snapshot['mem_pressure'], 'normal')
+            self.assertEqual(snapshot['cpu_idle_pct'], 70)
+            self.assertEqual(snapshot['throttle_reason'], '')
+
+    def test_pressure_grades_confirmed_once_per_fresh_sample(self):
+        for cpu, mem, expected, reason in [(88, 'normal', 9, 'CPU 负载较高'),
+                                          (95, 'normal', 6, 'CPU 持续满载'),
+                                          (30, 'warn', 9, '内存压力偏高'),
+                                          (95, 'warn', 4, 'CPU 与内存同时承压')]:
+            with self.subTest(cpu=cpu, mem=mem):
+                ctrl = concurrency._SystemResourceController(sampler=lambda: {
+                    'cpu_busy_pct': cpu, 'mem_pressure_raw': mem, 'mem_free_pct': 25, 'mem_available_gb': 4})
+                self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True, force_sample=True), 12)
+                for _ in range(5):
+                    self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True), 12)
+                snap = ctrl.snapshot(12, dynamic_enabled=True, force_sample=True)
+                self.assertEqual(snap['effective_codex_total'], expected)
+                self.assertEqual(snap['throttle_reason'], reason)
+
+    def test_cpu_spike_resets_confirmation_and_recovery_scales(self):
+        sample = {'cpu_busy_pct': 95, 'mem_available_gb': 12}
+        ctrl = concurrency._SystemResourceController(sampler=lambda: dict(sample))
+        take = lambda: ctrl.effective_codex_limit(24, dynamic_enabled=True, force_sample=True)
+        self.assertEqual(take(), 24)
+        sample['cpu_busy_pct'] = 30
+        self.assertEqual(take(), 24)
+        sample['cpu_busy_pct'] = 95
+        self.assertEqual(take(), 24)
+        self.assertEqual(take(), 12)
+        sample['cpu_busy_pct'] = 30
+        self.assertEqual(take(), 12)
+        self.assertEqual(take(), 18)
+        self.assertEqual(take(), 18)
+        self.assertEqual(take(), 24)
+
+    def test_small_ceiling_and_proportional_priority_reserve(self):
+        for total, reserve in [(4, 1), (5, 1), (6, 2), (12, 2), (24, 6), (32, 6)]:
+            self.assertEqual(concurrency._codex_bridge_priority_reserve(total), reserve)
+            self.assertEqual(concurrency._antigravity_priority_reserve(total), reserve)
+        ctrl = concurrency._SystemResourceController(sampler=lambda: {'mem_pressure_raw': 'critical'})
+        self.assertEqual(ctrl.effective_codex_limit(2, dynamic_enabled=True, force_sample=True), 2)
+
+    def test_uint32_cpu_tick_wrap_and_minimum_baseline_interval(self):
+        previous = (0xFFFFFFFE, 10, 0xFFFFFFFE, 0)
+        current = (2, 12, 6, 0)
+        self.assertEqual(concurrency._cpu_tick_delta(previous, current), (4, 2, 8, 0))
+        with patch.object(concurrency, '_CPU_TICKS_PREV', (10.0, previous, 'mach_ticks')), \
+                patch.object(concurrency, '_CPU_BUSY_PCT', 12.3), \
+                patch.object(concurrency, '_read_cpu_ticks', return_value=(current, 'mach_ticks')), \
+                patch.object(concurrency.time, 'monotonic', return_value=10.1):
+            self.assertEqual(concurrency._sample_cpu(), (12.3, 'mach_ticks'))
+            self.assertEqual(concurrency._CPU_TICKS_PREV[0], 10.0)
+            with patch.object(concurrency.time, 'monotonic', return_value=10.3):
+                self.assertEqual(concurrency._sample_cpu(), (42.9, 'mach_ticks'))
+
+    def test_default_host_sampler_shared_but_injected_samplers_independent(self):
+        with patch.object(concurrency, '_HOST_SAMPLE_CACHE', {}), \
+                patch.object(concurrency, '_sample_host_resources', return_value={'cpu_busy_pct': 30}) as sampler:
+            first, second = concurrency._SystemResourceController(), concurrency._SystemResourceController()
+            first.snapshot(12, dynamic_enabled=True)
+            second.snapshot(12, dynamic_enabled=True)
+            self.assertEqual(sampler.call_count, 1)
+        from unittest.mock import Mock
+        injected = Mock(return_value={'cpu_busy_pct': 30})
+        first, second = concurrency._SystemResourceController(injected), concurrency._SystemResourceController(injected)
+        first.snapshot(12, dynamic_enabled=True, force_sample=True)
+        second.snapshot(12, dynamic_enabled=True, force_sample=True)
+        self.assertEqual(injected.call_count, 2)
+
+    def test_shared_cached_sample_does_not_confirm_pressure_twice(self):
+        with patch.object(concurrency, '_HOST_SAMPLE_CACHE', {}), \
+                patch.object(concurrency, '_HOST_SAMPLE_AT', 0), \
+                patch.object(concurrency, '_sample_host_resources', return_value={'cpu_busy_pct': 95}):
+            ctrl = concurrency._SystemResourceController()
+            take = lambda: ctrl.effective_codex_limit(12, dynamic_enabled=True)
+            self.assertEqual(take(), 12)
+            self.assertEqual(take(), 12)
+            self.assertEqual(ctrl._pressure_streak, 1)
+            with patch.object(concurrency, '_HOST_SAMPLE_AT', 0):
+                ctrl._last_sampled_at = 0
+                self.assertEqual(take(), 6)
+
+    def test_memory_normalization_without_percentage(self):
+        for sample, expected in [({'mem_pressure_raw': 'warn', 'mem_available_gb': 8}, 'normal'),
+                                 ({'mem_pressure_raw': 'warn', 'mem_available_gb': 4, 'mem_total_gb': 16}, 'normal'),
+                                 ({'mem_pressure_raw': 'warn', 'mem_free_pct': 25, 'mem_available_gb': 12}, 'warn'),
+                                 ({'mem_pressure_raw': 'critical', 'mem_free_pct': 47, 'mem_available_gb': 12}, 'critical')]:
+            self.assertEqual(concurrency._effective_mem_pressure(sample), expected)
+
+    def test_fixed_mode_still_reports_resources_without_throttling(self):
+        ctrl = concurrency._SystemResourceController(sampler=lambda: {
+            'cpu_busy_pct': 95, 'mem_free_pct': 8, 'mem_available_gb': 1})
+        sample = ctrl.snapshot(12, dynamic_enabled=False, force_sample=True)
+        self.assertEqual(sample['cpu_busy_pct'], 95)
+        self.assertEqual(sample['mem_pressure'], 'critical')
+        self.assertEqual(sample['effective_codex_total'], 12)
+        self.assertEqual(sample['mode'], 'fixed')
+        self.assertEqual(sample['throttle_reason'], '')
+
+    def test_native_darwin_memory_layout_and_fallback(self):
+        import ctypes
+        from unittest.mock import Mock
+        lib = Mock()
+        def statistics(host, kind, words, count):
+            values = ctypes.cast(words, ctypes.POINTER(ctypes.c_uint32))
+            for index, value in [(0, 100), (2, 200), (3, 99999), (22, 300), (23, 400)]:
+                values[index] = value
+            return 0
+        lib.host_statistics64.side_effect = statistics
+        values = {'kern.memorystatus_vm_pressure_level': 2, 'kern.memorystatus_level': 47,
+                  'hw.memsize': 48 * 1024 ** 3, 'hw.pagesize': 16384}
+        with patch.object(concurrency.sys, 'platform', 'darwin'), \
+                patch.object(concurrency, '_native_lib', return_value=lib), \
+                patch.object(concurrency, '_sysctl_value', side_effect=lambda lib, name, ctype: values[name]), \
+                patch.object(concurrency.subprocess, 'run', side_effect=AssertionError('native path must not spawn')):
+            sample = concurrency._sample_memory()
+            self.assertEqual(sample['mem_free_pct'], 47)
+            self.assertEqual(sample['mem_pressure_raw'], 'warn')
+            self.assertEqual(sample['mem_available_gb'], round(1000 * 16384 / 1024 ** 3, 2))
+        with patch.object(concurrency.sys, 'platform', 'darwin'), \
+                patch.object(concurrency, '_native_lib', side_effect=OSError()), \
+                patch.object(concurrency.subprocess, 'run', side_effect=[
+                    Mock(returncode=0, stdout='2\n51539607552\n47\n'),
+                    Mock(returncode=0, stdout='Mach Virtual Memory Statistics: (page size of 16384 bytes)\n'
+                         'Pages free: 100.\nPages inactive: 200.\nPages speculative: 300.\nPages purgeable: 400.\n')]):
+            sample = concurrency._sample_memory()
+            self.assertEqual(sample['mem_free_pct'], 47)
+            self.assertEqual(sample['mem_total_gb'], 48)
+            self.assertEqual(sample['mem_available_gb'], round(1000 * 16384 / 1024 ** 3, 2))
+
+    def test_linux_cpu_and_memory_read_without_subprocess(self):
+        from unittest.mock import mock_open
+        with patch.object(concurrency.sys, 'platform', 'linux'), \
+                patch('builtins.open', mock_open(read_data='cpu 10 2 3 40 5 6 7 8 1 0\n')), \
+                patch.object(concurrency.subprocess, 'run', side_effect=AssertionError('must not spawn')):
+            ticks, source = concurrency._read_cpu_ticks()
+            self.assertEqual(ticks, (12, 24, 45, 0))
+            self.assertEqual(source, 'proc_stat')
+        with patch.object(concurrency.sys, 'platform', 'linux'), \
+                patch('builtins.open', mock_open(read_data='MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n')):
+            sample = concurrency._sample_memory()
+            self.assertEqual(sample['mem_free_pct'], 50)
+            self.assertEqual(sample['mem_available_gb'], 8)
+
+    def test_cpu_pressure_threshold_boundaries(self):
+        for busy, expected in [(0, 'normal'), (69.9, 'normal'), (70, 'warm'), (84.9, 'warm'),
+                               (85, 'high'), (92.9, 'high'), (93, 'critical'), (100, 'critical')]:
+            self.assertEqual(concurrency._effective_cpu_pressure({'cpu_busy_pct': busy, 'load_ratio': 99}), expected)
+        for ratio, expected in [(0.99, 'normal'), (1, 'warm'), (1.49, 'warm'),
+                                (1.5, 'high'), (2.49, 'high'), (2.5, 'critical')]:
+            self.assertEqual(concurrency._effective_cpu_pressure({'cpu_busy_pct': None, 'load_ratio': ratio}), expected)
+
+    def test_cpu_warm_holds_full_speed_and_resets_pending_mode(self):
+        for busy, expected, mode in [(76, 12, 'steady'), (88, 9, 'throttled_load'), (95, 6, 'throttled_pressure')]:
+            with self.subTest(busy=busy):
+                ctrl = concurrency._SystemResourceController(lambda: {'cpu_busy_pct': busy, 'mem_available_gb': 12})
+                ctrl._mode = 'recovering'
+                first = ctrl.snapshot(12, dynamic_enabled=True, force_sample=True)
+                self.assertEqual(first['effective_codex_total'], 12)
+                self.assertEqual(first['mode'], 'steady')
+                second = ctrl.snapshot(12, dynamic_enabled=True, force_sample=True)
+                self.assertEqual(second['effective_codex_total'], expected)
+                self.assertEqual(second['mode'], mode)
+
+    def test_alternating_cpu_grades_and_memory_escalation_confirm_pressure(self):
+        for samples, expected, mode in [([{'cpu_busy_pct': 88}, {'cpu_busy_pct': 95}], 6, 'throttled_pressure'),
+                                        ([{'cpu_busy_pct': 95}, {'cpu_busy_pct': 88}], 9, 'throttled_load'),
+                                        ([{'mem_pressure_raw': 'warn', 'cpu_busy_pct': 30},
+                                          {'mem_pressure_raw': 'warn', 'cpu_busy_pct': 88}], 6, 'throttled_pressure'),
+                                        ([{'mem_pressure_raw': 'warn', 'cpu_busy_pct': 30},
+                                          {'mem_pressure_raw': 'warn', 'cpu_busy_pct': 95}], 4, 'throttled_critical')]:
+            with self.subTest(samples=samples):
+                iterator = iter(samples)
+                ctrl = concurrency._SystemResourceController(lambda: {
+                    'mem_free_pct': 25, 'mem_available_gb': 4, **next(iterator)})
+                self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True, force_sample=True), 12)
+                result = ctrl.snapshot(12, dynamic_enabled=True, force_sample=True)
+                self.assertEqual(ctrl._pressure_streak, 2)
+                self.assertEqual(result['effective_codex_total'], expected)
+                self.assertEqual(result['mode'], mode)
+
+    def test_memory_warn_depth_and_normalization_boundaries(self):
+        for available, free, expected in [(4, 25, 9), (2.2, 25, 9), (2.19, 25, 6),
+                                          (4, 15, 6), (4, 15.1, 9)]:
+            ctrl = concurrency._SystemResourceController(lambda: {
+                'cpu_busy_pct': 30, 'mem_pressure_raw': 'warn',
+                'mem_available_gb': available, 'mem_free_pct': free})
+            self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True, force_sample=True), 12)
+            self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True, force_sample=True), expected)
+        for sample, expected in [({'mem_free_pct': 30}, 'normal'),
+                                 ({'mem_free_pct': 20}, 'warn'),
+                                 ({'mem_free_pct': 10}, 'critical'),
+                                 ({'mem_available_gb': 2, 'mem_total_gb': 4}, 'warn'),
+                                 ({'mem_available_gb': 3, 'mem_total_gb': 15}, 'normal'),
+                                 ({'mem_available_gb': 4, 'mem_total_gb': 0}, 'warn')]:
+            self.assertEqual(concurrency._effective_mem_pressure({'mem_pressure_raw': 'warn', **sample}), expected)
+
+    def test_sixteen_gb_mac_recovers_with_five_gb_available(self):
+        for sample in [{'mem_free_pct': 38, 'mem_available_gb': 5, 'mem_total_gb': 16},
+                       {'mem_available_gb': 5, 'mem_total_gb': 16}]:
+            ctrl = concurrency._SystemResourceController(lambda: {'cpu_busy_pct': 30, **sample})
+            ctrl._effective_limit = 9
+            self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True, force_sample=True), 9)
+            self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True, force_sample=True), 12)
+
+    def test_force_sample_really_refreshes_shared_cache(self):
+        with patch.object(concurrency, '_HOST_SAMPLE_CACHE', {}), \
+                patch.object(concurrency, '_HOST_SAMPLE_SEQ', 0), \
+                patch.object(concurrency, '_sample_host_resources', side_effect=[
+                    {'cpu_busy_pct': None}, {'cpu_busy_pct': 95}, {'cpu_busy_pct': 95}]) as sampler:
+            ctrl = concurrency._SystemResourceController()
+            first = ctrl.snapshot(12, dynamic_enabled=True)
+            self.assertIsNone(first['cpu_busy_pct'])
+            second = ctrl.snapshot(12, dynamic_enabled=True, force_sample=True)
+            self.assertEqual(second['cpu_busy_pct'], 95)
+            self.assertEqual(second['effective_codex_total'], 12)
+            third = ctrl.snapshot(12, dynamic_enabled=True, force_sample=True)
+            self.assertEqual(third['effective_codex_total'], 6)
+            self.assertEqual(sampler.call_count, 3)
+            self.assertEqual(concurrency._HOST_SAMPLE_SEQ, 3)
+
+    def test_other_controller_refresh_is_consumed_once_without_force(self):
+        with patch.object(concurrency, '_HOST_SAMPLE_CACHE', {}), \
+                patch.object(concurrency, '_HOST_SAMPLE_SEQ', 0), \
+                patch.object(concurrency, '_sample_host_resources', return_value={'cpu_busy_pct': 95}) as sampler:
+            first, second = concurrency._SystemResourceController(), concurrency._SystemResourceController()
+            first.snapshot(12, dynamic_enabled=True)
+            second.snapshot(12, dynamic_enabled=True, force_sample=True)
+            self.assertEqual(first.effective_codex_limit(12, dynamic_enabled=True), 6)
+            self.assertEqual(first._pressure_streak, 2)
+            for _ in range(3):
+                first.effective_codex_limit(12, dynamic_enabled=True)
+            self.assertEqual(first._pressure_streak, 2)
+            self.assertEqual(sampler.call_count, 2)
+
+    def test_payload_force_refresh_samples_once_for_both_hosts(self):
+        from unittest.mock import Mock
+        shared = concurrency._SystemResourceController()
+        for second in [concurrency._SystemResourceController(),
+                       concurrency._SystemResourceController(Mock(return_value={'cpu_busy_pct': 30}))]:
+            with self.subTest(injected=second._sampler is not concurrency._shared_host_resources), \
+                    patch.object(concurrency, '_HOST_SAMPLE_CACHE', {}), \
+                    patch.object(concurrency, '_HOST_SAMPLE_SEQ', 0), \
+                    patch.object(concurrency, '_RESOURCE_CONTROLLER', shared), \
+                    patch.object(concurrency, '_AGY_RESOURCE_CONTROLLER', second), \
+                    patch.object(concurrency, 'get_concurrency_settings', return_value={
+                        'max_codex_bridges': 12, 'max_antigravity_turns': 12, 'dynamic_enabled': True}), \
+                    patch.object(concurrency, '_sample_host_resources', return_value={'cpu_busy_pct': 30}) as sampler:
+                # Reset controllers between independently patched sequence domains.
+                shared._last_host_sample_seq = -1
+                first = concurrency.concurrency_settings_payload(force_sample=True)
+                self.assertEqual(sampler.call_count, 1)
+                self.assertEqual(first['resource']['cpu_busy_pct'], 30)
+                self.assertEqual(first['resource_antigravity']['cpu_busy_pct'], 30)
+                if second._sampler is not concurrency._shared_host_resources:
+                    self.assertEqual(second._sampler.call_count, 1)
+                else:
+                    self.assertEqual(shared._last_host_sample_seq, second._last_host_sample_seq)
+
+    def test_native_library_and_host_port_initialize_only_once(self):
+        import ctypes
+        from unittest.mock import Mock
+        lib = Mock()
+        lib.mach_host_self.return_value = 123
+        lib.host_statistics.return_value = 0
+        lib.host_statistics64.return_value = 0
+        values = {'kern.memorystatus_vm_pressure_level': 1, 'kern.memorystatus_level': 47,
+                  'hw.memsize': 48 * 1024 ** 3, 'hw.pagesize': 16384}
+        with patch.object(concurrency, '_NATIVE_LIB', None), \
+                patch.object(concurrency, '_MACH_HOST_PORT', None), \
+                patch.object(concurrency.ctypes, 'CDLL', return_value=lib) as load, \
+                patch.object(concurrency.sys, 'platform', 'darwin'), \
+                patch.object(concurrency, '_sysctl_value', side_effect=lambda lib, name, ctype: values[name]):
+            for _ in range(3):
+                self.assertIs(concurrency._native_lib(), lib)
+                concurrency._read_cpu_ticks()
+                concurrency._sample_memory()
+            load.assert_called_once_with('/usr/lib/libSystem.B.dylib')
+            lib.mach_host_self.assert_called_once_with()
+            self.assertIs(lib.mach_host_self.restype, ctypes.c_uint32)
+            self.assertEqual(lib.host_statistics.call_args.args[0], 123)
+            self.assertEqual(lib.host_statistics64.call_args.args[0], 123)
+        injected = Mock()
+        injected.mach_host_self.return_value = 456
+        self.assertEqual(concurrency._mach_host_port(injected), 456)
+        injected.mach_host_self.assert_called_once_with()
+
+    def test_sampler_runs_outside_controller_lock(self):
+        entered, release = threading.Event(), threading.Event()
+        def sampler():
+            entered.set()
+            release.wait(2)
+            return {'cpu_busy_pct': 30}
+        ctrl = concurrency._SystemResourceController(sampler)
+        thread = threading.Thread(target=lambda: ctrl.snapshot(12, dynamic_enabled=True, force_sample=True))
+        thread.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            self.assertTrue(ctrl._lock.acquire(blocking=False))
+            ctrl._lock.release()
+            ctrl.on_settings_changed(12)
+        finally:
+            release.set()
+            thread.join(2)
+        self.assertFalse(thread.is_alive())
 
     def test_progress_aware_queue_waits_while_active_tasks_progress(self):
         limiter = concurrency.ConcurrencyLaneLimiter('codex_bridge', limit_total=2, priority_reserve=1)

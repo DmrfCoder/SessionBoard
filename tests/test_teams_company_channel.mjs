@@ -274,10 +274,67 @@ test('concurrency card separates host caps, presets and provider pool status', a
   assert.equal(root.find(n => n.attributes['aria-label'] === 'Antigravity 最大并发上限').attributes.max, '24');
   assert.match(root.textContent, /Aiden 2\/24 · Ark 1\/24（限流退避）/);
   assert.match(root.textContent, /按容量自动预留/);
+  assert.match(root.textContent, /CPU 负载 - \/ - 核 · 内存压力正常/);
   assert.doesNotMatch(root.textContent, /各保留 2 个|官方 0/);
   const codexRow = root.find(n => n.children.some(c => c.attributes['aria-label'] === 'Codex 最大并发上限'));
   assert.deepEqual(codexRow.children.filter(n => n.tagName === 'BUTTON' && /^\d+$/.test(n.textContent)).map(n => n.textContent), ['8', '12', '16', '24']);
   section.destroy();
+});
+
+test('concurrency card shows real resources, load throttling and backend provider fields', async t => {
+  const doc = {createElement: tag => new Element(tag), createTextNode: text => Object.assign(new Element('text'), {text})};
+  const data = {
+    dynamic_enabled: true, max_codex_bridges: 12, max_antigravity_turns: 12,
+    active_codex: 3, effective_codex_total: 6, effective_codex_worker: 4,
+    resource: {mode: 'throttled_load', cpu_busy_pct: 29, cpu_idle_pct: 71, cpu_count: 14,
+      load_1m: 14.3, mem_free_pct: 47, mem_available_gb: 11.9, mem_total_gb: 48,
+      mem_pressure: 'normal', mem_pressure_raw: 'warn', throttle_reason: 'CPU 负载较高'},
+    provider_pools: {
+      aiden: {active_total: 3, active: 9, limit_total: 6, effective_limit: 24},
+      ark: {active_total: 0, limit_total: 8, rate_limited: true},
+      official: {active_total: 0, active: 2, limit_total: 0, effective_limit: 24},
+    },
+  };
+  const net = {request: async () => ({ok: true, json: async () => data, text: async () => JSON.stringify(data)})};
+  const section = createConcurrencySection({net, doc});
+  t.after(() => section.destroy());
+  await section.mount();
+  const root = section.element;
+  assert.match(root.textContent, /CPU 使用率 29%（空闲 71% · 14 核 · 负载 14\.3）/);
+  assert.match(root.textContent, /内存空闲率 47%（可用 11\.9 GB \/ 48 GB · 压力正常）/);
+  assert.ok(root.find(n => n.className === 'cn-badge cn-badge-warn' && n.textContent.startsWith('CPU高负载缩容')));
+  assert.match(root.textContent, /缩容原因：CPU 负载较高；Codex 生效总上限 6，后台上限 4（配置总上限 12）/);
+  assert.match(root.textContent, /Aiden 3\/6 · Ark 0\/8（限流退避）/);
+  assert.doesNotMatch(root.textContent, /官方 2|Aiden 9|Aiden 3\/24/);
+
+  // New zero values are valid; a legacy cap must not override a backend cap of zero.
+  data.provider_pools.official.active_total = 1;
+  data.resource.cpu_busy_pct = 0;
+  data.resource.cpu_idle_pct = 100;
+  data.resource.mem_free_pct = 0;
+  await section.refresh();
+  assert.match(root.textContent, /官方 1\/0/);
+  assert.match(root.textContent, /CPU 使用率 0%（空闲 100%/);
+  assert.match(root.textContent, /内存空闲率 0%/);
+
+  // Null/absent resource fields preserve the old server's diagnostic text.
+  data.resource.cpu_busy_pct = null;
+  delete data.resource.cpu_idle_pct;
+  data.resource.mem_free_pct = null;
+  data.resource.throttle_reason = '';
+  await section.refresh();
+  assert.match(root.textContent, /CPU 负载 14\.3 \/ 14 核/);
+  assert.match(root.textContent, /可用内存 11\.9 GB \/ 48 GB（压力正常）/);
+  assert.doesNotMatch(root.textContent, /缩容原因：/);
+
+  data.resource.throttle_reason = 'CPU 负载较高';
+  data.dynamic_enabled = false;
+  await section.refresh();
+  assert.doesNotMatch(root.textContent, /缩容原因：/);
+  data.dynamic_enabled = true;
+  data.effective_codex_total = data.max_codex_bridges;
+  await section.refresh();
+  assert.doesNotMatch(root.textContent, /缩容原因：/);
 });
 
 test('ordinary Aiden team displays and saves local Codex fallback while ordinary roles stay hidden', async t => {

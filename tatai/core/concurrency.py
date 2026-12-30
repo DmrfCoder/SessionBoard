@@ -10,6 +10,7 @@ Two lanes are supported on every pool:
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
 import logging
 import math
 import os
@@ -333,6 +334,24 @@ class ConcurrencyLaneLimiter:
             try:
                 if callable(on_wait):
                     wait_stats = self._stats_locked()
+                    wait_stats['wait_lane'] = lane_name
+                    if wait_stats['active_total'] >= wait_stats['limit_total']:
+                        bottleneck = 'pool_total'
+                    elif lane_name == LANE_WORKER and wait_stats['active_worker'] >= wait_stats['limit_worker']:
+                        bottleneck = 'pool_worker'
+                    elif not self._can_admit_locked(lane_name):
+                        bottleneck = 'pool_priority_pending'
+                    elif parent is not None and not parent._can_admit_locked(LANE_WORKER):
+                        bottleneck = 'global_worker'
+                    else:
+                        bottleneck = 'extra_pool'
+                    wait_stats['wait_bottleneck'] = bottleneck
+                    wait_stats['priority_reserve'] = wait_stats['limit_total'] - wait_stats['limit_worker']
+                    if parent is not None:
+                        wait_stats['global_pool'] = parent._stats_locked()
+                    blocked_extra = next((extra for extra in extras if not extra._can_admit_locked(lane_name)), None)
+                    if blocked_extra is not None:
+                        wait_stats['extra_pool'] = {'name': blocked_extra.name, **blocked_extra._stats_locked()}
                     # UI callbacks may take other locks; never call them under the pool lock.
                     self._cond.release()
                     try:
@@ -620,193 +639,348 @@ def set_concurrency_settings(
     return dict(payload)
 
 
-def _sample_host_resources() -> dict[str, Any]:
-    """Lightweight, zero-dependency host CPU & memory pressure snapshot."""
-    cpu_count = max(1, int(os.cpu_count() or 4))
-    load_1m = 0.0
-    try:
-        load_1m = float(os.getloadavg()[0])
-    except (OSError, AttributeError):
-        load_1m = 0.0
-    load_ratio = round(load_1m / cpu_count, 3)
+# Native samplers do not spawn processes. A shared cache avoids sampling twice for
+# the Codex and Antigravity controllers; injected test samplers remain independent.
+_HOST_SAMPLE_LOCK = threading.Lock()
+_HOST_SAMPLE_CACHE: dict[str, Any] = {}
+_HOST_SAMPLE_AT = 0.0
+_HOST_SAMPLE_SEQ = 0
+_NATIVE_LOCK = threading.Lock()
+_NATIVE_LIB = None
+_MACH_HOST_PORT = None
+_CPU_TICKS_LOCK = threading.Lock()
+_CPU_TICKS_PREV = None
+_CPU_BUSY_PCT = None
+_CPU_MIN_INTERVAL = 0.2
 
-    mem_pressure = 'normal'
-    mem_total_gb: float | None = None
-    mem_available_gb: float | None = None
-    if sys.platform == 'darwin' and isinstance(subprocess.Popen, type):
+
+def _native_lib():
+    global _NATIVE_LIB
+    with _NATIVE_LOCK:
+        if _NATIVE_LIB is None:
+            _NATIVE_LIB = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+        return _NATIVE_LIB
+
+
+def _mach_host_port(lib):
+    global _MACH_HOST_PORT
+    # Injected test libraries must not reuse the real process's Mach port.
+    if lib is not _NATIVE_LIB:
+        return lib.mach_host_self()
+    with _NATIVE_LOCK:
+        if _MACH_HOST_PORT is None:
+            lib.mach_host_self.restype = ctypes.c_uint32
+            _MACH_HOST_PORT = lib.mach_host_self()
+        return _MACH_HOST_PORT
+
+
+def _sysctl_value(lib, name, ctype):
+    value = ctype()
+    size = ctypes.c_size_t(ctypes.sizeof(value))
+    if lib.sysctlbyname(name.encode(), ctypes.byref(value), ctypes.byref(size), None, 0) != 0:
+        raise OSError(name)
+    return value.value
+
+
+def _read_cpu_ticks():
+    if sys.platform == 'darwin':
+        lib = _native_lib()
+        ticks = (ctypes.c_uint32 * 4)()
+        count = ctypes.c_uint32(4)
+        if lib.host_statistics(_mach_host_port(lib), 3, ctypes.byref(ticks), ctypes.byref(count)) != 0:
+            raise OSError('HOST_CPU_LOAD_INFO')
+        return tuple(ticks), 'mach_ticks'
+    if sys.platform.startswith('linux'):
+        with open('/proc/stat') as stream:
+            ticks = [int(v) for v in stream.readline().split()[1:9]]
+        # user already includes guest time; do not add guest again. I/O wait
+        # represents idle CPU time, unlike the diagnostic load average.
+        return (ticks[0] + ticks[1], ticks[2] + sum(ticks[5:]), ticks[3] + ticks[4], 0), 'proc_stat'
+    raise OSError('CPU ticks unavailable')
+
+
+def _cpu_tick_delta(previous, current, *, wrap=True):
+    return tuple(((b - a) & 0xFFFFFFFF) if wrap else max(0, b - a)
+                 for a, b in zip(previous, current))
+
+
+def _sample_cpu():
+    global _CPU_TICKS_PREV, _CPU_BUSY_PCT
+    try:
+        ticks, source = _read_cpu_ticks()
+        now = time.monotonic()
+        with _CPU_TICKS_LOCK:
+            if _CPU_TICKS_PREV is None or _CPU_TICKS_PREV[2] != source:
+                _CPU_TICKS_PREV = (now, ticks, source)
+                _CPU_BUSY_PCT = None
+            elif now - _CPU_TICKS_PREV[0] >= _CPU_MIN_INTERVAL:
+                delta = _cpu_tick_delta(_CPU_TICKS_PREV[1], ticks, wrap=source == 'mach_ticks')
+                total = sum(delta)
+                if total:
+                    _CPU_BUSY_PCT = round(100 * (total - delta[2]) / total, 1)
+                _CPU_TICKS_PREV = (now, ticks, source)
+            busy = _CPU_BUSY_PCT
+        return busy, source
+    except Exception:
+        return None, 'loadavg_fallback'
+
+
+# Establish the first CPU delta baseline at import, with no sleep or subprocess.
+_sample_cpu()
+
+
+def _darwin_memory_fallback():
+    result = {}
+    try:
+        out = subprocess.run(['sysctl', '-n', 'kern.memorystatus_vm_pressure_level',
+                              'hw.memsize', 'kern.memorystatus_level'],
+                             capture_output=True, text=True, timeout=0.25, check=False)
+        if out.returncode == 0:
+            lines = out.stdout.splitlines()
+            level = int(lines[0])
+            result['mem_pressure_raw'] = 'critical' if level >= 4 else ('warn' if level >= 2 else 'normal')
+            result['mem_total_gb'] = round(int(lines[1]) / 1024 ** 3, 2)
+            result['mem_free_pct'] = max(0, min(100, int(lines[2])))
+    except Exception:
+        pass
+    try:
+        vm = subprocess.run(['vm_stat'], capture_output=True, text=True, timeout=0.25, check=False)
+        if vm.returncode == 0 and vm.stdout:
+            match = _VM_STAT_PAGE_RE.search(vm.stdout)
+            page_size = int(match.group(1)) if match else os.sysconf('SC_PAGE_SIZE')
+            counts = {k.strip().lower(): int(v) for k, v in _VM_STAT_COUNT_RE.findall(vm.stdout)}
+            pages = sum(counts.get(k, 0) for k in ('free', 'inactive', 'speculative', 'purgeable'))
+            result['mem_available_gb'] = round(pages * page_size / 1024 ** 3, 2)
+    except Exception:
+        pass
+    return result
+
+
+def _sample_memory():
+    if sys.platform == 'darwin':
         try:
-            out = subprocess.run(
-                ['sysctl', '-n', 'kern.memorystatus_vm_pressure_level', 'hw.memsize'],
-                capture_output=True, text=True, timeout=0.25, check=False,
-            )
-            if out.returncode == 0:
-                lines = [ln.strip() for ln in (out.stdout or '').splitlines() if ln.strip()]
-                if len(lines) >= 2:
-                    level = int(lines[0])
-                    mem_pressure = 'critical' if level >= 4 else ('warn' if level >= 2 else 'normal')
-                    mem_total_gb = round(int(lines[1]) / (1024 ** 3), 2)
+            lib = _native_lib()
+            level = _sysctl_value(lib, 'kern.memorystatus_vm_pressure_level', ctypes.c_int32)
+            free_pct = _sysctl_value(lib, 'kern.memorystatus_level', ctypes.c_int32)
+            total = _sysctl_value(lib, 'hw.memsize', ctypes.c_uint64)
+            page_size = _sysctl_value(lib, 'hw.pagesize', ctypes.c_uint32)
+            # vm_statistics64: natural_t page counters followed by aligned uint64
+            # statistics; purgeable_count/speculative_count are words 22/23.
+            words = (ctypes.c_uint32 * 38)()
+            count = ctypes.c_uint32(38)
+            if lib.host_statistics64(_mach_host_port(lib), 4, ctypes.byref(words), ctypes.byref(count)) != 0:
+                raise OSError('HOST_VM_INFO64')
+            pages = words[0] + words[2] + words[22] + words[23]
+            return {'mem_pressure_raw': 'critical' if level >= 4 else ('warn' if level >= 2 else 'normal'),
+                    'mem_free_pct': max(0, min(100, free_pct)),
+                    'mem_available_gb': round(pages * page_size / 1024 ** 3, 2),
+                    'mem_total_gb': round(total / 1024 ** 3, 2)}
+        except Exception:
+            return _darwin_memory_fallback()
+    if sys.platform.startswith('linux'):
+        try:
+            with open('/proc/meminfo') as stream:
+                values = {line.split(':')[0]: int(line.split()[1]) for line in stream}
+            total, available = values['MemTotal'], values['MemAvailable']
+            return {'mem_total_gb': round(total / 1024 ** 2, 2),
+                    'mem_available_gb': round(available / 1024 ** 2, 2),
+                    'mem_free_pct': round(100 * available / total), 'mem_pressure_raw': 'normal'}
         except Exception:
             pass
-        try:
-            vm = subprocess.run(
-                ['vm_stat'], capture_output=True, text=True, timeout=0.25, check=False,
-            )
-            if vm.returncode == 0 and vm.stdout:
-                m_ps = _VM_STAT_PAGE_RE.search(vm.stdout)
-                page_size = int(m_ps.group(1)) if m_ps else 16384
-                counts = {k.strip().lower(): int(v) for k, v in _VM_STAT_COUNT_RE.findall(vm.stdout)}
-                avail_pages = (
-                    counts.get('free', 0)
-                    + counts.get('inactive', 0)
-                    + counts.get('speculative', 0)
-                    + counts.get('purgeable', 0)
-                )
-                if avail_pages > 0:
-                    mem_available_gb = round((avail_pages * page_size) / (1024 ** 3), 2)
-        except Exception:
-            pass
-    return {
-        'cpu_count': cpu_count,
-        'load_1m': round(load_1m, 2),
-        'load_ratio': load_ratio,
-        'mem_pressure': mem_pressure,
-        'mem_available_gb': mem_available_gb,
-        'mem_total_gb': mem_total_gb,
-    }
+    return {}
+
+
+def _effective_mem_pressure(sample):
+    raw = sample.get('mem_pressure_raw', sample.get('mem_pressure', 'normal')) or 'normal'
+    available, free = sample.get('mem_available_gb'), sample.get('mem_free_pct')
+    total = sample.get('mem_total_gb')
+    if raw == 'critical' or (available is not None and available < 1.5) or (free is not None and free <= 10):
+        return 'critical'
+    abundant = ((free is not None and free >= 30 and (available is None or available >= 6))
+                or (free is None and available is not None and
+                    (available >= 8 or (total is not None and total > 0 and available >= 3
+                                       and available / total >= 0.20))))
+    if ((available is not None and available < 3) or (free is not None and free <= 20)
+            or (raw == 'warn' and not abundant)):
+        return 'warn'
+    return 'normal'
+
+
+def _effective_cpu_pressure(sample):
+    busy = sample.get('cpu_busy_pct')
+    if busy is not None:
+        return 'critical' if busy >= 93 else ('high' if busy >= 85 else ('warm' if busy >= 70 else 'normal'))
+    ratio = float(sample.get('load_ratio') or 0)
+    return 'critical' if ratio >= 2.5 else ('high' if ratio >= 1.5 else ('warm' if ratio >= 1 else 'normal'))
+
+
+def _sample_host_resources():
+    cpu_count = max(1, int(os.cpu_count() or 4))
+    try:
+        load = float(os.getloadavg()[0])
+    except (OSError, AttributeError):
+        load = 0.0
+    busy, source = _sample_cpu()
+    sample = {'cpu_count': cpu_count, 'load_1m': round(load, 2), 'load_ratio': round(load / cpu_count, 3),
+              'cpu_busy_pct': busy, 'cpu_idle_pct': None if busy is None else round(100 - busy, 1),
+              'cpu_source': source if busy is not None else 'loadavg_fallback',
+              'mem_pressure_raw': 'normal', 'mem_free_pct': None,
+              'mem_available_gb': None, 'mem_total_gb': None, **_sample_memory()}
+    sample['mem_pressure'] = _effective_mem_pressure(sample)
+    return sample
+
+
+def _shared_host_resources(force: bool = False):
+    global _HOST_SAMPLE_CACHE, _HOST_SAMPLE_AT, _HOST_SAMPLE_SEQ
+    with _HOST_SAMPLE_LOCK:
+        now = time.monotonic()
+        if force or not _HOST_SAMPLE_CACHE or now - _HOST_SAMPLE_AT >= _RESOURCE_SAMPLE_TTL_SECS:
+            _HOST_SAMPLE_CACHE = _sample_host_resources()
+            _HOST_SAMPLE_AT = now
+            _HOST_SAMPLE_SEQ += 1
+        return {**_HOST_SAMPLE_CACHE, '_host_sample_seq': _HOST_SAMPLE_SEQ}
 
 
 class _SystemResourceController:
-    """AIMD-style adaptive ceiling controller with hysteresis and 429 negative feedback."""
+    """Real-resource adaptive ceiling; noncritical pressure requires two samples."""
 
     def __init__(self, sampler: Callable[[], dict[str, Any]] | None = None):
         self._lock = threading.Lock()
-        self._sampler = sampler or _sample_host_resources
+        self._sampler = sampler or _shared_host_resources
         self._last_sampled_at = 0.0
-        self._last_sample: dict[str, Any] = {
-            'cpu_count': max(1, int(os.cpu_count() or 4)),
-            'load_1m': 0.0,
-            'load_ratio': 0.0,
-            'mem_pressure': 'normal',
-            'mem_available_gb': None,
-            'mem_total_gb': None,
-        }
-        self._effective_limit: int | None = None
+        self._last_host_sample_seq = -1
+        self._last_sample = {'cpu_count': max(1, int(os.cpu_count() or 4)), 'load_1m': 0.0,
+                             'load_ratio': 0.0, 'mem_pressure': 'normal', 'mem_pressure_raw': 'normal',
+                             'mem_available_gb': None, 'mem_total_gb': None, 'mem_free_pct': None,
+                             'cpu_busy_pct': None, 'cpu_idle_pct': None, 'cpu_source': 'loadavg_fallback'}
+        self._effective_limit = None
         self._idle_streak = 0
+        self._pressure_streak = 0
         self._rate_limit_until = 0.0
         self._mode = 'expanded'
+        self._throttle_reason = ''
 
-    def on_settings_changed(self, new_ceiling: int) -> None:
+    def on_settings_changed(self, new_ceiling):
         with self._lock:
             self._effective_limit = new_ceiling
-            self._idle_streak = 0
+            self._idle_streak = self._pressure_streak = 0
             self._last_sampled_at = 0.0
+            self._mode = 'expanded'
+            self._throttle_reason = ''
 
-    def record_rate_limit(self, cooldown_secs: float = _RATE_LIMIT_COOLDOWN_SECS) -> None:
-        now = time.monotonic()
+    def record_rate_limit(self, cooldown_secs=_RATE_LIMIT_COOLDOWN_SECS):
         with self._lock:
-            self._rate_limit_until = max(self._rate_limit_until, now + max(5.0, float(cooldown_secs)))
+            self._rate_limit_until = max(self._rate_limit_until, time.monotonic() + max(5.0, float(cooldown_secs)))
             self._idle_streak = 0
             if self._effective_limit is not None:
-                self._effective_limit = max(4, self._effective_limit - 2)
+                self._effective_limit = max(min(4, self._effective_limit), self._effective_limit - 2)
             self._mode = 'backoff_429'
+            self._throttle_reason = '上游触发 429 限流退避'
 
-    def effective_codex_limit(self, configured_ceiling: int, *, dynamic_enabled: bool, force_sample: bool = False) -> int:
+    def effective_codex_limit(self, configured_ceiling, *, dynamic_enabled, force_sample=False):
         ceiling = _clamp_codex_limit(configured_ceiling)
-        if not dynamic_enabled:
-            with self._lock:
-                self._effective_limit = ceiling
-                self._mode = 'fixed'
-            return ceiling
-
-        floor = min(ceiling, 4)
         now = time.monotonic()
-        need_sample = False
+        shared_sampler = self._sampler is _shared_host_resources
         with self._lock:
-            if force_sample or self._effective_limit is None or (now - self._last_sampled_at) >= _RESOURCE_SAMPLE_TTL_SECS:
-                need_sample = True
+            need_sample = (force_sample or self._effective_limit is None
+                           or now - self._last_sampled_at >= _RESOURCE_SAMPLE_TTL_SECS
+                           or (shared_sampler and _HOST_SAMPLE_SEQ != self._last_host_sample_seq))
+        # Native failures may fall back to bounded subprocess calls. Never hold
+        # the policy lock during sampling, so summaries/settings stay responsive.
+        sampled = None
+        host_sample_seq = None
         if need_sample:
             try:
-                sample = self._sampler()
+                sampled = dict(_shared_host_resources(force=force_sample) if shared_sampler else self._sampler())
+                host_sample_seq = sampled.pop('_host_sample_seq', None)
             except Exception:
-                sample = dict(self._last_sample)
-        else:
-            sample = None
-
-        increased = False
+                pass
         with self._lock:
-            if sample is not None:
-                self._last_sample = sample
+            previous = self._effective_limit
+            current = ceiling if previous is None else min(ceiling, max(min(ceiling, 4), previous))
+            fresh = sampled is not None and (not shared_sampler or
+                                            (host_sample_seq is not None and host_sample_seq > self._last_host_sample_seq))
+            if fresh:
+                self._last_sample = {**self._last_sample, **sampled}
+                self._last_sample['mem_pressure_raw'] = sampled.get('mem_pressure_raw', sampled.get('mem_pressure', 'normal'))
+                self._last_sample['mem_pressure'] = _effective_mem_pressure(self._last_sample)
+                busy = self._last_sample.get('cpu_busy_pct')
+                self._last_sample['cpu_idle_pct'] = None if busy is None else round(100 - busy, 1)
                 self._last_sampled_at = now
-            cur_sample = self._last_sample
-            prev = self._effective_limit
-            current = ceiling if prev is None else max(floor, min(ceiling, prev))
-
-            load_ratio = float(cur_sample.get('load_ratio') or 0.0)
-            mem_pressure = str(cur_sample.get('mem_pressure') or 'normal')
-            avail_gb = cur_sample.get('mem_available_gb')
+                if shared_sampler:
+                    self._last_host_sample_seq = host_sample_seq
+            if not dynamic_enabled:
+                self._effective_limit, self._mode, self._throttle_reason = ceiling, 'fixed', ''
+                self._idle_streak = self._pressure_streak = 0
+                return ceiling
+            sample = self._last_sample
+            mem, cpu = sample['mem_pressure'], _effective_cpu_pressure(sample)
+            floor = min(ceiling, 4)
             rate_limited = now < self._rate_limit_until
-
-            abundant = mem_pressure == 'normal' and (avail_gb is None or avail_gb >= 6.0)
-            if mem_pressure == 'critical' or (avail_gb is not None and avail_gb < 1.5):
-                next_lim = floor
+            next_limit = current
+            pressured = mem == 'warn' or cpu in ('high', 'critical')
+            if fresh:
+                self._pressure_streak = self._pressure_streak + 1 if pressured else 0
+            if mem == 'critical':
+                next_limit, self._mode, self._throttle_reason = floor, 'throttled_critical', '内存严重紧张'
                 self._idle_streak = 0
-                self._mode = 'throttled_critical'
-            elif mem_pressure == 'warn' or (avail_gb is not None and avail_gb < 3.0):
-                next_lim = floor if load_ratio >= 1.5 else max(floor, ceiling // 2)
+            elif pressured:
                 self._idle_streak = 0
-                self._mode = 'throttled_critical' if load_ratio >= 1.5 else 'throttled_pressure'
-            elif abundant and load_ratio >= 1.5:
-                next_lim = max(floor, ceiling // 2) if load_ratio >= 2.5 else max(floor, int(round(ceiling * 0.75)))
-                self._idle_streak = 0
-                self._mode = 'throttled_pressure' if load_ratio >= 2.5 else 'throttled_load'
-            elif not abundant and load_ratio >= 1.15:
-                next_lim = floor
-                self._idle_streak = 0
-                self._mode = 'throttled_critical'
-            elif not abundant and load_ratio >= 0.85:
-                next_lim = max(floor, ceiling // 2)
-                self._idle_streak = 0
-                self._mode = 'throttled_pressure'
-            elif rate_limited:
-                next_lim = max(floor, min(current, max(floor, ceiling - 2)))
-                self._idle_streak = 0
-                self._mode = 'backoff_429'
-            elif load_ratio >= 0.65 or (avail_gb is not None and avail_gb < 6.0):
-                next_lim = current
-                self._idle_streak = 0
-                self._mode = 'steady'
-            else:
-                if current < ceiling:
-                    self._idle_streak += 1
-                    if self._idle_streak >= 2:
-                        next_lim = min(ceiling, current + 2)
-                        self._idle_streak = 0
+                if self._pressure_streak >= 2:
+                    available, free = sample.get('mem_available_gb'), sample.get('mem_free_pct')
+                    deep_memory = ((available is not None and available < 2.2)
+                                   or (free is not None and free <= 15))
+                    mild_target = max(floor, int(round(ceiling * 0.75)))
+                    if mem == 'warn' and cpu == 'critical':
+                        target, mode, reason = floor, 'throttled_critical', 'CPU 与内存同时承压'
+                    elif mem == 'warn' and cpu == 'high':
+                        target, mode, reason = max(floor, ceiling // 2), 'throttled_pressure', 'CPU 与内存同时承压'
+                    elif mem == 'warn':
+                        target = max(floor, ceiling // 2) if deep_memory else mild_target
+                        mode, reason = 'throttled_pressure', '内存压力偏高'
+                    elif cpu == 'critical':
+                        target, mode, reason = max(floor, ceiling // 2), 'throttled_pressure', 'CPU 持续满载'
                     else:
-                        next_lim = current
-                else:
-                    next_lim = ceiling
+                        target, mode, reason = mild_target, 'throttled_load', 'CPU 负载较高'
+                    next_limit = min(current, target)
+                    self._mode, self._throttle_reason = mode, reason
+                elif current >= ceiling:
+                    self._mode, self._throttle_reason = 'steady', ''
+            elif rate_limited:
+                self._idle_streak = 0
+            elif cpu == 'warm' or (
+                (sample.get('mem_free_pct') is not None and sample['mem_free_pct'] < 30)
+                or (sample.get('mem_free_pct') is None and sample.get('mem_available_gb') is not None
+                    and sample['mem_available_gb'] < 6
+                    and not (sample.get('mem_total_gb') is not None and sample['mem_total_gb'] > 0
+                             and sample['mem_available_gb'] / sample['mem_total_gb'] >= 0.20))
+            ):
+                self._idle_streak = 0
+                if current == ceiling:
+                    self._mode, self._throttle_reason = 'steady', ''
+            elif fresh:
+                self._idle_streak += 1
+                if self._idle_streak >= 2:
+                    next_limit = min(ceiling, current + max(2, ceiling // 4))
                     self._idle_streak = 0
-                self._mode = 'expanded' if next_lim >= ceiling else 'recovering'
-
-            self._effective_limit = next_lim
-            increased = prev is not None and next_lim > prev
-
-        if increased:
+                self._mode = 'expanded' if next_limit == ceiling else 'recovering'
+                if next_limit == ceiling:
+                    self._throttle_reason = ''
+            if rate_limited:
+                next_limit = min(next_limit, max(floor, min(current, ceiling - 2)))
+                if mem != 'critical' and not (mem == 'warn' and cpu == 'critical' and self._pressure_streak >= 2):
+                    self._mode, self._throttle_reason = 'backoff_429', '上游触发 429 限流退避'
+            self._effective_limit = next_limit
+        if previous is not None and next_limit > previous:
             notify_all()
-        return next_lim
+        return next_limit
 
-    def snapshot(self, configured_ceiling: int, *, dynamic_enabled: bool, force_sample: bool = False) -> dict[str, Any]:
-        effective = self.effective_codex_limit(
-            configured_ceiling, dynamic_enabled=dynamic_enabled, force_sample=force_sample,
-        )
-        now = time.monotonic()
+    def snapshot(self, configured_ceiling, *, dynamic_enabled, force_sample=False):
+        effective = self.effective_codex_limit(configured_ceiling, dynamic_enabled=dynamic_enabled, force_sample=force_sample)
         with self._lock:
-            return {
-                **self._last_sample,
-                'effective_codex_total': effective,
-                'rate_limited': now < self._rate_limit_until,
-                'mode': self._mode,
-            }
+            return {**self._last_sample, 'effective_codex_total': effective,
+                    'rate_limited': time.monotonic() < self._rate_limit_until,
+                    'mode': self._mode, 'throttle_reason': self._throttle_reason if effective < configured_ceiling else ''}
 
 
 def codex_provider_bucket(provider: str | None) -> str:
@@ -920,6 +1094,8 @@ def reset_provider_rate_limits() -> None:
 
 def _codex_bridge_priority_reserve(total: int) -> int:
     total_i = max(1, int(total))
+    if total_i <= 5:
+        return 1
     if total_i <= 12:
         return DEFAULT_CODEX_BRIDGE_PRIORITY_RESERVE
     return min(6, max(DEFAULT_CODEX_BRIDGE_PRIORITY_RESERVE, total_i // 4))
@@ -1000,11 +1176,15 @@ def _antigravity_total_limit() -> int:
     )
 
 
+def _antigravity_priority_reserve(total: int) -> int:
+    return _codex_bridge_priority_reserve(total)
+
+
 def _antigravity_worker_limit() -> int:
     total = _antigravity_total_limit()
     return derived_worker_limit(
         total,
-        DEFAULT_ANTIGRAVITY_PRIORITY_RESERVE,
+        _antigravity_priority_reserve(total),
         env_override=_optional_positive_env_int('TOWER_MAX_ANTIGRAVITY_WORKERS'),
     )
 
@@ -1024,20 +1204,36 @@ def codex_provider_runtime_stats() -> dict[str, dict[str, Any]]:
     }
 
 
+def codex_throttle_summary() -> dict[str, Any]:
+    """Read cached policy only: no sampling, admission, or notification side effects."""
+    with _SETTINGS_LOCK:
+        ceiling = _SETTINGS_CACHE['max_codex_bridges']
+        enabled = _SETTINGS_CACHE['dynamic_enabled']
+    override = _optional_positive_env_int('TOWER_MAX_CODEX_BRIDGES')
+    with _RESOURCE_CONTROLLER._lock:
+        effective = override or (ceiling if not enabled else (_RESOURCE_CONTROLLER._effective_limit or ceiling))
+        return {'configured_limit': override or ceiling, 'effective_limit': effective,
+                'throttle_reason': _RESOURCE_CONTROLLER._throttle_reason if enabled and not override and effective < ceiling else '',
+                'mode': _RESOURCE_CONTROLLER._mode}
+
+
 def concurrency_settings_payload(data_dir=None, *, force_sample: bool = False) -> dict[str, Any]:
     """Full settings + live dynamic resource snapshot for `/api/concurrency/settings`."""
     cfg = get_concurrency_settings(data_dir)
     env_override = _optional_positive_env_int('TOWER_MAX_CODEX_BRIDGES')
     env_override_agy = _optional_positive_env_int('TOWER_MAX_ANTIGRAVITY_TURNS')
+    if force_sample and any(controller._sampler is _shared_host_resources
+                            for controller in (_RESOURCE_CONTROLLER, _AGY_RESOURCE_CONTROLLER)):
+        _shared_host_resources(force=True)
     resource = _RESOURCE_CONTROLLER.snapshot(
         cfg['max_codex_bridges'],
         dynamic_enabled=cfg['dynamic_enabled'],
-        force_sample=force_sample,
+        force_sample=force_sample and _RESOURCE_CONTROLLER._sampler is not _shared_host_resources,
     )
     resource_agy = _AGY_RESOURCE_CONTROLLER.snapshot(
         cfg['max_antigravity_turns'],
         dynamic_enabled=cfg['dynamic_enabled'],
-        force_sample=force_sample,
+        force_sample=force_sample and _AGY_RESOURCE_CONTROLLER._sampler is not _shared_host_resources,
     )
     bridge_stats = _CODEX_BRIDGE_LIMITER.stats()
     agy_stats = _ANTIGRAVITY_LIMITER.stats()

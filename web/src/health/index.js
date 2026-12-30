@@ -429,6 +429,9 @@ export function createHealth({
       const maxWaitMs = Number(st.max_wait_ms) || 0;
       const timeouts = Number(st.total_timeouts) || 0;
       const hintParts = [];
+      if (typeof st.limit_worker === 'number' && st.limit_worker < limitTotal) {
+        hintParts.push(`后台 ${Number(st.active_worker) || 0}/${st.limit_worker}`);
+      }
       if (acquired > 0) hintParts.push(`累计 ${acquired} 次`);
       if (maxWaitMs > 0) hintParts.push(`峰值等待 ${Math.round(maxWaitMs)}ms`);
       if (timeouts > 0) hintParts.push(`超时 ${timeouts} 次`);

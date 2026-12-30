@@ -55,6 +55,94 @@ class ConcurrencyLaneLimiterTests(unittest.TestCase):
         self.assertEqual(stats_seen[0]['queued'], 1)
         self.assertEqual(lim.stats()['queued'], 0)
 
+    def test_wait_bottleneck_attribution(self):
+        def capture(limiter, lane='worker', extras=()):
+            seen = []
+            with self.assertRaises(concurrency.SlotTimeoutError):
+                limiter.acquire(lane, timeout=0.001, on_wait=seen.append, extra_limiters=extras)
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0]['wait_lane'], lane)
+            return seen[0]
+
+        worker = concurrency.ConcurrencyLaneLimiter('worker', limit_total=4, limit_worker=3)
+        leases = [worker.acquire() for _ in range(3)]
+        try:
+            stats = capture(worker)
+            self.assertEqual(stats['wait_bottleneck'], 'pool_worker')
+            self.assertEqual(stats['priority_reserve'], 1)
+            foreground = worker.acquire('priority')
+            try:
+                self.assertEqual(capture(worker, 'priority')['wait_bottleneck'], 'pool_total')
+            finally:
+                foreground.release()
+        finally:
+            for lease in leases:
+                lease.release()
+        parent = concurrency.ConcurrencyLaneLimiter('global', limit_total=1, limit_worker=1)
+        pool = concurrency.ConcurrencyLaneLimiter('pool', limit_total=4, global_worker_limiter=parent)
+        held = parent.acquire()
+        try:
+            stats = capture(pool)
+            self.assertEqual(stats['wait_bottleneck'], 'global_worker')
+            self.assertEqual(stats['global_pool']['active_worker'], 1)
+            with pool.acquire('priority'):
+                pass
+        finally:
+            held.release()
+        upstream = concurrency.ConcurrencyLaneLimiter('upstream', limit_total=2, condition=pool.condition)
+        held = upstream.acquire()
+        try:
+            stats = capture(pool, extras=(upstream,))
+            self.assertEqual(stats['wait_bottleneck'], 'extra_pool')
+            self.assertEqual(stats['extra_pool']['name'], 'upstream')
+        finally:
+            held.release()
+        with worker.condition:
+            worker._queued_priority = 4
+        try:
+            self.assertEqual(capture(worker)['wait_bottleneck'], 'pool_priority_pending')
+        finally:
+            with worker.condition:
+                worker._queued_priority = 0
+
+    def test_bridge_queue_bottleneck_notices_and_dynamic_reason(self):
+        from unittest.mock import Mock
+        cases = [({'wait_bottleneck': 'pool_worker', 'active_worker': 3, 'limit_worker': 3,
+                   'priority_reserve': 1}, '后台槽位已满 3/3，前台预留 1 个'),
+                 ({'wait_bottleneck': 'pool_total'}, '总槽位已满'),
+                 ({'wait_bottleneck': 'pool_priority_pending'}, '优先保障前台排队'),
+                 ({'wait_bottleneck': 'global_worker', 'global_pool': {'active_worker': 10, 'limit_worker': 10}},
+                  '全局后台槽位已满 10/10'),
+                 ({'wait_bottleneck': 'extra_pool', 'extra_pool': {'name': 'codex_aiden',
+                    'active_worker': 1, 'limit_worker': 1, 'active_total': 1, 'limit_total': 2}},
+                  '上游通道 codex_aiden 槽位已满 1/1')]
+        for stats, expected in cases:
+            with self.subTest(expected=expected):
+                bridge = Mock(lane='worker', team_root_session_id=None)
+                bridge.interrupt_requested = threading.Event()
+                bridge.slot_acquired = threading.Event()
+                lease = Mock()
+                def acquire(**kwargs):
+                    kwargs['on_wait']({'active_total': 3, 'limit_total': 4, 'queued': 2,
+                                       'wait_lane': 'worker', **stats})
+                    return lease
+                with patch.object(app_server_bridge, '_resolve_bridge_provider_lightweight', return_value=None), \
+                        patch.object(concurrency, 'acquire_codex_bridge_slot', side_effect=acquire), \
+                        patch.object(concurrency, 'codex_throttle_summary', return_value={
+                            'configured_limit': 12, 'effective_limit': 4, 'throttle_reason': '内存严重紧张'}):
+                    try:
+                        app_server_bridge._acquire_bridge_slot(bridge)
+                        notice = bridge.changed.call_args_list[0].kwargs['notice']
+                        self.assertIn(expected, notice)
+                        self.assertIn('动态缩容：内存严重紧张，当前/配置上限 4/12', notice)
+                    finally:
+                        app_server_bridge._active_bridges.pop(bridge, None)
+                        lease.release()
+
+    def test_throttle_summary_has_no_resource_sampling_side_effect(self):
+        with patch.object(concurrency._RESOURCE_CONTROLLER, '_sampler', side_effect=AssertionError('must not sample')):
+            concurrency.codex_throttle_summary()
+
     def test_immediate_acquire_does_not_notify_wait(self):
         lim = concurrency.ConcurrencyLaneLimiter('callback', limit_total=2)
         seen = []

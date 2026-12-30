@@ -11849,6 +11849,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         const maxWaitMs = Number(st.max_wait_ms) || 0;
         const timeouts = Number(st.total_timeouts) || 0;
         const hintParts = [];
+        if (typeof st.limit_worker === "number" && st.limit_worker < limitTotal) {
+          hintParts.push(`后台 ${Number(st.active_worker) || 0}/${st.limit_worker}`);
+        }
         if (acquired > 0) hintParts.push(`累计 ${acquired} 次`);
         if (maxWaitMs > 0) hintParts.push(`峰值等待 ${Math.round(maxWaitMs)}ms`);
         if (timeouts > 0) hintParts.push(`超时 ${timeouts} 次`);
@@ -19567,6 +19570,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     expanded: "空闲全速",
     recovering: "平滑恢复中",
     steady: "平稳运行",
+    throttled_load: "CPU高负载缩容",
     throttled_pressure: "资源承压缩容",
     throttled_critical: "高负载保护",
     backoff_429: "上游限流退避",
@@ -19683,11 +19687,17 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const res = state.resource || {};
       const modeLabel = MODE_LABELS[res.mode] || (dynamic ? "动态调控" : "固定上限");
       const pressureText = res.mem_pressure === "critical" ? "危急" : res.mem_pressure === "warn" ? "偏高" : "正常";
-      const memText = typeof res.mem_available_gb === "number" ? `可用内存 ${res.mem_available_gb} GB${typeof res.mem_total_gb === "number" ? ` / ${res.mem_total_gb} GB` : ""}（压力${pressureText}）` : `内存压力${pressureText}`;
-      const cpuText = `CPU 负载 ${res.load_1m ?? "-"} / ${res.cpu_count ?? "-"} 核`;
+      const memAvailable = typeof res.mem_available_gb === "number" ? `可用 ${res.mem_available_gb} GB${typeof res.mem_total_gb === "number" ? ` / ${res.mem_total_gb} GB` : ""}` : "";
+      const memText = typeof res.mem_free_pct === "number" ? `内存空闲率 ${res.mem_free_pct}%（${memAvailable ? `${memAvailable} · ` : ""}压力${pressureText}）` : typeof res.mem_available_gb === "number" ? `可用内存 ${res.mem_available_gb} GB${typeof res.mem_total_gb === "number" ? ` / ${res.mem_total_gb} GB` : ""}（压力${pressureText}）` : `内存压力${pressureText}`;
+      const cpuDetails = [
+        typeof res.cpu_idle_pct === "number" ? `空闲 ${res.cpu_idle_pct}%` : "",
+        `${res.cpu_count ?? "-"} 核`,
+        `负载 ${res.load_1m ?? "-"}`
+      ].filter(Boolean).join(" · ");
+      const cpuText = typeof res.cpu_busy_pct === "number" ? `CPU 使用率 ${res.cpu_busy_pct}%（${cpuDetails}）` : `CPU 负载 ${res.load_1m ?? "-"} / ${res.cpu_count ?? "-"} 核`;
       const codexStatus = `Codex ${state.active_codex}/${state.effective_codex_total}${state.queued_codex ? `（排队 ${state.queued_codex}）` : ""}`;
       const agyStatus = `Antigravity ${state.active_antigravity ?? 0}/${state.effective_antigravity_total ?? state.max_antigravity_turns ?? 12}${state.queued_antigravity ? `（排队 ${state.queued_antigravity}）` : ""}`;
-      const badgeTone = res.mode === "throttled_critical" ? "error" : res.mode === "throttled_pressure" || res.mode === "backoff_429" ? "warn" : "ok";
+      const badgeTone = res.mode === "throttled_critical" ? "error" : res.mode === "throttled_load" || res.mode === "throttled_pressure" || res.mode === "backoff_429" ? "warn" : "ok";
       const modeBtn = (enabled, label) => el(doc2, "button", {
         type: "button",
         className: `cn-seg-btn${dynamic === enabled ? " active" : ""}`,
@@ -19724,7 +19734,12 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         presets: AGY_PRESETS,
         locked: Boolean(state.env_override_antigravity)
       });
-      const poolText = Object.entries(state.provider_pools || {}).filter(([key, pool]) => ["aiden", "ark", "official"].includes(key) && (pool.rate_limited || Number(pool.active) > 0)).map(([key, pool]) => `${{ aiden: "Aiden", ark: "Ark", official: "官方" }[key]} ${pool.active || 0}/${pool.effective_limit ?? pool.limit ?? maxLimit}${pool.rate_limited ? "（限流退避）" : ""}`).join(" · ");
+      const poolText = Object.entries(state.provider_pools || {}).filter(([key, pool]) => ["aiden", "ark", "official"].includes(key) && (pool.rate_limited || Number(pool.active_total ?? pool.active ?? 0) > 0)).map(([key, pool]) => {
+        const active = Number(pool.active_total ?? pool.active ?? 0);
+        const limit = pool.limit_total ?? pool.effective_limit ?? pool.limit ?? maxLimit;
+        return `${{ aiden: "Aiden", ark: "Ark", official: "官方" }[key]} ${active}/${limit}${pool.rate_limited ? "（限流退避）" : ""}`;
+      }).join(" · ");
+      const throttleText = dynamic && state.effective_codex_total < state.max_codex_bridges && res.throttle_reason ? `缩容原因：${res.throttle_reason}；Codex 生效总上限 ${state.effective_codex_total}，后台上限 ${state.effective_codex_worker ?? "-"}（配置总上限 ${state.max_codex_bridges}）。` : "";
       const envWarnings = [];
       if (state.env_override) envWarnings.push(`Codex 已由环境变量锁定为 ${state.env_override}`);
       if (state.env_override_antigravity) envWarnings.push(`Antigravity 已由环境变量锁定为 ${state.env_override_antigravity}`);
@@ -19746,9 +19761,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         ),
         el(doc2, "p", {
           className: "cn-muted",
-          text: "根据本机 CPU 负载、内存压力与上游限流情况动态伸缩实际并发，不强杀在途任务；槽位满时只要前面任务仍在正常推进即自动持续排队，前台对话与主控按容量自动预留专用槽位，上游通道独立限流退避。"
+          text: "根据本机真实 CPU 使用率、系统内存余量与上游限流情况动态伸缩实际并发，不强杀在途任务；槽位满时只要前面任务仍在正常推进即自动持续排队，前台对话与主控按容量自动预留专用槽位，上游通道独立限流退避。"
         }),
         el(doc2, "p", { className: "cn-muted", text: `${cpuText} · ${memText}${poolText ? ` · ${poolText}` : ""}` }),
+        throttleText ? noticeBox(doc2, throttleText, "warn") : null,
         el(doc2, "div", {
           className: "cn-segmented",
           attrs: { role: "group", "aria-label": "并发调控模式" }
