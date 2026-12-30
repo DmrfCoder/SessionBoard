@@ -2,11 +2,13 @@
 
 from pathlib import Path
 import sys
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -26,6 +28,10 @@ from tatai.integrations.feishu.service import (  # noqa: E402
     IDLE_SCAN_INTERVAL,
     FeishuService,
 )
+
+from tests.test_worktree_core import GitWorktreeFixture
+from tatai.core import transcripts
+from tatai.web.handlers import worktree as worktree_handlers
 
 
 class _FakeChannel:
@@ -187,6 +193,45 @@ class FeishuEventDrivenScanTests(unittest.TestCase):
             svc._running = True
             svc._subscribe_observers_locked()
         return svc, channel
+
+    def test_deployment_snapshot_caches_active_managed_rows_and_notice_keys(self):
+        board = _ObservableFakeBoard()
+        svc, _ = self._make_ready_service(board)
+        store = Mock(data_dir=self.data)
+        store.write_revision.return_value = 1
+        rows = [
+            {'session_id': 'active', 'managed_by_tower': True, 'status': 'active', 'meta': {}},
+            {'session_id': 'unmanaged', 'managed_by_tower': False, 'status': 'active', 'meta': {}},
+            {'session_id': 'terminal', 'managed_by_tower': True, 'status': 'merged',
+             'meta': {'deploy_terminal_notice': {'batch_id': 'b', 'batch_state': 'settled', 'callback_state': 'failed', 'at': 10}}},
+        ]
+        store.list_worktrees.return_value = rows
+        with patch.object(worktree_handlers, 'worktree_store', return_value=store):
+            records, keys = svc._deployment_scan_records()
+            self.assertEqual(set(records), {'active', 'terminal'})
+            self.assertEqual(keys, {'terminal': feishu_service_mod._deploy_notice_key(
+                'terminal', rows[2]['meta']['deploy_terminal_notice'])})
+            for _ in range(5):
+                self.assertIs(svc._deployment_scan_records()[0], records)
+            store.list_worktrees.assert_called_once_with()
+            store.write_revision.return_value = 2
+            svc._deployment_scan_records()
+            self.assertEqual(store.list_worktrees.call_count, 2)
+
+    def test_snapshot_read_failure_passes_empty_snapshot_without_per_session_lookup(self):
+        board = _ObservableFakeBoard()
+        sid = '11111111-2222-4333-8444-555555555555'
+        task = board.sessions[sid] = {'session_id': sid, 'provider': 'codex', 'status': 'completed',
+            'created_at': self.now[0] + 1, 'last_activity_at': self.now[0] + 1, 'observed_by_board': True}
+        svc, channel = self._make_ready_service(board)
+        with patch.object(svc, '_deployment_scan_records', side_effect=sqlite3.OperationalError('read failed')), \
+                patch.object(svc, '_read_final_message', return_value={'text': '最终完成'}), \
+                patch.object(worktree_handlers, 'bound_worktree') as lookup, \
+                patch.object(svc, '_scan_task_completion', wraps=svc._scan_task_completion) as scan:
+            svc.scan_once()
+        self.assertEqual(scan.call_args.kwargs['deploy_records'], {})
+        lookup.assert_not_called()
+        self.assertEqual(len(channel.delivered), 1)
 
     def test_start_and_stop_manage_session_observer_lifecycle(self):
         board = _ObservableFakeBoard()
@@ -896,6 +941,163 @@ class FeishuEventDrivenScanTests(unittest.TestCase):
             board.notify_session(sid, 'updated')
             svc.scan_once()
             self.assertEqual(len(channel.delivered), 2)
+
+
+class WorktreeFeishuTerminalTests(GitWorktreeFixture):
+    SID = '11111111-2222-4333-8444-555555555555'
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(paths, 'DATA_DIR', self.data))
+        self.addCleanup(teams._invalidate_cache)
+        _, checkout = self.create(self.SID)
+        self.now = time.time()
+        self.task = {'session_id': self.SID, 'provider': 'codex', 'status': 'completed',
+                     'cwd': str(checkout), 'title': '修复并验收', 'created_at': self.now,
+                     'last_activity_at': self.now, 'updated_at': self.now, 'completed_at': self.now,
+                     'turn_started_at': self.now, 'observed_by_board': True}
+        self.board = SimpleNamespace(lock=threading.RLock(), sessions={self.SID: self.task},
+                                     followups={}, worktree_store=self.store, rollout_paths={},
+                                     excluded_sessions=set(), read_markers={}, bump_event_seq=Mock())
+        self.service = FeishuService(self.board, runtime_options={'clock': lambda: self.now + 1})
+        self.service._state['started_at'] = self.now - 1
+        self.channel = _FakeChannel()
+        self.settings = {'enabled': True, 'categories': {'completion': True, 'error': True}}
+        self.final = {'role': 'assistant', 'phase': 'final_answer', 'text': '最终验收通过', 'timestamp': self.now}
+        self.read = self.enterContext(patch.object(self.service, '_read_final_message', return_value=self.final))
+
+    def scan(self, *, records=None, team_pub=None):
+        self.service._scan_task_completion(self.task, self.settings, self.channel,
+            team_pub=team_pub or {}, deploy_records={} if records is None else records,
+            active_watch_sids=set())
+
+    def snapshot(self, **meta):
+        record = self.store.get_worktree(self.SID)
+        record = {**record, 'meta': {'bound_session_id': self.SID, **meta}}
+        return worktree_handlers.completion_notification_records(self.board, records=[record])
+
+    def assert_running_without_read(self):
+        self.assertEqual(self.channel.delivered, [])
+        self.assertIn(self.SID, self.service._state['active_sessions'])
+        self.assertNotIn(self.SID, self.service._state['last_completion_keys'])
+        self.assertNotIn(self.SID, self.service._completion_scan_fp)
+        self.read.assert_not_called()
+
+    def test_team_running_and_active_followups_and_restart_remain_running(self):
+        self.scan(team_pub={'status': 'running'})
+        self.assert_running_without_read()
+        for status in ('starting', 'running', 'waiting_relay', 'waiting_session'):
+            with self.subTest(status=status):
+                self.board.followups[self.SID] = {'status': status}
+                self.scan()
+                self.assert_running_without_read()
+        self.board.followups.clear()
+        self.board._pending_cli_restart_resumes = {self.SID: {'request_id': 'resume'}}
+        self.scan()
+        self.assert_running_without_read()
+
+    def test_worktree_pending_and_active_integration_states_do_not_read_or_deliver(self):
+        cases = [
+            {'pending_post_deploy_continuation': {'batch_id': 'batch', 'turn_at': self.now}},
+            {'pending_handoff_rejection': {'request_id': 'reject', 'staged_at': self.now}},
+        ] + [{'auto_merge': {'state': state}} for state in ('resolving_conflict', 'conflict_returning')] + [
+            {'auto_merge': {'state': state}, 'auto_merge_armed': True, 'auto_merge_on_complete': True,
+             'deferred_deploy': {'requested': True, 'source': 'agent_handoff', 'at': self.now}}
+            for state in ('queued', 'pending', 'merging')
+        ]
+        for meta in cases:
+            with self.subTest(meta=meta):
+                self.scan(records=self.snapshot(**meta))
+                self.assert_running_without_read()
+
+    def test_silent_conflict_remembers_completion_without_sending_card(self):
+        self.service._state['active_sessions'].append(self.SID)
+        records = self.snapshot(conflict_activity_guard={'active': False, 'started_at': self.now})
+        self.scan(records=records)
+        key = self.service._state['last_completion_keys'][self.SID]
+        self.assertIn(self.SID, self.service._completion_scan_fp)
+        self.assertNotIn(self.SID, self.service._state['active_sessions'])
+        self.assertEqual(self.channel.delivered, [])
+        # Re-entering activity with the same final key must still retire a silent repair.
+        self.service._state['active_sessions'].append(self.SID)
+        self.scan(records=records)
+        self.assertNotIn(self.SID, self.service._state['active_sessions'])
+        self.assertEqual(self.service._state['last_completion_keys'][self.SID], key)
+        self.assertEqual(self.channel.delivered, [])
+
+    def test_late_fresh_guard_catches_unarmed_authorized_handoff(self):
+        self.store.update_worktree_meta(self.SID, {'auto_merge_armed': False,
+            'auto_merge_on_complete': True, 'auto_deploy_after_merge': True})
+        self.board.followups[self.SID] = {'status': 'completed', 'submitted_at': self.now,
+                                        'client_request_id': 'late-handoff'}
+        records = worktree_handlers.completion_notification_records(self.board)
+        self.final['text'] = '修改完成。\n<tower-deploy-after-merge continue="true">部署并继续验收</tower-deploy-after-merge>'
+        raw = {'messages': [{'role': 'user', 'text': '修改', 'timestamp': self.now}, self.final]}
+        with patch.object(transcripts, 'read_raw_host_transcript', return_value=raw), \
+                patch.object(worktree_handlers, 'session_completion_suppression_state',
+                             wraps=worktree_handlers.session_completion_suppression_state) as guard:
+            self.scan(records=records)
+        self.assertEqual([call.kwargs['allow_prepare'] for call in guard.call_args_list], [False, True])
+        meta = self.store.get_worktree(self.SID)['meta']
+        self.assertTrue(meta['auto_merge_armed'])
+        self.assertTrue(meta['deferred_deploy']['requested'])
+        self.assertEqual(self.channel.delivered, [])
+        self.assertIn(self.SID, self.service._state['active_sessions'])
+        self.assertNotIn(self.SID, self.service._state['last_completion_keys'])
+        self.assertNotIn(self.SID, self.service._completion_scan_fp)
+
+    def test_late_guard_catches_stale_pending_or_silent_conflict_snapshot(self):
+        for silent in (False, True):
+            with self.subTest(silent=silent):
+                records = self.snapshot()
+                self.store.update_worktree_meta(self.SID, {
+                    'pending_post_deploy_continuation': None if silent else {'batch_id': 'batch', 'turn_at': self.now},
+                    'conflict_activity_guard': {'active': False, 'started_at': self.now} if silent else None,
+                })
+                self.service._state['last_completion_keys'].clear()
+                self.service._completion_scan_fp.clear()
+                self.scan(records=records)
+                self.assertEqual(self.channel.delivered, [])
+                self.assertEqual(self.SID in self.service._state['last_completion_keys'], silent)
+                self.assertEqual(self.SID in self.service._state['active_sessions'], not silent)
+
+    def test_final_and_merge_only_and_new_human_reply_and_error_are_delivered(self):
+        cases = (
+            ('最终验收通过', {}),
+            ('代码已完成。\n<tower-merge-to-main />', {}),
+            ('新的追问已回答', {'auto_merge_armed': True, 'auto_merge_on_complete': True,
+                'last_human_turn_at': self.now + 1,
+                'deferred_deploy': {'requested': True, 'source': 'agent_handoff', 'at': self.now,
+                                   'turn_at': self.now, 'handoff_recorded_at': self.now}}),
+            ('', {'pending_post_deploy_continuation': {'batch_id': 'batch', 'turn_at': self.now}}),
+        )
+        for i, (text, meta) in enumerate(cases):
+            with self.subTest(text=text):
+                self.service._state['last_completion_keys'].clear()
+                self.service._completion_scan_fp.clear()
+                self.final['text'] = text
+                self.task['last_error'] = '需要人工介入' if i == 3 else None
+                self.store.update_worktree_meta(self.SID, {
+                    'auto_merge_armed': False, 'auto_merge_on_complete': True, 'auto_deploy_after_merge': True,
+                    'pending_post_deploy_continuation': None, 'deferred_deploy': {}, 'last_human_turn_at': 0, **meta,
+                })
+                self.board.followups[self.SID] = {'status': 'completed', 'submitted_at': self.now,
+                                                'client_request_id': 'final-' + str(i)}
+                raw = {'messages': [{'role': 'user', 'text': '修改', 'timestamp': self.now}, self.final]}
+                with patch.object(transcripts, 'read_raw_host_transcript', return_value=raw):
+                    self.scan(records=worktree_handlers.completion_notification_records(self.board))
+                self.assertEqual(len(self.channel.delivered), i + 1)
+                if i == 1:
+                    self.assertTrue(self.store.get_worktree(self.SID)['meta']['auto_merge_armed'])
+                    self.assertFalse(self.store.get_worktree(self.SID)['meta']['deferred_deploy'].get('requested'))
+                self.assertEqual(self.channel.delivered[-1][1]['failed'], i == 3)
+
+    def test_confirmation_pending_is_not_an_active_followup(self):
+        self.board.followups[self.SID] = {'status': 'running', 'confirmation_pending': True}
+        self.scan()
+        self.read.assert_called_once()
+        self.assertEqual(self.channel.delivered, [])
+        self.assertIn(self.SID, self.service._state['last_completion_keys'])
 
 
 if __name__ == '__main__':

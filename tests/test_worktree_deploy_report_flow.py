@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+import json
 from pathlib import Path
 import sys
 import threading
@@ -10,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import session_hosts
 
 from tatai import paths
+from tatai.hosts.codex import watch as codex_watch
 from tatai.core import board as core_board, dispatch, final_gate, schedule_store, team_orchestrator, teams, transcripts
 from tatai.core import worktree_integrator as integration
 from tatai.integrations.channel import Delivery
@@ -42,6 +45,7 @@ class WorktreeDeployReportFlowTests(GitWorktreeFixture):
             lock=threading.RLock(), worktree_store=self.store, sessions={SID: self.task},
             followups={}, pending_cli_followups={}, rollout_paths={}, read_markers={},
             bump_event_seq=Mock(), record_followup_request=Mock(), _feishu_service=Mock(),
+            notify_scheduler_session_idle=Mock(),
         )
         self.notify = self.enterContext(patch.object(core_board, '_notify_feishu'))
         self.enterContext(patch.object(core_board, 'persist_observed'))
@@ -423,3 +427,244 @@ class WorktreeDeployReportFlowTests(GitWorktreeFixture):
         notice = self.channel.deliver.call_args.args[0]
         self.assertEqual(notice.data['batch_state'], 'blocked')
         self.assertIn('更新的部署批次接替', notice.data['callback_explanation'])
+
+
+    def recover_handoff(self, *, answer=HANDOFF, anchor=None):
+        anchor = anchor or self.now
+        self.task['turn_started_at'] = anchor
+        self.store.update_worktree_meta(SID, {
+            'auto_merge_armed': False, 'auto_merge_request_id': 'old',
+            'auto_merge_on_complete': True, 'auto_deploy_after_merge': True,
+        })
+        with patch.object(transcripts, 'read_raw_host_transcript', return_value={'messages': [
+            {'role': 'user', 'timestamp': anchor, 'text': '修改'},
+            {'role': 'assistant', 'timestamp': anchor, 'phase': 'final_answer', 'text': answer},
+        ]}):
+            return handlers.prepare_post_deploy_report_wait(self.board, SID, request_id='current')
+
+    def test_unarmed_handoff_is_prepared_before_completion(self):
+        self.assertTrue(self.recover_handoff())
+        meta = self.store.get_worktree(SID)['meta']
+        self.assertTrue(meta['auto_merge_armed'])
+        self.assertEqual(meta['auto_merge_request_id'], 'current')
+        self.assertLess(meta['auto_merge_armed_at'], self.now)
+        self.assertTrue(meta['deferred_deploy']['requested'])
+        self.assertEqual(meta['deferred_deploy']['handoff_turn_at'], meta['auto_merge_armed_at'])
+        self.assertGreaterEqual(meta['deferred_deploy']['handoff_recorded_at'], self.now)
+
+    def test_same_turn_late_and_replayed_user_event_does_not_release_handoff(self):
+        self.assertTrue(self.recover_handoff())
+        meta = self.store.get_worktree(SID)['meta']
+        watermark = meta['deferred_deploy']['handoff_recorded_at']
+        for stamp in (self.now, self.now + 0.0001, watermark):
+            handlers.observe_deploy_user_prompt(self.board, SID, '修改', stamp)
+            self.assertTrue(handlers.handoff_completion_suppressed(self.board, SID))
+        handlers.observe_deploy_user_prompt(self.board, SID, '部署进度如何', watermark + 1)
+        self.assertFalse(handlers.handoff_completion_suppressed(self.board, SID))
+        self.assertTrue(handlers.has_active_deploy_callback(self.board, SID))
+
+    def test_callback_and_direct_child_preserve_causal_watermark(self):
+        for integrator in (False, True):
+            with self.subTest(integrator=integrator):
+                request = {'turn_at': 10, 'handoff_turn_at': 10, 'handoff_recorded_at': 20}
+                handoff = {'state': 'queued', 'request_at': 10, 'batch_id': 'batch', 'request': request}
+                if integrator:
+                    handoff['integrator_session_id'] = 'integrator'
+                record = self.store.update_worktree_meta(SID, {
+                    'deploy_handoff': handoff, 'last_human_turn_at': 15, 'deferred_deploy': {},
+                })
+                self.assertTrue(handlers.handoff_completion_suppressed(self.board, SID, record=record))
+                record = self.store.update_worktree_meta(SID, {'last_human_turn_at': 21})
+                self.assertFalse(handlers.handoff_completion_suppressed(self.board, SID, record=record))
+
+    def test_pending_states_and_conflict_guards_are_in_completion_index(self):
+        cases = (
+            ({'pending_handoff_rejection': {'request_id': 'reject', 'staged_at': 20}}, 'running'),
+            ({'pending_post_deploy_continuation': {'batch_id': 'batch', 'turn_at': 20}}, 'running'),
+            ({'conflict_activity_guard': {'active': True, 'started_at': self.now}}, 'running'),
+            ({'conflict_activity_guard': {'active': False, 'started_at': self.now}}, 'silent_conflict'),
+            ({'conflict_activity_guard': {'active': False, 'alert_unread': True,
+                                         'started_at': self.now}}, None),
+            ({'auto_merge': {'state': 'resolving_conflict'}}, 'running'),
+            ({'auto_merge_armed': True}, None),
+        )
+        for extra, expected in cases:
+            with self.subTest(extra=extra):
+                record = self.store.get_worktree(SID)
+                record = {**record, 'meta': {'bound_session_id': SID, **extra}}
+                index = handlers.completion_notification_records(self.board, records=[record])
+                self.assertIn(SID, index)
+                self.assertEqual(handlers.session_completion_suppression_state(
+                    self.board, SID, self.task, records=index), expected)
+                self.assertIsNone(handlers.session_completion_suppression_state(
+                    self.board, SID, {**self.task, 'last_error': 'failed'}, record=record))
+        record = {**record, 'meta': {'bound_session_id': SID,
+                  'pending_handoff_rejection': {'request_id': 'reject', 'staged_at': 20},
+                  'last_human_turn_at': 21}}
+        self.assertFalse(handlers.handoff_completion_suppressed(self.board, SID, record=record))
+
+    def test_pending_continuation_respects_terminal_callback_and_new_human(self):
+        for terminal in ('canceled', 'failed', 'dismissed', 'superseded', 'reported'):
+            record = self.store.get_worktree(SID)
+            record = {**record, 'meta': {'bound_session_id': SID,
+                'pending_post_deploy_continuation': {'batch_id': 'batch', 'turn_at': 20},
+                'deploy_callbacks': {'batch': {
+                    'batch_id': 'batch', 'batch_seq': 1, 'batch_state': 'settled', 'mode': 'report',
+                    'state': terminal, 'reason': None, 'handoff_turn_at': 10,
+                }}}}
+            self.assertFalse(handlers.handoff_completion_suppressed(self.board, SID, record=record))
+        record['meta']['deploy_callbacks'] = {}
+        record['meta']['last_human_turn_at'] = 21
+        self.assertFalse(handlers.handoff_completion_suppressed(self.board, SID, record=record))
+
+    def test_allow_prepare_recovers_race_but_merge_only_is_not_suppressed(self):
+        self.task['turn_started_at'] = self.now
+        with patch.object(handlers, 'prepare_post_deploy_report_wait', return_value=True) as prepare:
+            self.assertEqual(handlers.session_completion_suppression_state(
+                self.board, SID, self.task, allow_prepare=True), 'running')
+            prepare.assert_called_once_with(self.board, SID)
+        self.assertFalse(self.recover_handoff(answer='完成。<tower-merge-to-main />'))
+        self.assertFalse(handlers.handoff_completion_suppressed(self.board, SID))
+
+    def test_reply_timestamp_equal_and_rounded_requires_user_boundary(self):
+        anchor = 100.5
+        for stamp, boundary, expected in ((100.5, False, HANDOFF), (100, True, HANDOFF),
+                                           (100, False, None), (99, True, None)):
+            messages = ([{'role': 'user', 'text': '修改'}] if boundary else []) + [
+                {'role': 'assistant', 'timestamp': stamp, 'phase': 'final_answer', 'text': HANDOFF}]
+            with patch.object(transcripts, 'read_raw_host_transcript', return_value={'messages': messages}):
+                self.assertEqual(handlers._latest_worktree_reply(self.board, SID, anchor)[0], expected)
+        messages = [{'role': 'assistant', 'timestamp': 101, 'text': HANDOFF}, {'role': 'user', 'text': '新问题'}]
+        with patch.object(transcripts, 'read_raw_host_transcript', return_value={'messages': messages}):
+            self.assertIsNone(handlers._latest_worktree_reply(self.board, SID, anchor)[0])
+
+    def test_existing_intent_preserves_turn_identity_and_advances_recorded_watermark(self):
+        record = self.store.update_worktree_meta(SID, {
+            'auto_merge_armed': True, 'auto_merge_armed_at': 10,
+            'auto_merge_on_complete': True, 'auto_deploy_after_merge': True,
+            'last_human_turn_at': 20,
+            'deferred_deploy': {'requested': True, 'source': 'agent_handoff', 'at': 10,
+                                'turn_at': 10, 'handoff_turn_at': 10, 'handoff_recorded_at': 25},
+        })
+        with patch.object(handlers.time, 'time', return_value=30):
+            handlers._record_agent_deploy_handoff(self.board, SID, self.store, record, {},
+                parsed={'summary': '发布网页', 'continue_after_deploy': True})
+        intent = self.store.get_worktree(SID)['meta']['deferred_deploy']
+        self.assertEqual(intent['turn_at'], 10)
+        self.assertEqual(intent['handoff_turn_at'], 10)
+        self.assertEqual(intent['handoff_recorded_at'], 30)
+        self.assertTrue(intent['continue_after_deploy'])
+        self.assertTrue(handlers.handoff_completion_suppressed(self.board, SID))
+
+    def test_notification_authority_rejects_wrong_owner_unmanaged_and_trae(self):
+        original = self.store.get_worktree(SID)
+        for changes in ({'managed_by_tower': False}, {'host': 'trae'},
+                        {'meta': {'bound_session_id': 'other'}}):
+            record = {**original, **changes}
+            self.assertIsNone(handlers.session_completion_suppression_state(
+                self.board, SID, self.task, record=record, allow_prepare=True))
+
+    def test_notification_snapshot_includes_active_managed_worktrees_without_lookup(self):
+        record = self.store.get_worktree(SID)
+        active = {**record, 'status': 'active', 'meta': {'bound_session_id': SID}}
+        with patch.object(self.store, 'list_worktrees', return_value=[active]) as listing:
+            index = handlers.completion_notification_records(self.board)
+        listing.assert_called_once_with()
+        self.assertEqual(index, {SID: active})
+        self.assertEqual(handlers.completion_notification_records(
+            self.board, records=[{**active, 'managed_by_tower': False}]), {})
+        for records in ({}, []):
+            with self.subTest(records=records), patch.object(handlers, 'bound_worktree') as lookup:
+                self.assertIsNone(handlers.session_completion_suppression_state(
+                    self.board, SID, self.task, records=records, allow_prepare=True))
+                lookup.assert_not_called()
+
+    def test_codex_watch_preserves_raw_system_prompts_and_observes_real_followup(self):
+        self.store.update_worktree_meta(SID, {
+            'last_human_turn_at': 10, 'auto_merge_armed': True, 'auto_merge_on_complete': True,
+            'deferred_deploy': {'requested': True, 'source': 'agent_handoff', 'at': 10,
+                                'turn_at': 10, 'handoff_turn_at': 10, 'handoff_recorded_at': 10},
+        })
+        self.assertTrue(handlers.handoff_completion_suppressed(self.board, SID))
+        self.board.observed_since = 0
+        self.board.excluded_sessions = set()
+        self.board._codex_watch_state = {'offsets': {}, 'active_turns': {}, 'stats_by_session': {}, 'active': {}}
+        self.board.record_rollout_event = lambda *args, **kwargs: core_board.Board.record_rollout_event(
+            self.board, *args, **kwargs)
+        self.task.update(updated_at=0, title='未命名任务')
+        prompts = [
+            '<session-board-request>request</session-board-request>\n继续验收',
+            '<tower-post-deploy-report batch="1">回执</tower-post-deploy-report>\n继续验收',
+            'Tower 发布终态回执已送达。继续验收',
+        ]
+        rollout = self.data / 'raw-prompt-rollout.jsonl'
+        def write_prompt(text, stamp):
+            payload = {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': text}]}
+            rollout.write_text(json.dumps({'timestamp': datetime.fromtimestamp(stamp, timezone.utc).isoformat(),
+                                          'type': 'response_item', 'payload': payload}) + '\n')
+            self.board._codex_watch_state['offsets'].clear()
+            return [(stamp, str(rollout), rollout, rollout.stat(), SID)]
+        with patch.object(codex_watch, 'sync_codex_app_unread'), patch.object(codex_watch, 'persist_observed'):
+            for stamp, prompt in enumerate(prompts, 20):
+                with self.subTest(prompt=prompt), patch.object(codex_watch, '_collect_rollout_candidates',
+                        return_value=write_prompt(prompt, stamp)):
+                    codex_watch.poll_rollouts_once(self.board, active_turns={SID: 'native-turn'})
+                    self.assertEqual(self.store.get_worktree(SID)['meta']['last_human_turn_at'], 10)
+                    self.assertTrue(handlers.handoff_completion_suppressed(self.board, SID))
+            with patch.object(codex_watch, '_collect_rollout_candidates',
+                    return_value=write_prompt('部署进度如何', 30)):
+                codex_watch.poll_rollouts_once(self.board, active_turns={SID: 'native-turn'})
+        self.assertEqual(self.store.get_worktree(SID)['meta']['last_human_turn_at'], 30)
+        self.assertFalse(handlers.handoff_completion_suppressed(self.board, SID))
+        self.assertEqual(self.task['title'], '继续验收')
+
+    def test_team_continuation_and_checkpoint_rearm_before_settle_and_notify(self):
+        cfg = {'id': 'handoff-boundary', 'mode': 'dynamic',
+               'roles': [{'id': 'lead', 'mention': 'lead', 'host': 'codex'}]}
+        teams.enable_team_session(SID, cfg, virtual_root=True)
+        original_settle = team_orchestrator._settle_team_board_session
+        original_prepare = handlers.prepare_post_deploy_report_wait
+        for kind in ('post_deploy_continue', 'deploy_handoff_rejected', 'resume_checkpoint'):
+            with self.subTest(kind=kind):
+                self.notify.reset_mock()
+                self.task['app_unread'] = False
+                self.store.update_worktree_meta(SID, {
+                    'auto_merge_armed': False, 'auto_merge_internal': False, 'deploy_declined': False,
+                    'auto_merge_on_complete': True, 'auto_deploy_after_merge': True,
+                    'deferred_deploy': {}, 'deploy_handoff': {}, 'pending_post_deploy_continuation': None,
+                })
+                checkpoint = {'kind': 'service_restart', 'checkpoint_id': 'cp-' + kind,
+                              'dynamic_resume_role_id': 'lead', 'user_goal': '持续修复'}
+                teams.update_team_state(SID, status='paused_checkpoint' if kind == 'resume_checkpoint' else 'completed',
+                                        checkpoint=checkpoint, last_user_prompt='持续修复', final_gate_state=None)
+                events = []
+                def finish(*_args, **_kwargs):
+                    # Simulate a restored/unarmed turn: completion must repair the arm first.
+                    self.store.update_worktree_meta(SID, {'auto_merge_armed': False})
+                    teams.append_ledger_entry(SID, 'role_reply',
+                        '修复完成。\n<tower-deploy-after-merge continue="true">部署预发并继续验收</tower-deploy-after-merge>',
+                        role_id='lead')
+                    return 'completed'
+                def prepare(*args, **kwargs):
+                    waiting = original_prepare(*args, **kwargs)
+                    events.append(('prepare', waiting, kwargs.get('request_id')))
+                    return waiting
+                def settle(*args, **kwargs):
+                    events.append(('settle', kwargs['unread']))
+                    return original_settle(*args, **kwargs)
+                with patch.object(team_orchestrator, '_run_dynamic_flow', side_effect=finish), \
+                        patch.object(team_orchestrator, '_settle_team_board_session', side_effect=settle), \
+                        patch.object(handlers, 'prepare_post_deploy_report_wait', side_effect=prepare), \
+                        patch.object(team_orchestrator, '_dispatch_next_team_followup'):
+                    kwargs = {'resume_checkpoint': True, 'expected_checkpoint_id': checkpoint['checkpoint_id']} \
+                        if kind == 'resume_checkpoint' else {'user_meta': {'internal_worktree_task': kind}}
+                    team_orchestrator.start_team_turn(self.board, SID, request_id='request-' + kind,
+                                                     record_user_entry=False, **kwargs)
+                    self.wait_for_team()
+                self.assertEqual(events[0], ('prepare', True, 'request-' + kind),
+                                 self.store.get_worktree(SID)['meta'])
+                self.assertEqual(events[-1], ('settle', False))
+                self.assertTrue(handlers.awaiting_post_deploy_report(self.board, SID))
+                self.assertFalse(self.task['app_unread'])
+                self.assertTrue(self.store.get_worktree(SID)['meta']['deferred_deploy']['continue_after_deploy'])
+                self.notify.assert_not_called()

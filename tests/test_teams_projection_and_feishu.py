@@ -246,6 +246,20 @@ class TeamsProjectionAndFeishuTests(unittest.TestCase):
         self.assertEqual(delivered, [])
         self.assertEqual(teams.cache_stats()['team_sessions'], 0)
 
+    def test_completed_board_row_with_running_team_does_not_read_or_notify(self):
+        board, service, delivered, _, _ = self.make_service()
+        sid = self.sids[0]
+        board.sessions[sid]['status'] = 'completed'
+        summaries = teams.all_team_summaries()
+        with patch.object(service, '_read_final_message') as read, \
+                patch.object(teams, 'get_team_session') as details:
+            service._scan_task_completion(board.sessions[sid], service._settings, service._channel,
+                team_summaries=summaries, deploy_records={}, active_watch_sids=set())
+        read.assert_not_called()
+        details.assert_not_called()
+        self.assertEqual(delivered, [])
+        self.assertIn(sid, service._state['active_sessions'])
+
     def test_event_burst_coalesces_all_dirty_ids_and_stop_interrupts_cooldown(self):
         _, service, _, _, notify = self.make_service()
         service.set_runtime_options(scan_interval=60, event_coalesce_interval=0.5)

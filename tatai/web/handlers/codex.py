@@ -20,7 +20,7 @@ from app_server_bridge import (
 import cli_continuations
 import folder_picker
 
-from tatai.core import hook_bridge, worktree
+from tatai.core import hook_bridge, team_orchestrator, worktree
 from tatai.core.dispatch_provenance import resolve_thread_dispatch, strip_internal_dispatch_fields, set_session_dispatch_source, enrich_dispatch_source
 from tatai import paths
 from tatai.core.dispatch import dispatch_ready_cli_followups, wake_worktree_waiters
@@ -39,6 +39,7 @@ from tatai.hosts.codex.app import CODEX_SUGGESTION_HEADER, codex_task
 from tatai.hosts.codex.projects import codex_project_for
 from tatai.hosts.origins import apply_session_origin
 import tatai.paths  # for functions whose own local variable is called `paths`
+from tatai.web.handlers import worktree as worktree_handlers
 from tatai.web.handlers.worktree import (
     WorktreeLaunch, WorktreeRequestError, check_worktree_deploy_guard, main_readonly_prompt,
     observe_main_deploy_hook, worktree_deploy_prompt,
@@ -463,6 +464,12 @@ class CodexHandlers:
                 if root_task is not None:
                     root_task['last_activity_at'] = now
             return
+        if name == 'Stop' and payload.get('provider') != 'trae':
+            try:
+                if not team_orchestrator.is_team_run_active(sid):
+                    worktree_handlers.prepare_post_deploy_report_wait(self.server, sid)
+            except Exception:
+                pass
         key = hashlib.sha256(json.dumps({k: payload.get(k) for k in ('session_id', 'turn_id', 'hook_event_name', 'prompt', 'last_assistant_message')}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         now = time.time()
         dispatch_pending = False
@@ -509,7 +516,10 @@ class CodexHandlers:
             elif name != 'PreToolUse' and current and (not current.get('turn_id') or not payload.get('turn_id') or current['turn_id'] == payload['turn_id']):
                 if name == 'Stop' and payload.get('provider') == 'trae':
                     current['app_unread'] = True
-                current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=now, last_activity_at=now, last_event=name)
+                if name == 'Stop' and team_orchestrator.is_team_run_active(sid):
+                    current.update(worker_status='completed', updated_at=now, last_activity_at=now, last_event=name)
+                else:
+                    current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=now, last_activity_at=now, last_event=name)
                 dispatch_pending = sid in pending_cli_followups(self.server)
         persist_observed(self.server)
         if name in {'Stop', 'StopFailure', 'SessionEnd'}:
@@ -536,6 +546,12 @@ class CodexHandlers:
             turn_id = payload.get('turn_id')
             if turn_id is not None and (not isinstance(turn_id, str) or len(turn_id) > 128):
                 raise ValueError('bad turn')
+            if event == 'Stop':
+                try:
+                    if not team_orchestrator.is_team_run_active(session_id):
+                        worktree_handlers.prepare_post_deploy_report_wait(self.server, session_id)
+                except Exception:
+                    pass
             now = time.time()
             with self.server.lock:
                 if session_id in self.server.excluded_sessions:
@@ -551,7 +567,10 @@ class CodexHandlers:
                     _clear_settled_followup(self.server, session_id)
                     apply_session_origin(current, rollout_path=getattr(self.server, 'rollout_paths', {}).get(session_id))
                 elif current is not None and (not current.get('turn_id') or not turn_id or current['turn_id'] == turn_id):
-                    current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=now, last_activity_at=now, last_event=event)
+                    if event == 'Stop' and team_orchestrator.is_team_run_active(session_id):
+                        current.update(worker_status='completed', updated_at=now, last_activity_at=now, last_event=event)
+                    else:
+                        current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=now, last_activity_at=now, last_event=event)
         except (ValueError, KeyError, TypeError, json.JSONDecodeError):
             self.send_json(400, {'error': 'invalid event'})
             return

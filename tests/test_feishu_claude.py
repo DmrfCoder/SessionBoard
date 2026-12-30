@@ -261,5 +261,31 @@ class FeishuCardReplyTests(unittest.TestCase):
         self.assertEqual(self.posted, [])
 
 
+class FinalAssistantMessageTests(unittest.TestCase):
+    def test_only_true_final_replies_are_selected(self):
+        from tatai.integrations.feishu.service import _final_assistant_message
+
+        final = {'role': 'assistant', 'phase': 'final_answer', 'text': '最终验收通过'}
+        exclusions = [
+            {'tool_only': True}, {'worktree_conflict_child': True}, {'worktree_deploy_child': True},
+            {'is_intermediate': True}, {'team_meta': {'is_intermediate': True, 'kind': 'role_reply'}},
+        ] + [{'team_meta': {'kind': kind}} for kind in (
+            'plan', 'gate', 'handoff', 'checkpoint', 'system', 'role_live', 'mode_divider',
+            'probe_wait_rejected', 'worktree_handoff_rejected')]
+        for extra in exclusions:
+            with self.subTest(extra=extra):
+                intermediate = {**final, 'text': '阶段消息', **extra}
+                self.assertIs(_final_assistant_message([final, intermediate]), final)
+                self.assertIsNone(_final_assistant_message([intermediate]))
+        for meta in (None, {}, {'kind': None}, {'kind': ''}, {'kind': 'role_reply', 'is_intermediate': False}):
+            with self.subTest(meta=meta):
+                reply = {**final, 'team_meta': meta}
+                self.assertIs(_final_assistant_message([final, reply]), reply)
+        self.assertIsNone(_final_assistant_message([
+            None, 'not a message', {'role': 'user', 'phase': 'final_answer'},
+            {'role': 'assistant', 'phase': 'commentary'},
+        ]))
+
+
 if __name__ == '__main__':
     unittest.main()

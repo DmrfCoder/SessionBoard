@@ -754,7 +754,9 @@ class ClaudeHandlers:
             policy_block = bool(policy.get('block'))
             pretool_block = event['hook_event_name'] == 'PreToolUse' and bool(policy_block or policy.get('stop_reason'))
             soft_question = pretool_block and not policy.get('enforced') and _claude_hook_questions(event)
-            deploy_suppressed, watch_armed_at = self._claude_completion_context(event)
+            deploy_suppressed, watch_armed_at = self._claude_completion_context(
+                event, continuing=bool(policy_block and event['hook_event_name'] == 'Stop'),
+            )
             with self.server.lock:
                 if pretool_block and not soft_question:
                     output, wait, continuing, standby_until = None, None, False, None
@@ -961,10 +963,16 @@ class ClaudeHandlers:
                 event.get('error') or event.get('user_canceled') or event.get('board_stopped')),
         )
         watch_armed_at = schedule_store.session_watch_armed_at(sid)
-        if name != 'Stop':
+        if name != 'Stop' or event.get('error') or event.get('user_canceled') or event.get('board_stopped'):
             return False, watch_armed_at
         try:
-            deploy_suppressed = worktree.handoff_completion_suppressed(self.server, sid)
+            from tatai.core import team_orchestrator
+            if (not event.get('subagent')
+                    and not event.get('is_child_continuation')
+                    and not team_orchestrator.is_team_run_active(sid)):
+                deploy_suppressed = worktree.prepare_post_deploy_report_wait(self.server, sid)
+            else:
+                deploy_suppressed = worktree.handoff_completion_suppressed(self.server, sid)
         except Exception:
             deploy_suppressed = False
         return deploy_suppressed, watch_armed_at

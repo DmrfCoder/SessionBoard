@@ -17711,10 +17711,8 @@ def start_team_turn(
             original_prompt = ''
         is_internal = bool(
             is_worktree_conflict
-            or not record_user_entry
             or (worktree_task and not is_worktree_continuation)
             or req_id.startswith('workflow_')
-            or (record_user_entry and prev_gate_state and prev_gate_state.get('status') == 'reject')
         )
         if resume_checkpoint:
             if checkpoint.get('kind') == 'design_confirm':
@@ -18666,7 +18664,8 @@ def start_team_turn(
             elif outcome == 'completed' and not (gate_warning or is_internal or stop_event.is_set()):
                 if not (turn_read_only or (user_meta or {}).get('guest_tool_policy')):
                     _apply_coordinator_deploy_callback_cancel(board, root_session_id, cfg, turn_start_seq)
-                waiting_for_deploy = worktree_handlers.prepare_post_deploy_report_wait(board, root_session_id)
+                waiting_for_deploy = worktree_handlers.prepare_post_deploy_report_wait(
+                    board, root_session_id, request_id=req_id)
         except Exception:
             _LOG.exception('Unable to update deployment report state for %s', root_session_id)
         done_at = time.time()
@@ -18820,7 +18819,7 @@ def start_team_turn(
         _notify_scheduler_idle(board, root_session_id)
         board.bump_event_seq()
         notify = getattr(board, '_feishu_service', None)
-        if notify is not None and not waiting_for_deploy and not waiting_for_watch:
+        if notify is not None and not waiting_for_deploy and not waiting_for_watch and not is_worktree_conflict:
             try:
                 from tatai.core.board import _notify_feishu
                 _notify_feishu(board)

@@ -239,8 +239,16 @@ def _host_label(provider=None, endpoint=None):
 
 def _final_assistant_message(messages):
     for msg in reversed(messages or ()):
-        if isinstance(msg, dict) and msg.get('role') == 'assistant' and msg.get('phase') == 'final_answer':
-            return msg
+        if not isinstance(msg, dict) or msg.get('role') != 'assistant' or msg.get('phase') != 'final_answer':
+            continue
+        if (msg.get('tool_only') or msg.get('worktree_conflict_child') or msg.get('worktree_deploy_child')
+                or msg.get('is_intermediate') is True):
+            continue
+        tm = msg.get('team_meta')
+        if isinstance(tm, dict) and (tm.get('is_intermediate') is True
+                                   or (tm.get('kind') and tm['kind'] != 'role_reply')):
+            continue
+        return msg
     return None
 
 
@@ -2544,14 +2552,14 @@ class FeishuService:
         return q_sids, k_sids, c_sids, pending_q_sids, pending_c_sids
 
     def _deployment_scan_records(self):
-        from tatai.web.handlers.worktree import deployment_records, worktree_store
+        from tatai.web.handlers.worktree import completion_notification_records, worktree_store
 
         store = worktree_store(self.board)
         revision = (store.data_dir, store.write_revision())
         cached = self._deploy_scan_snapshot
         if cached is not None and revision == cached[0]:
             return cached[1], cached[2]
-        records = deployment_records(self.board, records=store.list_worktrees())
+        records = completion_notification_records(self.board, records=store.list_worktrees())
         keys = {}
         for sid, record in records.items():
             if key := _deploy_notice_key(sid, record['meta'].get('deploy_terminal_notice')):
@@ -2584,7 +2592,7 @@ class FeishuService:
                 deploy_records, deploy_keys = self._deployment_scan_records()
             except (OSError, sqlite3.Error) as exc:
                 log.warning('feishu deployment notice read failed: %s', scrub(exc, 140))
-                deploy_records, deploy_keys = None, {}
+                deploy_records, deploy_keys = {}, {}
             with self._state_lock:
                 cold_reconciled = self._cold_reconciled
                 sent_notice_keys = self._state.get('deploy_notice_keys') or {}
@@ -3364,7 +3372,8 @@ class FeishuService:
     def _scan_task_completion(self, task, settings, channel, *, team_flags=None, team_pub=_UNSET,
                               team_summaries=None, deploy_records=None, team_stamp_meta=None, team_ledger_stamps=None,
                               save_bookkeeping=None, scan_active=None, active_watch_sids=None, active_watch_armed=None):
-        from tatai.web.handlers.worktree import handoff_completion_suppressed, watch_handoff_suppressed
+        from tatai.core import cli_restart_resume
+        from tatai.web.handlers.worktree import session_completion_suppression_state, watch_handoff_suppressed
 
         sid = task['session_id']
         save_bookkeeping = save_bookkeeping or self._save_state
@@ -3377,16 +3386,26 @@ class FeishuService:
         except Exception:
             status = task.get('status')
         tpub = {}
+        wt_suppression = None
         if status == 'completed':
-            if handoff_completion_suppressed(self.board, sid, records=deploy_records):
+            if team_pub is _UNSET and team_summaries is not None and sid in team_summaries:
+                team_pub = team_summaries[sid]['public']
+            tpub = _team_public(sid, team_pub) if team_flags is None or sid in team_flags[0] else {}
+            if (tpub.get('status') == 'running' or (tpub.get('status') == 'paused_checkpoint'
+                    and teams.is_auto_resume_checkpoint(tpub.get('checkpoint')))):
                 status = 'running'
-            else:
-                if team_pub is _UNSET and team_summaries is not None and sid in team_summaries:
-                    team_pub = team_summaries[sid]['public']
-                tpub = _team_public(sid, team_pub) if team_flags is None or sid in team_flags[0] else {}
-                if (tpub.get('status') == 'paused_checkpoint'
-                        and teams.is_auto_resume_checkpoint(tpub.get('checkpoint'))):
-                    status = 'running'
+        if status == 'completed' and not task.get('last_error'):
+            with self.board.lock:
+                followup = self.board.followups.get(sid) or {}
+                followup_active = (followup.get('status') in {'starting', 'running', 'waiting_relay', 'waiting_session'}
+                                   and not followup.get('confirmation_pending'))
+            if followup_active or cli_restart_resume.has_pending_cli_restart_resume(self.board, sid):
+                status = 'running'
+        if status == 'completed':
+            wt_suppression = session_completion_suppression_state(
+                self.board, sid, task, records=deploy_records, allow_prepare=False)
+            if wt_suppression == 'running':
+                status = 'running'
         if status == 'running':
             changed = False
             with self._state_lock:
@@ -3478,7 +3497,7 @@ class FeishuService:
             previous = keys.get(sid)
             active = self._state.setdefault('active_sessions', [])
             was_active = sid in active
-            if previous == key and not (watch_handoff and was_active):
+            if previous == key and not ((watch_handoff or wt_suppression == 'silent_conflict') and was_active):
                 if not was_active:
                     self._completion_scan_fp[sid] = scan_fp
                 return
@@ -3500,7 +3519,7 @@ class FeishuService:
             fstate_now = self.board.followups.get(sid)
             awaiting_confirm = bool(isinstance(fstate_now, dict) and fstate_now.get('confirmation_pending'))
         ledger_stamp = team_ledger_stamps.get(sid) if team_ledger_stamps is not None else None
-        if watch_handoff or awaiting_confirm or self._is_design_dismissed_turn(
+        if wt_suppression == 'silent_conflict' or watch_handoff or awaiting_confirm or self._is_design_dismissed_turn(
             sid, task, team_flags=team_flags, team_pub=tpub, ledger_stamp=ledger_stamp,
         ):
             with self._state_lock:
@@ -3575,6 +3594,28 @@ class FeishuService:
                 or (isinstance(live_task, dict) and observed_sessions.is_ignored_background_session(live_task))
                 or observed_sessions.is_ignored_background_session(task)
             ):
+                return
+        # Only managed candidates (or direct callers without a snapshot) pay for a fresh row read.
+        if not failed and (deploy_records is None or (isinstance(deploy_records, dict) and sid in deploy_records)):
+            late_suppression = session_completion_suppression_state(
+                self.board, sid, task, record=None, records=None, allow_prepare=True)
+            if late_suppression in {'running', 'silent_conflict'}:
+                with self._state_lock:
+                    active = self._state.setdefault('active_sessions', [])
+                    if late_suppression == 'running':
+                        self._completion_scan_fp.pop(sid, None)
+                        if sid not in active:
+                            active.append(sid)
+                            if scan_active is not None and scan_active[0] is active:
+                                scan_active[1].add(sid)
+                    else:
+                        self._state.setdefault('last_completion_keys', {})[sid] = key
+                        self._completion_scan_fp[sid] = scan_fp
+                        if sid in active:
+                            active.remove(sid)
+                            if scan_active is not None and scan_active[0] is active:
+                                scan_active[1].discard(sid)
+                save_bookkeeping()
                 return
         try:
             delivery = channel.deliver(Notice('completion', card_data), idempotency_key='done:%s:%s' % (sid, key[:24]))
