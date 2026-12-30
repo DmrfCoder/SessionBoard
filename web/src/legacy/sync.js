@@ -494,7 +494,7 @@ function releaseUnreadPrefetchHold(scope,id,stamp,{cached=false}={}){
   if(typeof syncActiveComputerMetrics==='function')syncActiveComputerMetrics();
   if(typeof renderList==='function')renderList();
 }
-function isActivelyRunningTask(task){
+function isRemotePrefetchRunningTask(task){
   if(task.needs_input||task.needs_approval||Number(task.pending_approvals)>0||task.awaiting)return false;
   if(task.team?.enabled)return task.team.status==='running';
   return task.status==='running'||task.status==='starting'||task.status==='launching';
@@ -510,7 +510,7 @@ function applyUnreadPrefetchHolds(items,{scope=activeConversationCacheScope(),au
   }
   const eligible=task=>task?.unread&&!task.unread_viewed&&!task.board_archived&&task.is_repo_integrator!==true
     &&task.session_id!==selected&&task.content_stamp
-    &&!isActivelyRunningTask(task)&&!(typeof isRunning==='function'&&isRunning(task))
+    &&!isRemotePrefetchRunningTask(task)&&!(typeof isRunning==='function'&&isRunning(task))
     &&!hasFreshPrefetch(task,messageCache.peek(task.session_id))
     &&releasedUnreadHolds.get(scope+task.session_id)!==task.content_stamp;
   const candidates=items.filter(eligible).sort((a,b)=>prefetchActivity(b)-prefetchActivity(a)).slice(0,UNREAD_PREFETCH_HOLD_MAX_TASKS);
@@ -779,7 +779,7 @@ async function prefetchConversations(completedIds=[]){
         if(isUnreadPrefetchHeld(task.session_id)||!task.content_stamp)continue;
         const cached=messageCache.peek?.(task.session_id);
         if(hasFreshPrefetch(task,cached))completed.delete(task.session_id);
-        if(remote&&isActivelyRunningTask(task))continue;
+        if(remote&&isRemotePrefetchRunningTask(task))continue;
         const priority=remote?(task.unread||task._unreadPrefetchHeld||completed.has(task.session_id)
           ||task.needs_input||task.needs_approval||Number(task.pending_approvals)>0||task.awaiting
           ||task.team?.status==='paused_checkpoint'||task.team?.final_gate_state?.status==='fuse_warning'?0:2)
@@ -807,7 +807,7 @@ async function prefetchConversations(completedIds=[]){
             const candidate=batch[next++];
             const task=tasks.find(t=>t.session_id===candidate.session_id);
             if(task?.content_stamp===candidate.content_stamp&&task.session_id!==selected&&!task.board_archived
-              &&(!remote||!isActivelyRunningTask(task))
+              &&(!remote||!isRemotePrefetchRunningTask(task))
               &&!isUnreadPrefetchHeld(task.session_id)
               &&!hasFreshPrefetch(task,messageCache.peek?.(task.session_id))){
               await prefetchSession(task,{

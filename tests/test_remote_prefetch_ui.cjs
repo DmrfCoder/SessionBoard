@@ -389,12 +389,12 @@ for (const remote of [{relay:true}, {remoteComputer:true}]) {
 
 test('running classifier respects enabled team state, human action and legacy hold override',()=>{
   const f=fixture({count:1});
-  for(const status of ['running','starting','launching'])assert.equal(f.scope.isActivelyRunningTask({status}),true);
+  for(const status of ['running','starting','launching'])assert.equal(f.scope.isRemotePrefetchRunningTask({status}),true);
   for(const action of [{needs_input:true},{needs_approval:true},{pending_approvals:'1'},{awaiting:'question'}])
-    assert.equal(f.scope.isActivelyRunningTask({status:'running',...action}),false);
-  assert.equal(f.scope.isActivelyRunningTask({status:'completed',team:{enabled:true,status:'running'}}),true);
-  assert.equal(f.scope.isActivelyRunningTask({status:'running',team:{enabled:true,status:'paused_checkpoint'}}),false);
-  assert.equal(f.scope.isActivelyRunningTask({status:'completed',team:{status:'running'}}),false);
+    assert.equal(f.scope.isRemotePrefetchRunningTask({status:'running',...action}),false);
+  assert.equal(f.scope.isRemotePrefetchRunningTask({status:'completed',team:{enabled:true,status:'running'}}),true);
+  assert.equal(f.scope.isRemotePrefetchRunningTask({status:'running',team:{enabled:true,status:'paused_checkpoint'}}),false);
+  assert.equal(f.scope.isRemotePrefetchRunningTask({status:'completed',team:{status:'running'}}),false);
   f.scope.tasks[0].unread=true;
   f.scope.isRunning=()=>true;
   assert.equal(f.scope.applyUnreadPrefetchHolds(f.scope.tasks,{authoritative:true})[0]._unreadPrefetchHeld,undefined);

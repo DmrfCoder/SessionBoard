@@ -307,7 +307,7 @@ function backgroundFocusTasks(snapshot,previous,compId){
   if(Tatai.computers?.mode==='relay'||(compId&&compId!=='local')){
     const running=task=>{
       if(task.is_draft_creating)return true;
-      if(typeof isActivelyRunningTask==='function')return isActivelyRunningTask(task);
+      if(typeof isRemotePrefetchRunningTask==='function')return isRemotePrefetchRunningTask(task);
       if(task.needs_input||task.needs_approval||Number(task.pending_approvals)>0||task.awaiting)return false;
       if(task.team?.enabled)return task.team.status==='running';
       return ['running','starting','launching'].includes(task.status);
