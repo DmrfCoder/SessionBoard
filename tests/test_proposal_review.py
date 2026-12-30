@@ -70,6 +70,31 @@ class ProposalReviewRoutingTests(unittest.TestCase):
         )
         return review.should_review_proposal(**(kwargs | overrides))
 
+    def test_internal_control_turns_never_review_even_structured_proposals(self):
+        for kind in ('deploy_receipt', 'deploy_resume', 'conflict_resolution',
+                     'gate_rework', 'review_rework', 'async_watch'):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.gate(
+                    turn_trigger_kind=kind, is_internal_control_turn=True,
+                    draft='<tower-spec>到期方案</tower-spec>'),
+                    (False, 'internal_control_turn'))
+
+    def test_async_watch_heartbeat_and_plain_callback_are_internal(self):
+        for draft in ('任务还在跑，继续等。', ORIGINAL_DRAFT, '<tower-no-proposal/>'):
+            with self.subTest(draft=draft):
+                self.assertEqual(self.gate(turn_trigger_kind='async_watch', draft=draft),
+                                 (False, 'internal_control_turn'))
+
+    def test_async_watch_due_structured_proposal_is_reviewed(self):
+        for draft in ('<tower-spec>到期方案</tower-spec>',
+                      '到期方案。<tower-design-confirm/>', '<tower-design-confirm/>'):
+            with self.subTest(draft=draft):
+                self.assertEqual(self.gate(turn_trigger_kind=' Async_Watch ', draft=draft),
+                                 (True, 'structured_proposal'))
+        for flag in ('has_spec', 'design_confirm_requested'):
+            self.assertEqual(self.gate(turn_trigger_kind='async_watch', **{flag: True}),
+                             (True, 'structured_proposal'))
+
     def test_default_config_and_limits(self):
         self.assertEqual(review.normalize_proposal_review_config({}), {
             'enabled': True, 'max_rejections': 1, 'timeout': 40,

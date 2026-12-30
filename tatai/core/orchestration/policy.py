@@ -101,11 +101,11 @@ def should_promote_mid_run(changed_files, *, failure_count=0, touched_high_risk=
 
 
 def classify_review_tier(changed_files=(), *, explicit_review=False,
-                         auto_merge_or_deploy_planned=False, risk_classifier=None):
+                         auto_merge_or_deploy_planned=False, force_sync_blocking=False,
+                         risk_classifier=None):
     files = list(changed_files or ())
     production = _production_files(files)
-    if (explicit_review or auto_merge_or_deploy_planned or _risk(files, risk_classifier)
-            or len(production) >= 5):
+    if explicit_review or force_sync_blocking:
         return 'sync_blocking'
     return 'async_gated_merge' if production else 'fast_path_exempt'
 

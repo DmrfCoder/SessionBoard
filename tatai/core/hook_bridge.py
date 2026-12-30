@@ -13,6 +13,7 @@ import re
 import shlex
 import sqlite3
 import sys
+from threading import Thread
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -1358,6 +1359,66 @@ def _recovery_turn(payload):
     return dict(payload['turn'], phase='recovery', is_new_user_turn=is_human, is_human_input=is_human)
 
 
+@dataclass(frozen=True)
+class _EntryContextSnapshot:
+    contexts: tuple[str, ...]
+    turn_id: str | None
+    fetched_at: float
+
+
+def _entry_context_cache(board):
+    # All access, including refresh deduplication, is protected by board.lock.
+    if not hasattr(board, '_hook_entry_contexts'):
+        board._hook_entry_contexts = OrderedDict()
+        board._hook_entry_refreshes = set()
+    return board._hook_entry_contexts
+
+
+def _entry_context_turn(payload):
+    return payload.get('team_turn_id') or payload['turn'].get('turn_id')
+
+
+def _cache_entry_context(board, cache_key, payload, contexts):
+    cache = _entry_context_cache(board)
+    cache[cache_key] = _EntryContextSnapshot(tuple(contexts), _entry_context_turn(payload), monotonic())
+    cache.move_to_end(cache_key)
+    while len(cache) > _GUARD_LIMIT:
+        cache.popitem(last=False)
+
+
+def _refresh_entry_context(board, extension, payload, guard, generation, snapshot, timeout):
+    cache_key = (payload['root_session_id'], extension.id)
+    with board.lock:
+        _entry_context_cache(board)
+        if cache_key in board._hook_entry_refreshes:
+            return
+        board._hook_entry_refreshes.add(cache_key)
+
+    def refresh():
+        try:
+            request = dict(payload, client_timeout_ms=int(round(timeout * 1000)))
+            transport = _transport_result(_request_extension(extension, request))
+            # Use a disposable guard: an advisory refresh must never mutate live policy state.
+            reply = _extension_result(transport.data, payload, _PolicyGuard(), legacy=extension.id is None,
+                                      enforce=False, local_block=None, fail_closed=False)
+            with board.lock:
+                if (reply.available and not reply.reasons and not reply.stop_reason
+                        and guard.entry_generation == generation
+                        and _entry_context_cache(board).get(cache_key) is snapshot):
+                    _cache_entry_context(board, cache_key, payload, reply.contexts)
+        except Exception:
+            pass  # Background refresh is best effort; no degraded state or foreground errors.
+        finally:
+            with board.lock:
+                board._hook_entry_refreshes.discard(cache_key)
+
+    try:
+        Thread(target=refresh, name='hook-entry-refresh', daemon=True).start()
+    except Exception:
+        with board.lock:
+            board._hook_entry_refreshes.discard(cache_key)
+
+
 def request_policy(board, event, *, require_response=False):
     """Apply local read-only rules and evaluate the subscribed extension policies."""
     name = event['hook_event_name']
@@ -1474,7 +1535,10 @@ def request_policy(board, event, *, require_response=False):
     except Exception:
         logging.getLogger(__name__).exception('Could not record bound App initial input')
     jit_event = _prompt_entry_event(payload['provider'])
-    allow_jit = name == 'PreToolUse' and not enforce and not local_block and not is_deploy
+    archive_worker = (payload['is_team_session'] and not payload['is_coordinator']
+                      and payload.get('archive_mode') == 'read_only')
+    allow_jit = (name == 'PreToolUse' and not enforce and not local_block and not is_deploy
+                 and not archive_worker)
     calls = []
     turn_guards = []
     with board.lock:
@@ -1486,6 +1550,20 @@ def request_policy(board, event, *, require_response=False):
             guard = _policy_guard(board, (key, extension.id))
             if prompt_entry or name == 'PreToolUse':
                 guard.observe_turn(event, payload['turn'], payload['prompt'], prompt_entry=prompt_entry)
+            cached = None
+            hot_coordinator = False
+            if prompt_entry and subscribed and not require_response and not is_deploy:
+                snapshot = _entry_context_cache(board).get((payload['root_session_id'], extension.id))
+                hot_coordinator = bool(
+                    payload['is_team_session'] and payload['is_coordinator']
+                    and not payload['turn'].get('is_new_user_turn') and payload['turn']['phase'] != 'recovery'
+                    and guard.initial_prompt_entry_settled and snapshot is not None
+                    and snapshot.turn_id == _entry_context_turn(payload)
+                )
+                if snapshot is not None and (archive_worker or hot_coordinator):
+                    cached = snapshot
+                    guard.settle_entry(snapshot.contexts)
+                    guard.jit_entry_attempted = True
             timeout = BLOCKING_TIMEOUT if name in _BLOCKING else ENTRY_TIMEOUT
             if name == _QUESTION_ANSWERED:
                 timeout = QUESTION_ANSWERED_TIMEOUT
@@ -1507,13 +1585,18 @@ def request_policy(board, event, *, require_response=False):
                     client_timeout_ms=int(round(JIT_ENTRY_TIMEOUT * 1000)),
                 )
             if subscribed or jit_request is not None:
-                calls.append((extension, guard, guard.entry_generation, timeout, subscribed, jit_request))
+                calls.append((extension, guard, guard.entry_generation, timeout, subscribed, jit_request,
+                              cached, hot_coordinator))
             turn_guards.append((guard, guard.entry_generation))
 
     request_started_at = monotonic()
 
     def evaluate(call):
-        extension, guard, generation, timeout, subscribed, jit_request = call
+        extension, guard, generation, timeout, subscribed, jit_request, cached, hot_coordinator = call
+        if cached is not None:
+            if hot_coordinator:
+                _refresh_entry_context(board, extension, payload, guard, generation, cached, timeout)
+            return [], _ExtensionResult(list(cached.contexts), None, [], available=True)
         recovered = _recover_entry(board, extension, jit_request, guard, generation) if jit_request else []
         if not subscribed:
             return recovered, _ExtensionResult([], None, [])
@@ -1548,6 +1631,9 @@ def request_policy(board, event, *, require_response=False):
                 guard.pending_recovery_context = ()
                 if reply.available:
                     guard.settle_entry(recovered or reply.contexts)
+                    if (payload['is_team_session'] and payload['is_coordinator']
+                            and not is_deploy and not reply.reasons and not reply.stop_reason):
+                        _cache_entry_context(board, (payload['root_session_id'], extension.id), payload, reply.contexts)
                 elif failure and not require_response:
                     guard.entry_degraded = True
                     guard.entry_degraded_retryable = failure.retryable

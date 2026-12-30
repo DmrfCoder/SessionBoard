@@ -93,6 +93,159 @@ class HookBridgeTests(unittest.TestCase):
             self.assertEqual(request['body']['hook_event_name'], 'PostToolUse')
             pool.assert_not_called()
 
+    def archive_turn(self, board, event, provider, host_root):
+        return ({'turn_id': event.get('turn_id', 'archive-turn'),
+                 'phase': event.get('test_phase', 'continuation'),
+                 'is_new_user_turn': event.get('test_new_turn', False)}, {}, None)
+
+    def test_archive_workers_share_coordinator_snapshot_without_http_fanout(self):
+        self.enable_team()
+        server = _MockLarkAIServer(handler_fn=lambda *args: (200, {'additionalContext': '主控只读摘要'}))
+        self.addCleanup(server.close)
+        self.register_extension('archive', server, events=['UserPromptSubmit'])
+        with patch.object(hook_bridge, '_turn_payload', side_effect=self.archive_turn):
+            self.assertEqual(self.request('UserPromptSubmit', test_new_turn=True), {'context': '主控只读摘要'})
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                outputs = list(pool.map(lambda i: self.request(
+                    'UserPromptSubmit', session_id=f'child-{i}', team_root_session_id=ROOT,
+                    is_coordinator=False, archive_mode='read_only'), range(16)))
+            self.assertEqual(outputs, [{'context': '主控只读摘要'}] * 16)
+            self.assertEqual(len(server.requests), 1)
+            for i in range(16):
+                guard = self.board._hook_policy_guard[(('codex', f'child-{i}'), 'archive')]
+                self.assertTrue(guard.initial_prompt_entry_settled)
+                self.assertTrue(guard.jit_entry_attempted)
+        snapshot = self.board._hook_entry_contexts[(ROOT, 'archive')]
+        self.assertEqual(snapshot.contexts, ('主控只读摘要',))
+        self.assertEqual(snapshot.turn_id, 'archive-turn')
+        self.assertGreater(snapshot.fetched_at, 0)
+
+    def test_archive_hot_coordinator_returns_without_wait_and_deduplicates_refresh(self):
+        self.enable_team()
+        self.register_extension('archive', events=['UserPromptSubmit'])
+        started, release = threading.Event(), threading.Event()
+        requests = []
+
+        def respond(extension, payload):
+            requests.append(payload)
+            if len(requests) == 1:
+                return {'additionalContext': '旧摘要'}
+            started.set()
+            if not release.wait(3):
+                raise AssertionError('refresh was not released')
+            return {'additionalContext': '新摘要'}
+
+        with patch.object(hook_bridge, '_turn_payload', side_effect=self.archive_turn), \
+                patch.object(hook_bridge, '_request_extension', side_effect=respond), \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            self.request('UserPromptSubmit', test_new_turn=True)
+            try:
+                # The refresh remains deliberately blocked while the foreground must return.
+                output = pool.submit(self.request, 'UserPromptSubmit').result(timeout=1)
+                self.assertEqual(output, {'context': '旧摘要'})
+                self.assertTrue(started.wait(1))
+                self.assertEqual(self.request('UserPromptSubmit'), {'context': '旧摘要'})
+                self.assertEqual(len(requests), 2)
+            finally:
+                release.set()
+                self.wait_archive_refresh()
+            self.assertEqual(self.board._hook_entry_contexts[(ROOT, 'archive')].contexts, ('新摘要',))
+
+    def wait_archive_refresh(self):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with self.board.lock:
+                if not self.board._hook_entry_refreshes:
+                    return
+            time.sleep(0.005)
+        self.fail('archive refresh did not finish')
+
+    def test_archive_new_user_turn_is_synchronous_and_overwrites_snapshot(self):
+        self.enable_team()
+        self.register_extension('archive', events=['UserPromptSubmit'])
+        with patch.object(hook_bridge, '_turn_payload', side_effect=self.archive_turn), \
+                patch.object(hook_bridge, '_request_extension', side_effect=[
+                    {'additionalContext': '第一轮'}, {'additionalContext': '第二轮'},
+                ]) as post:
+            self.request('UserPromptSubmit', test_new_turn=True)
+            self.assertEqual(self.request('UserPromptSubmit', test_new_turn=True, turn_id='next-turn'),
+                             {'context': '第二轮'})
+            self.assertEqual(post.call_count, 2)
+            snapshot = self.board._hook_entry_contexts[(ROOT, 'archive')]
+            self.assertEqual((snapshot.turn_id, snapshot.contexts), ('next-turn', ('第二轮',)))
+            self.assertFalse(self.board._hook_entry_refreshes)
+
+    def test_archive_old_refresh_cannot_overwrite_new_turn(self):
+        self.enable_team()
+        self.register_extension('archive', events=['UserPromptSubmit'])
+        started, release = threading.Event(), threading.Event()
+
+        def respond(extension, payload):
+            if payload['turn']['is_new_user_turn']:
+                return {'additionalContext': payload['turn']['turn_id']}
+            started.set()
+            release.wait(3)
+            return {'additionalContext': '过期刷新'}
+
+        with patch.object(hook_bridge, '_turn_payload', side_effect=self.archive_turn), \
+                patch.object(hook_bridge, '_request_extension', side_effect=respond):
+            self.request('UserPromptSubmit', test_new_turn=True)
+            try:
+                self.assertEqual(self.request('UserPromptSubmit'), {'context': 'archive-turn'})
+                self.assertTrue(started.wait(1))
+                self.assertEqual(self.request('UserPromptSubmit', test_new_turn=True, turn_id='next-turn'),
+                                 {'context': 'next-turn'})
+            finally:
+                release.set()
+                self.wait_archive_refresh()
+            self.assertEqual(self.board._hook_entry_contexts[(ROOT, 'archive')].contexts, ('next-turn',))
+
+    def test_archive_failed_refresh_is_silent_and_required_or_recovery_entries_stay_sync(self):
+        self.enable_team()
+        self.register_extension('archive', events=['UserPromptSubmit'])
+        with patch.object(hook_bridge, '_turn_payload', side_effect=self.archive_turn), \
+                patch.object(hook_bridge, '_request_extension', side_effect=[
+                    {'additionalContext': '摘要'}, RuntimeError('后台不可用'),
+                    {'additionalContext': '强制响应'}, {'additionalContext': '恢复响应'},
+                ]) as post, patch('sys.stderr', StringIO()) as stderr:
+            self.request('UserPromptSubmit', test_new_turn=True)
+            self.assertEqual(self.request('UserPromptSubmit'), {'context': '摘要'})
+            self.wait_archive_refresh()
+            guard = self.board._hook_policy_guard[(('codex', ROOT), 'archive')]
+            self.assertFalse(guard.entry_degraded)
+            self.assertEqual(stderr.getvalue(), '')
+            self.assertEqual(hook_bridge.request_policy(self.board, self.event('UserPromptSubmit'),
+                                                       require_response=True), {'context': '强制响应'})
+            self.assertEqual(self.request('UserPromptSubmit', test_phase='recovery'), {'context': '恢复响应'})
+            self.assertEqual(post.call_count, 4)
+
+    def test_archive_blocked_or_unavailable_entries_are_not_cached(self):
+        self.enable_team()
+        self.register_extension('archive', events=['UserPromptSubmit'])
+        with patch.object(hook_bridge, '_turn_payload', side_effect=self.archive_turn):
+            for response in ({'decision': 'deny', 'reason': '拦截', 'additionalContext': '不能继承'},
+                             {'continue': False, 'stopReason': '停止', 'additionalContext': '不能继承'},
+                             None):
+                with self.subTest(response=response), patch.object(hook_bridge, '_request_extension',
+                                                                   return_value=response), patch('sys.stderr', StringIO()):
+                    self.request('UserPromptSubmit', test_new_turn=True)
+                    self.assertNotIn((ROOT, 'archive'), self.board._hook_entry_contexts)
+
+    def test_archive_worker_missing_cache_keeps_entry_but_never_jit_retries(self):
+        self.enable_team()
+        self.register_extension('archive', events=['UserPromptSubmit'])
+        worker = dict(session_id=WORKER, archive_mode='read_only')
+        failure = hook_bridge.archive_bridge.TransportResult(error_kind='timeout', retryable=True)
+        with patch.object(hook_bridge, '_turn_payload', side_effect=self.archive_turn), \
+                patch.object(hook_bridge, '_request_extension', return_value=failure) as post, \
+                patch('sys.stderr', StringIO()):
+            self.request('UserPromptSubmit', **worker)
+            self.assertEqual(post.call_count, 1)
+            teams.update_team_state(ROOT, turn_read_only=False)
+            self.assertEqual(self.request('PreToolUse', tool_name='Read', **worker), {})
+            self.assertEqual(post.call_count, 1)
+            self.assertTrue(self.board._hook_policy_guard[(('codex', WORKER), 'archive')].entry_degraded)
+
     def test_two_extensions_run_in_parallel_and_merge_in_priority_order(self):
         def delayed(context):
             def respond(path, payload, headers):

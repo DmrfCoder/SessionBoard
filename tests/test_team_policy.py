@@ -1,13 +1,15 @@
 """Comprehensive unit tests for tatai.core.team_policy."""
 from pathlib import Path
 import sys
+import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 import app_server_bridge
-from tatai.core import final_gate, review_guard, team_policy
+from tatai.core import async_code_review, final_gate, review_guard, team_policy, teams
 
 
 def _codex_role(role_id='1-2', model='gpt-6.2-sol', **extra):
@@ -665,6 +667,106 @@ class EphemeralTempPathTests(unittest.TestCase):
              patch.object(team_policy.os.path, 'realpath', side_effect=OSError):
             self.assertTrue(team_policy.is_ephemeral_temp_path('/tmp/a.py'))
             self.assertFalse(team_policy.is_ephemeral_temp_path('/repo/src/a.py'))
+
+
+class DeferredReviewContractTests(unittest.TestCase):
+    def trigger(self, **overrides):
+        args = dict(changed_files=['src/basic.py'], changed_lines=1, tests_passed=True)
+        return team_policy.should_trigger_async_code_review(**(args | overrides))
+
+    def test_deferred_small_change_and_normal_threshold(self):
+        self.assertEqual(self.trigger(), (False, 'below_threshold'))
+        self.assertEqual(self.trigger(force_deferred=True), (True, 'deferred_sync_review'))
+
+    def test_deferred_review_preserves_safety_preconditions(self):
+        cases = [({'tests_passed': False}, 'tests_not_passed'),
+                 ({'has_failure_signal': True}, 'tests_not_passed'),
+                 ({'sync_review_already_ran': True}, 'already_reviewed_sync'),
+                 ({'turn_read_only': True}, 'read_only'),
+                 ({'changed_files': ['README.md', 'tests/test_basic.py']}, 'no_real_code_changes'),
+                 ({'changed_files': []}, 'no_real_code_changes')]
+        for overrides, reason in cases:
+            with self.subTest(overrides=overrides):
+                self.assertEqual(self.trigger(force_deferred=True, **overrides), (False, reason))
+
+
+class DiffSnapshotContractTests(unittest.TestCase):
+    def test_empty_and_failed_snapshot_have_zero_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for cwd, files in (('', ['src/a.py']), (tmp, []), (tmp, ['src/a.py'])):
+                with patch.object(async_code_review, '_run_git', return_value=None):
+                    result = async_code_review.capture_diff_snapshot(cwd, changed_files=files)
+                self.assertEqual(result['raw_diff_chars'], 0)
+                self.assertIs(result['truncated'], False)
+
+    def test_snapshot_size_before_clipping_and_unlimited_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def run_git(cwd, args, **kwargs):
+                output = 'a' * 80 if args[0] == 'diff' and '--numstat' not in args else ''
+                if args[0] == 'rev-parse':
+                    output = 'a' * 40
+                return subprocess.CompletedProcess(args, 0, stdout=output, stderr='')
+            with patch.object(async_code_review, '_run_git', side_effect=run_git):
+                for limit, truncated in ((40, True), (80, False), (100, False), (0, False), (-1, False)):
+                    with self.subTest(limit=limit):
+                        result = async_code_review.capture_diff_snapshot(
+                            tmp, changed_files=['src/a.py'], max_diff_chars=limit)
+                        self.assertEqual(result['raw_diff_chars'], 80)
+                        self.assertIs(result['truncated'], truncated)
+                        if truncated:
+                            self.assertLessEqual(len(result['diff_text']), limit)
+                        else:
+                            self.assertEqual(len(result['diff_text']), 80)
+
+
+class StickyRoleSourceContractTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.addCleanup(teams._invalidate_cache)
+        self.data_dir = Path(temp.name) / 'data'
+        preset = teams.tiered_dev_preset()
+        self.cfg = dict(preset, mode='dynamic', entry_role='2-2', coordinator_role='3-1')
+        teams.enable_team_session('source-test', self.cfg, virtual_root=True, data_dir=self.data_dir)
+
+    def state(self):
+        return teams.get_team_session('source-test', data_dir=self.data_dir)['state']
+
+    def update(self, **updates):
+        return teams.update_team_state('source-test', data_dir=self.data_dir, **updates)
+
+    def test_default_valid_invalid_and_explicit_clear(self):
+        self.assertIsNone(self.state()['sticky_role_source'])
+        for source in teams.VALID_STICKY_ROLE_SOURCES:
+            self.assertEqual(teams.normalize_sticky_role_source(source), source)
+            self.assertEqual(self.update(sticky_role_id='3-1', sticky_role_source=source)['sticky_role_source'], source)
+        for value in ('invalid', '', None, [], {}):
+            self.assertIsNone(teams.normalize_sticky_role_source(value))
+            self.assertIsNone(self.update(sticky_role_source=value)['sticky_role_source'])
+        self.update(sticky_role_source='user_mention')
+        self.assertIsNone(self.update(sticky_role_id=None)['sticky_role_source'])
+        self.assertIsNone(self.update(sticky_role_source='proposal')['sticky_role_source'])
+
+    def test_config_entry_pipeline_and_disabled_role_clear_both(self):
+        configs = [dict(self.cfg, entry_role='3-1'), dict(self.cfg, mode='pipeline'),
+                   dict(self.cfg, roles=[dict(role, enabled=False) if role['id'] == '3-1' else role
+                                         for role in self.cfg['roles']])]
+        for cfg in configs:
+            with self.subTest(config=cfg.get('mode'), entry=cfg.get('entry_role')):
+                teams.enable_team_session('source-test', self.cfg, data_dir=self.data_dir)
+                self.update(sticky_role_id='3-1', sticky_role_source='proposal')
+                teams.update_team_session_config('source-test', cfg, data_dir=self.data_dir)
+                self.assertIsNone(self.state()['sticky_role_id'])
+                self.assertIsNone(self.state()['sticky_role_source'])
+
+    def test_enable_pipeline_and_disable_clear_both(self):
+        self.update(sticky_role_id='3-1', sticky_role_source='auto_escalation')
+        teams.enable_team_session('source-test', dict(self.cfg, mode='pipeline'), data_dir=self.data_dir)
+        self.assertIsNone(self.state()['sticky_role_source'])
+        self.update(sticky_role_id='3-1', sticky_role_source='user_mention')
+        teams.disable_team_session('source-test', data_dir=self.data_dir)
+        self.assertIsNone(self.state()['sticky_role_source'])
+        self.assertIsNone(self.state()['sticky_role_id'])
 
 
 if __name__ == '__main__':

@@ -93,6 +93,7 @@ def should_review_proposal(
     *, is_architect, turn_read_only, has_code_changes, turn_committed, draft,
     turn_user_text='', user_goal='', design_confirm_requested=False, has_spec=False,
     has_readonly_research=False, review_cfg=None, round_number=1,
+    turn_trigger_kind='human', is_internal_control_turn=False,
 ) -> tuple[bool, str]:
     """Default to review unless the architect explicitly declares a non-proposal."""
     if not is_architect:
@@ -113,11 +114,16 @@ def should_review_proposal(
     spec, body = teams.extract_and_strip_spec(draft)
     tagged, confirmation, body = teams.extract_and_strip_design_confirm(body)
     no_proposal, body = teams.extract_and_strip_no_proposal(body)
+    has_structured_proposal = bool(tagged or spec or design_confirm_requested or has_spec)
+    if is_internal_control_turn:
+        return False, 'internal_control_turn'
+    if str(turn_trigger_kind or '').strip().lower() == 'async_watch':
+        return (True, 'structured_proposal') if has_structured_proposal else (False, 'internal_control_turn')
     if not (spec or confirmation or body.strip()):
         return False, 'empty_draft'
     if _is_small_fix(turn_user_text or user_goal):
         return False, 'small_fix'
-    if tagged or spec or design_confirm_requested or has_spec:
+    if has_structured_proposal:
         return True, 'structured_proposal'
     if no_proposal:
         return False, 'no_proposal_declared'

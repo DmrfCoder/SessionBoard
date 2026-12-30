@@ -488,12 +488,16 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual('fast_path_exempt', classify_review_tier(files))
         for files in (['src/auth.py'], ['src/policy.py'], ['src/state_machine.py'], ['deploy/config'],
                       ['src/a%s.py' % i for i in range(5)]):
-            self.assertEqual('sync_blocking', classify_review_tier(files))
+            self.assertEqual('async_gated_merge', classify_review_tier(files))
         self.assertEqual('sync_blocking', classify_review_tier([], explicit_review=True))
-        self.assertEqual('sync_blocking', classify_review_tier([], auto_merge_or_deploy_planned=True))
+        self.assertEqual('fast_path_exempt', classify_review_tier([], auto_merge_or_deploy_planned=True))
         self.assertEqual('async_gated_merge', classify_review_tier(['src/feature.py', 'tests/test_feature.py']))
         self.assertEqual('async_gated_merge', classify_review_tier(['config.json']))
-        self.assertEqual('sync_blocking', classify_review_tier([], risk_classifier=lambda _: True))
+        self.assertEqual('fast_path_exempt', classify_review_tier([], risk_classifier=lambda _: True))
+
+        self.assertEqual('sync_blocking', classify_review_tier([], force_sync_blocking=True))
+        with patch('tatai.core.orchestration.policy._risk', side_effect=AssertionError('must not classify risk')):
+            self.assertEqual('async_gated_merge', classify_review_tier(['src/auth.py']))
 
     def test_pending_review_blocks_merge_and_deploy(self):
         gate = delivery_gate('async_gated_merge', verification_passed=True)

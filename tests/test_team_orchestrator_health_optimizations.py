@@ -19,6 +19,8 @@ from tatai import paths
 from tatai.core import board as core_board
 from tatai.core import final_gate, review_guard, team_orchestrator, teams
 from tatai.web import handler as web_handler
+from tatai.core import async_code_review, proposal_review, team_policy
+import subprocess
 
 
 class _IsolatedHealthTestCase(unittest.TestCase):
@@ -63,6 +65,354 @@ class _IsolatedHealthTestCase(unittest.TestCase):
         for p in reversed(self.patches):
             p.stop()
         self.tmp.cleanup()
+
+
+class LifecycleReviewRuntimeTests(_IsolatedHealthTestCase):
+    def init_session(self, sid='lifecycle-review', *, sync=False):
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        cfg.update(auto_chain=False, sync_auto_review=sync)
+        cfg['final_gate']['enabled'] = False
+        teams.enable_team_session(sid, cfg, virtual_root=True)
+        self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity',
+                                    'cwd': str(self.workspace), 'status': 'running'}
+        return cfg, {r['id']: r for r in teams.active_roles(cfg)}
+
+    def git_workspace(self):
+        for args in (['init', '-q'], ['config', 'user.email', 'test@example.invalid'],
+                     ['config', 'user.name', 'Isolated Test']):
+            subprocess.run(['git', *args], cwd=self.workspace, check=True, capture_output=True)
+        (self.workspace / 'src').mkdir(exist_ok=True)
+        (self.workspace / 'src/service.py').write_text('value = 1\n')
+        subprocess.run(['git', 'add', '.'], cwd=self.workspace, check=True, capture_output=True)
+        subprocess.run(['git', 'commit', '-qm', 'fixture'], cwd=self.workspace, check=True, capture_output=True)
+
+    def test_review_deflection_snapshot_safety_and_explicit_override(self):
+        cfg, roles = self.init_session()
+        item = (dict(roles['2-2'], _orch_node_id='review-node'), '核对', False, None, False, None,
+                {'scope': ['src/service.py']}, {'action_mode': 'review'})
+        for snapshot, expect_deferred in (({'diff_text': '完整差异'}, True),
+                                          ({'diff_text': '截断差异', 'truncated': True}, False), ({}, False)):
+            with self.subTest(snapshot=snapshot), patch.object(async_code_review, 'capture_diff_snapshot',
+                                                               return_value=snapshot), \
+                    patch.object(team_orchestrator.runtime_bridge, 'cancel_dispatch_nodes') as cancel:
+                kept, deferred, notices = team_orchestrator._deflect_unsolicited_sync_reviews(
+                    'lifecycle-review', [item], changed_files=[], cwd=str(self.workspace),
+                    turn_start_head='head', orch_run_id='run')
+                self.assertEqual(deferred, expect_deferred)
+                self.assertEqual(bool(kept), not expect_deferred)
+                self.assertEqual(bool(notices), expect_deferred)
+                if expect_deferred:
+                    cancel.assert_called_once_with('run', ['review-node'], reason='deferred_to_async_review')
+                else:
+                    cancel.assert_not_called()
+        with patch.object(async_code_review, 'capture_diff_snapshot') as capture:
+            forced = (*item[:7], {'action_mode': 'review', 'force_sync_review': True})
+            kept, deferred, _ = team_orchestrator._deflect_unsolicited_sync_reviews(
+                'lifecycle-review', [forced], changed_files=[], cwd=str(self.workspace), turn_start_head='head')
+            self.assertEqual(kept, [forced])
+            self.assertFalse(deferred)
+            capture.assert_not_called()
+        parsed = teams.parse_delegations_v4(
+            '<tower-delegate to="2-2" mode="review" sync_review="true">高危同步复核</tower-delegate>',
+            list(roles.values()))
+        self.assertTrue(parsed[0][7]['force_sync_review'])
+        self.assertTrue(team_orchestrator._normalize_routing_meta(parsed[0][7])['force_sync_review'])
+
+    def test_no_production_review_is_skipped_before_worker_and_node_is_canceled(self):
+        cfg, roles = self.init_session()
+        calls = []
+        original = team_orchestrator._execute_role_step
+
+        def step(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if result.get('delegations'):
+                d = result['delegations'][0]
+                result['delegations'] = [(dict(d[0], _orch_node_id='sync-node'), *d[1:])]
+                result['orchestration_run_id'] = 'sync-run'
+            return result
+
+        def worker(role, prompt, instruction):
+            calls.append(role['id'])
+            return ('<tower-delegate to="2-2" mode="review" scope="tests/test_service.py">核对测试</tower-delegate>'
+                    if len(calls) == 1 else '已完成定向验证。'), None
+
+        seq = teams.append_ledger_entry('lifecycle-review', 'user', '完成测试调整')
+        with patch.object(team_orchestrator, '_execute_role_step', side_effect=step), \
+                patch.object(team_orchestrator.runtime_bridge, 'cancel_dispatch_nodes') as cancel:
+            outcome = team_orchestrator._run_dynamic_flow(self.board, 'lifecycle-review', cfg, roles['3-1'],
+                '完成测试调整', turn_start_seq=seq, turn_user_text='完成测试调整', worker_executor=worker)
+        self.assertEqual(outcome, 'completed')
+        self.assertEqual(calls, ['3-1', '3-1'])
+        cancel.assert_any_call('sync-run', ['sync-node'], reason='unsolicited_sync_review_skipped')
+        records = teams.list_ledger_entries('lifecycle-review')
+        self.assertTrue(any(e['meta'].get('kind') == 'sync_review_skipped' for e in records))
+
+    def test_complete_production_diff_defers_to_one_background_review_after_tests(self):
+        self.git_workspace()
+        cfg, roles = self.init_session()
+        calls, coordinator_calls = [], 0
+
+        def worker(role, prompt, instruction):
+            nonlocal coordinator_calls
+            calls.append(role['id'])
+            if role['id'] == '3-1':
+                coordinator_calls += 1
+                if coordinator_calls == 1:
+                    return '<tower-delegate to="2-1" mode="code" scope="src/service.py">修改实现并验证</tower-delegate>', None
+                if coordinator_calls == 2:
+                    return '<tower-delegate to="2-2" mode="review" scope="src/service.py">独立复核</tower-delegate>', None
+                return '已完成定向验证。Ran 1 tests in 0.1s\nOK', None
+            self.assertEqual(role['id'], '2-1')
+            (self.workspace / 'src/service.py').write_text('value = 2\n')
+            return '实现已更新。Ran 1 tests in 0.1s\nOK', None
+
+        seq = teams.append_ledger_entry('lifecycle-review', 'user', '直接开始改并验证')
+        with patch.object(async_code_review, 'schedule_async_code_review') as schedule:
+            outcome = team_orchestrator._run_dynamic_flow(self.board, 'lifecycle-review', cfg, roles['3-1'],
+                '直接开始改并验证', user_goal='直接开始改并验证', turn_user_text='直接开始改并验证',
+                turn_start_seq=seq, worker_executor=worker)
+        self.assertEqual(outcome, 'completed')
+        self.assertNotIn('2-2', calls)
+        schedule.assert_called_once()
+        self.assertEqual(schedule.call_args.kwargs['trigger_reason'], 'deferred_sync_review')
+        self.assertIn('src/service.py', schedule.call_args.kwargs['snapshot']['real_code_files'])
+
+    def test_deferred_existing_diff_keeps_scope_until_tested_background_review(self):
+        self.git_workspace()
+        (self.workspace / 'src/service.py').write_text('value = 2\n')
+        cfg, roles = self.init_session()
+        calls = []
+        def worker(role, prompt, instruction):
+            calls.append(role['id'])
+            if len(calls) == 1:
+                return '<tower-delegate to="2-2" mode="review" scope="src/service.py">核对已有改动</tower-delegate>', None
+            return '已验证已有改动。Ran 1 tests in 0.1s\nOK', None
+        with patch.object(async_code_review, 'schedule_async_code_review') as schedule:
+            outcome = team_orchestrator._run_dynamic_flow(self.board, 'lifecycle-review', cfg, roles['3-1'],
+                '完成定向验证', worker_executor=worker)
+        self.assertEqual(outcome, 'completed')
+        self.assertEqual(calls, ['3-1', '3-1'])
+        schedule.assert_called_once()
+        self.assertEqual(schedule.call_args.kwargs['trigger_reason'], 'deferred_sync_review')
+        self.assertIn('src/service.py', schedule.call_args.kwargs['snapshot']['real_code_files'])
+
+    def test_user_requested_review_and_config_sync_review_are_not_deflected(self):
+        for prompt, sync in (('请做代码审查', False), ('核对本轮', True)):
+            with self.subTest(prompt=prompt):
+                sid = 'explicit-review-' + str(sync)
+                cfg, roles = self.init_session(sid, sync=sync)
+                calls = []
+                def worker(role, full_prompt, instruction):
+                    calls.append(role['id'])
+                    if len(calls) == 1:
+                        return '<tower-delegate to="2-2" mode="review" scope="tests/test_service.py">核对</tower-delegate>', None
+                    return '<tower-verdict status="PASS">通过</tower-verdict>', None
+                with patch.object(team_orchestrator, '_deflect_unsolicited_sync_reviews') as deflect:
+                    outcome = team_orchestrator._run_dynamic_flow(self.board, sid, cfg, roles['3-1'], prompt,
+                        turn_user_text=prompt, user_goal=prompt, worker_executor=worker)
+                self.assertEqual(outcome, 'completed')
+                self.assertIn('2-2', calls)
+                deflect.assert_not_called()
+
+    def test_repeated_unsolicited_reviews_fuse_instead_of_running_sync_or_looping(self):
+        cfg, roles = self.init_session()
+        calls = []
+        def worker(role, prompt, instruction):
+            calls.append(role['id'])
+            return '<tower-delegate to="2-2" mode="review" scope="tests/test_service.py">继续核对</tower-delegate>', None
+        outcome = team_orchestrator._run_dynamic_flow(self.board, 'lifecycle-review', cfg, roles['3-1'],
+            '完成定向验证', worker_executor=worker)
+        self.assertEqual(outcome, 'paused_checkpoint')
+        self.assertEqual(calls, ['3-1'] * 3)
+        cp = teams.get_team_session('lifecycle-review')['state']['checkpoint']
+        self.assertEqual(cp['kind'], 'sync_review_deflection_fuse')
+        self.assertEqual(cp['sync_review_deflect_count'], 2)
+
+    def dependency_review_case(self, *, structured, scope, snapshot_mode='complete', test_only=False):
+        subprocess.run(['git', 'reset', '--hard', 'HEAD'], cwd=self.workspace, check=True, capture_output=True)
+        changed_path = 'tests/test_service.py' if test_only else 'src/service.py'
+        target = self.workspace / changed_path
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('value = 1\n')
+            subprocess.run(['git', 'add', '.'], cwd=self.workspace, check=True, capture_output=True)
+            subprocess.run(['git', 'commit', '-qm', 'test fixture'], cwd=self.workspace, check=True, capture_output=True)
+        sid = f"dependency-{structured}-{scope}-{snapshot_mode}-{test_only}"
+        cfg, roles = self.init_session(sid)
+        calls, dag_outcomes, snapshots, write_positions, verify_positions = [], [], [], [], []
+        original_step = team_orchestrator._execute_role_step
+        original_dag = team_orchestrator.runtime_bridge.execute_structured_dag
+        original_snapshot = async_code_review.capture_diff_snapshot
+
+        def snapshot(cwd, **kwargs):
+            # Every policy snapshot must see the just-completed writer, never the pre-write tree.
+            self.assertEqual(target.read_text(), 'value = 2\n')
+            self.assertIn(changed_path, kwargs['changed_files'])
+            snapshots.append(kwargs)
+            captured = original_snapshot(cwd, **kwargs)
+            if snapshot_mode == 'truncated':
+                captured['truncated'] = True
+            elif snapshot_mode == 'missing':
+                captured['diff_text'] = ''
+            return captured
+
+        def step(*args, **kwargs):
+            result = original_step(*args, **kwargs)
+            if structured and result.get('delegations'):
+                items = result['delegations']
+                nodes = []
+                for idx, item in enumerate(items):
+                    item = (dict(item[0], _orch_node_id=f'{sid}-node-{idx}'), *item[1:])
+                    nodes.append(dict(node_id=f'{sid}-node-{idx}', delegation=item, ready=idx == 0,
+                                      depends_on=[] if idx == 0 else [f'{sid}-node-{idx-1}']))
+                result.update(delegations=[nodes[0]['delegation']], has_dependencies=True,
+                              orchestration_run_id=sid, dag_nodes=nodes)
+            return result
+
+        def dag(*args, **kwargs):
+            outcome = original_dag(*args, **kwargs)
+            dag_outcomes.append(outcome)
+            return outcome
+
+        def worker(role, prompt, instruction):
+            calls.append(role['id'])
+            if role['id'] == '3-1':
+                if calls.count('3-1') == 1:
+                    review_scope = f' scope="{changed_path}"' if scope else ''
+                    return (f'<tower-delegate to="2-1" mode="code" slice="write" scope="{changed_path}">修改实现</tower-delegate>'
+                            f'<tower-delegate to="2-2" mode="review" slice="review" depends_on="write"{review_scope}>独立复核</tower-delegate>'
+                            '<tower-delegate to="1-2" mode="ops" slice="verify" depends_on="review">运行定向测试</tower-delegate>'), None
+                return '已完成定向验证。Ran 1 tests in 0.1s\nOK', None
+            if role.get('action_mode') == 'code' or '修改实现' in instruction:
+                write_positions.append(len(calls))
+                target.write_text('value = 2\n')
+                return '已完成改动。', None
+            self.assertEqual(target.read_text(), 'value = 2\n')
+            if role['id'] == '2-2':
+                return '<tower-verdict status="PASS">同步复核通过</tower-verdict>', None
+            self.assertEqual(role['id'], '1-2')
+            verify_positions.append(len(calls))
+            return 'Ran 1 tests in 0.1s\nOK', None
+
+        seq = teams.append_ledger_entry(sid, 'user', '直接开始改并验证')
+        with patch.object(team_orchestrator, '_execute_role_step', side_effect=step), \
+                patch.object(team_orchestrator.runtime_bridge, 'execute_structured_dag', side_effect=dag), \
+                patch.object(team_orchestrator.runtime_bridge, 'cancel_dispatch_nodes') as cancel, \
+                patch.object(async_code_review, 'capture_diff_snapshot', side_effect=snapshot), \
+                patch.object(async_code_review, 'schedule_async_code_review') as schedule:
+            outcome = team_orchestrator._run_dynamic_flow(self.board, sid, cfg, roles['3-1'],
+                '直接开始改并验证', turn_user_text='直接开始改并验证', turn_start_seq=seq, worker_executor=worker)
+        self.assertEqual(outcome, 'completed')
+        self.assertEqual(len(dag_outcomes), 1)
+        self.assertFalse(dag_outcomes[0]['canceled_node_ids'], (calls, dag_outcomes))
+        self.assertFalse(dag_outcomes[0]['failed_node_ids'])
+        self.assertIn('1-2', calls)  # A legal descendant still runs after a deflected review.
+        cancel.assert_not_called()
+        deferred = not test_only and snapshot_mode == 'complete'
+        self.assertEqual(calls.count('2-2'), 0 if deferred or test_only else 1)
+        self.assertLess(write_positions[0], verify_positions[0])
+        entries = teams.list_ledger_entries(sid, after_seq=seq)
+        kind = 'sync_review_skipped' if test_only else 'sync_review_deferred'
+        if deferred or test_only:
+            self.assertTrue(any(e['meta'].get('kind') == kind for e in entries))
+            review_result = next(r for r in dag_outcomes[0]['results'].values()
+                                 if isinstance(r, dict) and r.get('outputs', {}).get('deflected_sync_review'))
+            self.assertEqual(review_result['status'], 'completed')
+            self.assertEqual(review_result['verdict'], '')
+            self.assertEqual(review_result['outputs']['deferred_to_async_review'], deferred)
+            self.assertFalse(any(e['entry_kind'] == 'role_reply' and e['role_id'] == '2-2' for e in entries))
+        if deferred:
+            schedule.assert_called_once()
+            self.assertEqual(schedule.call_args.kwargs['trigger_reason'], 'deferred_sync_review')
+            self.assertIn(changed_path, schedule.call_args.kwargs['snapshot']['real_code_files'])
+            self.assertTrue(snapshots)
+        else:
+            schedule.assert_not_called()
+        if test_only:
+            self.assertFalse(snapshots)
+
+    def test_dependency_production_review_defers_after_write_and_keeps_descendants(self):
+        self.git_workspace()
+        for structured in (True, False):
+            for scope in (True, False):
+                with self.subTest(structured=structured, scope=scope):
+                    self.dependency_review_case(structured=structured, scope=scope)
+
+    def test_dependency_review_preserves_truncated_and_missing_diff_sync_fallback(self):
+        self.git_workspace()
+        for structured in (True, False):
+            for scope in (True, False):
+                for mode in ('truncated', 'missing'):
+                    with self.subTest(structured=structured, scope=scope, snapshot=mode):
+                        self.dependency_review_case(structured=structured, scope=scope, snapshot_mode=mode)
+
+    def test_dependency_test_only_review_skips_without_canceling_descendants(self):
+        self.git_workspace()
+        for structured in (True, False):
+            with self.subTest(structured=structured):
+                self.dependency_review_case(structured=structured, scope=True, test_only=True)
+
+    def test_many_sensitive_files_do_not_synthesize_unsolicited_sync_auto_review(self):
+        cfg, roles = self.init_session()
+        cfg['auto_chain'] = True
+        calls = []
+        def worker(role, prompt, instruction):
+            calls.append(role['id'])
+            if len(calls) == 1:
+                return '<tower-delegate to="2-1" mode="code">改动五处实现</tower-delegate>', None
+            if role['id'] == '2-1':
+                for i in range(5):
+                    (self.workspace / f'auth_{i}.py').write_text('value = 1\n')
+                return 'Ran 5 tests in 0.1s\nOK', None
+            return '已完成验证。', None
+        with patch.object(team_orchestrator.team_policy, 'decide_auto_chain_next',
+                          return_value=None) as decide:
+            team_orchestrator._run_dynamic_flow(self.board, 'lifecycle-review', cfg, roles['3-1'],
+                '直接开始改并验证', turn_user_text='直接开始改并验证', worker_executor=worker)
+        self.assertTrue(decide.called)
+        for call in decide.call_args_list:
+            self.assertFalse(call.kwargs['explicit_code_review_requested'])
+            self.assertTrue(call.kwargs['defer_intermediate_sync_review'])
+
+    def test_internal_callbacks_skip_proposal_review_but_due_structured_watch_is_reviewed(self):
+        for trigger, task, internal, draft, expected in (
+            ('human', 'post_deploy_report', False, '部署回执已完成。', False),
+            ('async_watch', '', True, '任务仍在运行。', False),
+            ('gate_rework', '', False, '返修结果已确认。', False),
+            ('async_watch', '', False, '下一步方案。<tower-spec>分开执行与验收</tower-spec>', True),
+        ):
+            with self.subTest(trigger=trigger, task=task, internal=internal):
+                sid = 'control-' + trigger + task + str(internal)
+                cfg, roles = self.init_session(sid)
+                teams.update_team_state(sid, last_turn_trigger_kind=trigger, active_internal_worktree_task=task)
+                with patch.dict(os.environ, TOWER_PROPOSAL_REVIEW_ENABLED='1'), \
+                        patch.object(proposal_review, 'resolve_proposal_review_target', return_value={'host': 'codex'}), \
+                        patch.object(proposal_review, 'evaluate_proposal',
+                                     return_value={'status': 'passed', 'verdict': 'PASS'}) as evaluate:
+                    team_orchestrator._run_dynamic_flow(self.board, sid, cfg, roles['3-1'], '只汇报当前状态',
+                        internal_control_turn=internal, worker_executor=lambda *args: (draft, None))
+                self.assertEqual(evaluate.called, expected)
+
+    def test_reject_ledger_and_reply_metadata_store_bounded_reasons(self):
+        cfg, roles = self.init_session()
+        review = {'status': 'rejected', 'verdict': 'REJECT', 'summary': '摘' * 400,
+                  'issues': [{'category': 'unverified_assumption', 'reason': '因' * 250,
+                              'excerpt': '文' * 150}] * 6}
+        seq = teams.append_ledger_entry('lifecycle-review', 'user', '请给出下一步方案')
+        with patch.dict(os.environ, TOWER_PROPOSAL_REVIEW_ENABLED='1'), \
+                patch.object(proposal_review, 'resolve_proposal_review_target', return_value={'host': 'codex'}), \
+                patch.object(proposal_review, 'evaluate_proposal', return_value=review), \
+                patch.object(proposal_review, 'build_proposal_rework_instruction', return_value=''):
+            team_orchestrator._run_dynamic_flow(self.board, 'lifecycle-review', cfg, roles['3-1'],
+                '请给出下一步方案', turn_start_seq=seq, worker_executor=lambda *args: ('拟拆开执行边界。', None))
+        entries = teams.list_ledger_entries('lifecycle-review', after_seq=seq)
+        meta = next(e['meta'] for e in entries if e['meta'].get('kind') == 'proposal_review')
+        self.assertEqual(len(meta['summary']), 300)
+        self.assertEqual(len(meta['issues']), 4)
+        self.assertEqual(len(meta['issues'][0]['reason']), 200)
+        self.assertEqual(len(meta['issues'][0]['excerpt']), 120)
+        reply = next(e['meta']['proposal_review'] for e in entries if e['entry_kind'] == 'role_reply')
+        self.assertEqual(reply, {k: v for k, v in meta.items() if k != 'kind'})
 
 
 class FirstCallLedgerMetricsTests(_IsolatedHealthTestCase):

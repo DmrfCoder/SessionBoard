@@ -408,6 +408,7 @@ def should_trigger_async_code_review(
     has_failure_signal: bool = False,
     sync_review_already_ran: bool = False,
     turn_read_only: bool = False,
+    force_deferred: bool = False,
 ) -> tuple[bool, str]:
     """Decide whether a completed turn warrants a non-blocking background code review."""
     if turn_read_only:
@@ -419,6 +420,8 @@ def should_trigger_async_code_review(
     real_files = real_code_files_for_async_review(changed_files)
     if not real_files:
         return (False, 'no_real_code_changes')
+    if force_deferred:
+        return (True, 'deferred_sync_review')
     if has_sensitive_changes(real_files) or has_high_risk_changed_files(real_files):
         return (True, 'sensitive_path')
     if len(real_files) >= ASYNC_REVIEW_MIN_FILES:

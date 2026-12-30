@@ -124,6 +124,8 @@ def capture_diff_snapshot(
             'changed_lines': 0,
             'diff_text': '',
             'head_sha': '',
+            'raw_diff_chars': 0,
+            'truncated': False,
         }
 
     head_proc = _run_git(cwd, ['rev-parse', '--verify', 'HEAD^{commit}'])
@@ -174,7 +176,9 @@ def capture_diff_snapshot(
                 changed_lines += line_count
 
     diff_text = '\n'.join(chunk.rstrip('\n') for chunk in diff_chunks if chunk).strip()
-    if max_diff_chars > 0 and len(diff_text) > max_diff_chars:
+    raw_diff_chars = len(diff_text)
+    truncated = max_diff_chars > 0 and raw_diff_chars > max_diff_chars
+    if truncated:
         diff_text = _clip_text(diff_text, max_diff_chars)
 
     return {
@@ -182,6 +186,8 @@ def capture_diff_snapshot(
         'changed_lines': changed_lines,
         'diff_text': diff_text,
         'head_sha': head_sha,
+        'raw_diff_chars': raw_diff_chars,
+        'truncated': truncated,
     }
 
 

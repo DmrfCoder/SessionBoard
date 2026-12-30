@@ -1,5 +1,6 @@
 """Unit tests for Slice 3 orchestrator review optimization."""
 import subprocess
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -50,6 +51,7 @@ class _ReviewOptTestCase(unittest.TestCase):
         self.data.mkdir(parents=True)
         self.workspace.mkdir(parents=True)
         self.patches = [
+            patch.dict(os.environ, TOWER_PROPOSAL_REVIEW_ENABLED='0'),
             patch.object(paths, 'DATA_DIR', self.data),
             patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
             patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'),
@@ -237,6 +239,7 @@ class ParallelSliceIsolationAndExactMatchTests(_ReviewOptTestCase):
         root_sid = 'parallel-batch-recheck-root'
         cfg, roles = self._init_tiered_session(root_sid, gate_enabled=True)
         cfg['auto_chain'] = False
+        cfg['sync_auto_review'] = True
         turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '并行审查 backfetch 和 maintainer 并在修复后复审')
         (self.workspace / 'src' / 'backfetch.py').write_text('def fetch_items(limit):\n    return list(range(limit + 1))\n', encoding='utf-8')
         (self.workspace / 'src' / 'maintainer.py').write_text('def maintain():\n    return "ok"\n', encoding='utf-8')
@@ -1401,6 +1404,7 @@ class PlanBOrchestrationFixesTests(_ReviewOptTestCase):
         self._init_git_repo()
         root_sid = 'serial-short-circuit-root'
         cfg, roles = self._init_tiered_session(root_sid, gate_enabled=False)
+        cfg['sync_auto_review'] = True
         turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '串行取证并审查')
 
         calls = []

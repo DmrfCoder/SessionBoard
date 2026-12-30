@@ -178,9 +178,10 @@ class ArchitectureGuards(unittest.TestCase):
         for state in (DeliveryState.PREVIEW_PENDING_REVIEW, DeliveryState.BLOCKED_BY_REVIEW):
             self.assertFalse(can_auto_merge_or_deploy(RunRecord(
                 'run', 'root', status=RunStatus.COMPLETED, delivery_state=state))[0])
-        self.assertEqual(policy.classify_review_tier(['src/auth.py']), 'sync_blocking')
+        self.assertEqual(policy.classify_review_tier(['src/auth.py']), 'async_gated_merge')
         self.assertEqual(policy.classify_review_tier(['src/basic.py'], auto_merge_or_deploy_planned=True),
-                         'sync_blocking')
+                         'async_gated_merge')
+        self.assertEqual(policy.classify_review_tier([], force_sync_blocking=True), 'sync_blocking')
 
     def test_nonteam_tools_are_hidden_and_calls_denied(self):
         for coordinator in (True, False):

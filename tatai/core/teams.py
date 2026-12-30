@@ -83,6 +83,7 @@ VALID_HOSTS = ('codex', 'claude', 'antigravity')
 VALID_HARNESS = ('auto', 'app', 'cli')
 VALID_PERMISSION_MODES = ('read_only', 'standard', 'write')
 VALID_TEAM_MODES = ('dynamic', 'pipeline')
+VALID_STICKY_ROLE_SOURCES = ('user_mention', 'proposal', 'auto_escalation')
 COMPACT_PROMPT_RULES_VERSION = '7'
 COMPACT_VISUAL_RULES_VERSION = '1'
 _COMPACT_SCHEDULE_WATCH_RULE = (
@@ -3777,6 +3778,10 @@ def entry_role_id(config):
     return role_id or coordinator_role_id(config)
 
 
+def normalize_sticky_role_source(value):
+    return value if isinstance(value, str) and value in VALID_STICKY_ROLE_SOURCES else None
+
+
 def sticky_role_id(config, state=None):
     cfg = config or {}
     raw = (state or {}).get('sticky_role_id')
@@ -5411,6 +5416,8 @@ def enable_team_session(
                 'turn_read_only': False,
                 'turn_id': None,
                 'active_role_id': None,
+                'sticky_role_id': None,
+                'sticky_role_source': None,
                 'active_worker_sid': None,
                 'active_roles': [],
                 'active_probe': None,
@@ -5435,6 +5442,7 @@ def enable_team_session(
                 state.pop('single_model_baseline_count', None)
             if sticky_role_id(clean_cfg, state) is None:
                 state['sticky_role_id'] = None
+                state['sticky_role_source'] = None
             state['total_stages'] = len(clean_cfg['roles'])
             snapshot = _session_config_snapshot(conn, clean_cfg)
             with _session_commit(conn, data_dir, root_session_id, session=True, workers=True, ledger='import'):
@@ -5568,6 +5576,7 @@ def update_team_session_config(root_session_id, team_config, data_dir=None):
                         role['prompt'] = old_role['prompt']
             if sticky_id is None:
                 state['sticky_role_id'] = None
+                state['sticky_role_source'] = None
             state['total_stages'] = len(clean_cfg['roles'])
             snapshot = _session_config_snapshot(conn, clean_cfg)
             with _session_commit(conn, data_dir, root_session_id, session=True):
@@ -5594,6 +5603,9 @@ def update_team_state(root_session_id, data_dir=None, *, record_manual_stop=Fals
                 return None
             state = json.loads(row['state_json'])
             state.update(updates)
+            state['sticky_role_source'] = normalize_sticky_role_source(state.get('sticky_role_source'))
+            if state.get('sticky_role_id') is None:
+                state['sticky_role_source'] = None
             if record_manual_stop:
                 seq = conn.execute(
                     'SELECT MAX(seq) FROM team_ledger WHERE root_session_id=?', (root_session_id,),
@@ -5862,7 +5874,7 @@ def disable_team_session(root_session_id, *, baseline_count=None, data_dir=None)
                 active_worker_baseline=0, active_task_brief=None, active_role_name=None,
                 active_role_host=None, turn_id=None, turn_read_only=False, workflow_actor_sid=None,
                 phase_label=None, active_probe=None, final_gate_state=None, hold_coordinator_draft=False, last_error=None,
-                inflight_checkpoint=None, restart_recovery_attempts=[], sticky_role_id=None,
+                inflight_checkpoint=None, restart_recovery_attempts=[], sticky_role_id=None, sticky_role_source=None,
                 single_model_role_id=coordinator_role_id(config),
             )
             if baseline_count is not None:
@@ -7453,6 +7465,8 @@ def parse_delegations_with_diagnostics(
                 **({'escalate': True} if attrs.get('escalate', '').strip().lower() in {'1', 'true', 'yes'} else {}),
                 **({'session_mode': session_mode} if session_mode else {}),
                 **({'depends_on': depends_on} if depends_on else {}),
+                **({'force_sync_review': True}
+                   if attrs.get('sync_review', '').strip().lower() in {'1', 'true', 'yes'} else {}),
             }
             raw_confirm = attrs.get('confirm_design', '').strip().lower()
             if raw_confirm in {'1', 'true', 'yes'}:

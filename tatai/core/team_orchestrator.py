@@ -8099,12 +8099,13 @@ def _coordinator_closing_is_all_green(receipts, roles, written_files, *, disqual
             or _receipts_have_clean_independent_review(receipts, roles, cwd=cwd))
 
 
-def _prune_discarded_dag_dispatch(run_id, dag_nodes, delegations):
+def _prune_discarded_dag_dispatch(run_id, dag_nodes, delegations, *, discarded_node_ids=()):
     """Settle dropped ready orders without discarding legitimate waiting dependencies."""
     retained_ids = {item[0].get('_orch_node_id') for item in delegations}
     discarded_ids = {entry['node_id'] for entry in dag_nodes
                      if entry.get('ready', not entry.get('depends_on'))
                      and entry['node_id'] not in retained_ids}
+    discarded_ids.update(discarded_node_ids)
     for _ in dag_nodes:
         descendants = {entry['node_id'] for entry in dag_nodes
                        if discarded_ids.intersection(entry.get('depends_on') or ())}
@@ -8112,7 +8113,10 @@ def _prune_discarded_dag_dispatch(run_id, dag_nodes, delegations):
             break
         discarded_ids.update(descendants)
     if discarded_ids:
-        runtime_bridge.cancel_dispatch_nodes(run_id, list(discarded_ids), reason='dispatch_discarded')
+        # Explicitly discarded review orders have already been settled with their precise reason.
+        unsettled_ids = discarded_ids - set(discarded_node_ids)
+        if unsettled_ids:
+            runtime_bridge.cancel_dispatch_nodes(run_id, list(unsettled_ids), reason='dispatch_discarded')
         dag_nodes = [entry for entry in dag_nodes if entry['node_id'] not in discarded_ids]
         delegations = [item for item in delegations if item[0].get('_orch_node_id') not in discarded_ids]
     return dag_nodes, delegations
@@ -9844,6 +9848,9 @@ def _record_harness_pause_checkpoint(
     design_gate_reason='',
     turn_accumulated_metrics=None,
     preserve_in_turn_session=False,
+    deferred_to_async_review=False,
+    sync_review_deflect_count=0,
+    deferred_review_files=(),
 ):
     """Record an unavailable channel and transition the team to a resumable checkpoint."""
     paused_at = time.time()
@@ -9914,6 +9921,9 @@ def _record_harness_pause_checkpoint(
         **({'dynamic_review_history': {k: dict(v) for k, v in dynamic_review_history.items()}}
            if dynamic_review_history else {}),
         **({'turn_start_head': turn_start_head} if turn_start_head else {}),
+        'deferred_to_async_review': bool(deferred_to_async_review),
+        'sync_review_deflect_count': _safe_nonneg_int(sync_review_deflect_count),
+        'deferred_review_files': list(deferred_review_files),
         **({'turn_commitment': turn_commitment} if turn_commitment else {}),
         **({'design_confirmation_required': True} if design_confirmation_required else {}),
         **({'design_confirmed': True} if design_confirmed else {}),
@@ -10182,7 +10192,7 @@ def dismiss_design_checkpoint(board, root_sid, checkpoint_id=None):
         coord_rid = cp.get('design_coordinator_role_id') or cp.get('dynamic_coordinator_role_id')
         cfg = info['config']
         proposal_owner = (
-            {'sticky_role_id': coord_rid}
+            _automatic_sticky_updates(state, coord_rid, 'proposal')
             if cfg.get('mode') != 'pipeline' and not cp.get('workflow_turn_id')
             and coord_rid != teams.entry_role_id(cfg)
             and any(r['id'] == coord_rid and r.get('enabled', True) for r in teams.delegatable_roles(cfg))
@@ -12109,6 +12119,7 @@ def _normalize_routing_meta(raw):
         **({'auto_sharded_review': True} if raw.get('auto_sharded_review') is True else {}),
         **({'auto_review_shards': auto_shards} if auto_shards > 0 else {}),
         **({'auto_chained_from': auto_chained_from} if auto_chained_from else {}),
+        **({'force_sync_review': True} if raw.get('force_sync_review') is True else {}),
     }
 
 
@@ -13617,6 +13628,8 @@ def _maybe_schedule_async_code_review(
     user_goal,
     turn_read_only=False,
     prev_sig=None,
+    force_deferred=False,
+    deferred_review_files=(),
 ):
     """Fire-and-forget heterogeneous diff review for large tested code changes (never blocks closing)."""
     if (closing_result or {}).get('reply_meta', {}).get('review_gate_waived_by_user'):
@@ -13634,6 +13647,8 @@ def _maybe_schedule_async_code_review(
         receipt_entries = _turn_receipt_entries(root_sid, turn_start_seq, current_role['id'])
         closing_files = _step_changed_files(closing_result, cwd=cwd)
         changed_files = list(closing_files)
+        if force_deferred:
+            changed_files.extend(deferred_review_files)
         for entry in receipt_entries:
             changed_files.extend(_step_changed_files(entry.get('meta') or {}, cwd=cwd))
         attributed_changed_files = list(dict.fromkeys(changed_files))
@@ -13667,7 +13682,7 @@ def _maybe_schedule_async_code_review(
             changed_files=real_files,
             after_seq=latest_code_write_seq,
         )
-        if not tests_passed and not has_failure_signal and closing_real:
+        if not tests_passed and not has_failure_signal and (closing_real or (force_deferred and real_files)):
             cleaned_closing = _BENIGN_FAILURE_PHRASE_RE.sub(' ', str((closing_result or {}).get('clean_reply') or ''))
             tests_passed = bool(_PASSING_VERIFICATION_RE.search(cleaned_closing))
         sync_review_already_ran = _receipts_have_clean_independent_review(receipt_entries, roles_by_id, cwd=cwd)
@@ -13683,6 +13698,7 @@ def _maybe_schedule_async_code_review(
             has_failure_signal=has_failure_signal,
             sync_review_already_ran=sync_review_already_ran,
             turn_read_only=turn_read_only,
+            force_deferred=force_deferred,
         )
         state = (teams.get_team_session(root_sid) or {}).get('state') or {}
         if state.get('orchestration_lifecycle') and tests_passed and not sync_review_already_ran:
@@ -13804,6 +13820,67 @@ def _merge_coordinator_metrics(result, accumulated):
     result['reply_meta'] = meta
 
 
+def _automatic_sticky_updates(state, role_id, source):
+    if state.get('sticky_role_source') == 'user_mention':
+        return {}
+    return {'sticky_role_id': role_id, 'sticky_role_source': source}
+
+
+def _release_completed_sticky_role(cfg, state, *, outcome, waiting_for_deploy=False,
+                                   is_worktree_conflict=False, internal_repair=False):
+    sticky_id = state.get('sticky_role_id')
+    source = state.get('sticky_role_source')
+    if (cfg.get('mode') != 'pipeline' and outcome == 'completed' and not waiting_for_deploy
+            and not is_worktree_conflict and not internal_repair and not state.get('last_turn_was_proposal')
+            and sticky_id and (source in {'auto_escalation', 'proposal'}
+                               or (source is None and sticky_id == teams.coordinator_role_id(cfg)))):
+        return {'sticky_role_id': None, 'sticky_role_source': None}
+    return {}
+
+
+def _deflect_unsolicited_sync_reviews(root_sid, delegations, *, changed_files, cwd,
+                                     turn_start_head, orch_run_id=None, deferred_review_files=None,
+                                     cancel_node=True):
+    """Defer only reliably captured production diffs; preserve synchronous safety fallbacks."""
+    from tatai.core import async_code_review
+    kept, notices = [], []
+    deferred = False
+    for item in delegations:
+        routing = item[7] or {}
+        if (routing.get('action_mode') != 'review' or routing.get('auto_chained_from')
+                or routing.get('force_sync_review')):
+            kept.append(item)
+            continue
+        parallel = item[6] or {}
+        scope = parallel.get('scope') or parallel.get('scope_paths') or []
+        candidate_files = teams.canonicalize_workspace_paths(
+            [*changed_files, *scope], cwd=cwd, preserve_deletion_suffix=True)
+        real_files = team_policy.real_code_files_for_async_review(candidate_files)
+        if real_files:
+            try:
+                snapshot = async_code_review.capture_diff_snapshot(
+                    cwd, changed_files=candidate_files, turn_start_head=turn_start_head)
+            except Exception:
+                snapshot = {}
+            if snapshot.get('truncated') or not snapshot.get('diff_text'):
+                kept.append(item)
+                continue
+            deferred = True
+            if deferred_review_files is not None:
+                deferred_review_files.update(real_files)
+            reason = 'deferred_to_async_review'
+            meta = {'kind': 'sync_review_deferred', 'real_files': real_files[:20]}
+        else:
+            reason = 'unsolicited_sync_review_skipped'
+            meta = {'kind': 'sync_review_skipped', 'reason': 'no_real_code_changes'}
+        if cancel_node and item[0].get('_orch_node_id'):
+            runtime_bridge.cancel_dispatch_nodes(orch_run_id, [item[0]['_orch_node_id']], reason=reason)
+        notices.append('非受邀同步审查已跳过，真实代码改动交由结单后的单次整包后台异构审查；'
+                       '合回与部署门禁仍等待后台通过。请直接完成定向验证与收口。')
+        teams.append_ledger_entry(root_sid, 'system', notices[-1], meta=meta)
+    return kept, deferred, list(dict.fromkeys(notices))
+
+
 def _run_dynamic_flow(
     board,
     root_sid,
@@ -13825,6 +13902,7 @@ def _run_dynamic_flow(
     direct_mention=False,
     design_gate_state=None,
     preserve_sticky_role=False,
+    internal_control_turn=False,
 ):
     stop_event = stop_event if stop_event is not None else threading.Event()
     ctx = _active_run(root_sid) or _TeamRunContext(stop_event, 'dynamic')
@@ -13889,6 +13967,15 @@ def _run_dynamic_flow(
     stage_token_limit = team_cfg.get('stage_budget_uncached_tokens', STAGE_SOFT_GATE_UNCACHED_TOKENS)
     stage_window_started_at = -math.inf
     initial_state = (teams.get_team_session(root_sid) or {}).get('state') or {}
+    turn_trigger_kind = str(initial_state.get('last_turn_trigger_kind') or 'human')
+    worktree_task = str(initial_state.get('active_internal_worktree_task') or '')
+    is_internal_control_turn = bool(internal_control_turn or worktree_task in {
+        'post_deploy_report', 'post_deploy_continue', 'resolve_conflict',
+    } or turn_trigger_kind in {'gate_rework', 'async_review_fix'})
+    deferred_to_async_review = bool((frame or {}).get('deferred_to_async_review'))
+    deferred_review_files = set((frame or {}).get('deferred_review_files') or ())
+    sync_review_deflect_count = _safe_nonneg_int((frame or {}).get('sync_review_deflect_count'))
+    explicit_review_requested = team_policy.user_explicitly_requested_code_review(turn_user_text or '')
     if turn_started_at is None:
         turn_started_at = _resolve_turn_started_at(root_sid, turn_start_seq, []) or time.time()
     async_handoff_rejects = 0
@@ -14142,6 +14229,9 @@ def _run_dynamic_flow(
             'stage_budget_bypassed': stage_budget_bypassed,
             'dynamic_review_history': {k: dict(v) for k, v in review_history.items()},
             'turn_start_head': turn_start_head,
+            'deferred_to_async_review': deferred_to_async_review,
+            'sync_review_deflect_count': sync_review_deflect_count,
+            'deferred_review_files': sorted(deferred_review_files),
             'turn_commitment': turn_commitment,
             'design_confirmation_required': design_confirmation_required,
             'design_confirmed': design_confirmed,
@@ -14166,10 +14256,10 @@ def _run_dynamic_flow(
                 ]
                 turn_written_files.update(_normalize_review_rel_paths(clean_paths, cwd=gate_cwd))
 
-    def track_step_writer(role, result):
+    def track_step_writer(role, result, *, cwd=None):
         meta = result['reply_meta']
         track_writer(
-            role['id'], meta['permission_mode'], _step_changed_files(result, scoped=True, cwd=gate_cwd),
+            role['id'], meta['permission_mode'], _step_changed_files(result, scoped=True, cwd=cwd or gate_cwd),
             meta.get('tracked_doc_fetch_paths') or (),
         )
 
@@ -14239,6 +14329,7 @@ def _run_dynamic_flow(
             design_confirm_requested=bool(result.get('design_confirm_requested')),
             has_spec=bool(result.get('spec_text')), review_cfg=proposal_review_cfg,
             round_number=proposal_review_rejects + 1,
+            turn_trigger_kind=turn_trigger_kind, is_internal_control_turn=is_internal_control_turn,
         )
         # Only candidate proposals need an additional Git read.
         if not should_review or (turn_start_head and _git_head_sha(gate_cwd) != turn_start_head):
@@ -15196,6 +15287,14 @@ def _run_dynamic_flow(
                     } | {
                         'trigger_reason': trigger, 'rework_triggered': bool(rework), 'round': proposal_review_rejects + 1,
                     }
+                    if review['verdict'] == 'REJECT':
+                        review_meta.update(
+                            summary=str(review.get('summary') or '')[:300],
+                            issues=[{'category': item.get('category'),
+                                     'reason': str(item.get('reason') or '')[:200],
+                                     'excerpt': str(item.get('excerpt') or '')[:120]}
+                                    for item in (review.get('issues') or [])[:4] if isinstance(item, dict)],
+                        )
                     res['reply_meta']['proposal_review'] = review_meta
                     if rework:
                         proposal_review_rejects += 1
@@ -15232,7 +15331,8 @@ def _run_dynamic_flow(
                         root_sid,
                         last_turn_was_proposal=True,
                         last_design_coordinator_role_id=current_role['id'],
-                        **({'sticky_role_id': current_role['id']}
+                        **(_automatic_sticky_updates(
+                            (teams.get_team_session(root_sid) or {}).get('state') or {}, current_role['id'], 'proposal')
                            if current_role['id'] != entry_id and not teams.is_manual_only_role(current_role)
                            and team_cfg.get('mode') != 'pipeline'
                            and not (coordinated_workflow or preserve_sticky_role) else {}),
@@ -15302,6 +15402,8 @@ def _run_dynamic_flow(
                     user_goal=user_goal or turn_user_text,
                     turn_read_only=bool(initial_state.get('turn_read_only')),
                     prev_sig=async_review_launched_sig,
+                    force_deferred=deferred_to_async_review,
+                    deferred_review_files=sorted(deferred_review_files),
                 )
                 runtime_bridge.settle_review_schedule(root_sid, res)
                 delivery_allowed, delivery_reason = runtime_bridge.closing_delivery_gate(res)
@@ -15352,6 +15454,26 @@ def _run_dynamic_flow(
                         board, root_sid, current_role, res, gate_meta=audit,
                         clear_active_worker=True, allow_mermaid=allow_mermaid,
                     )
+                    raw_draft = res.get('raw_reply') or res.get('clean_reply') or ''
+                    no_proposal, _ = teams.extract_and_strip_no_proposal(raw_draft)
+                    is_proposal_outcome = bool(
+                        architect_active and not turn_written_files and not has_delivery_tag
+                        and not is_internal_control_turn and (
+                            res.get('spec_text') or res.get('design_confirm_requested')
+                            or trigger == 'structured_proposal'
+                            or (not no_proposal and teams.is_planning_or_discussion_prompt(proposal_user_text))
+                        )
+                    )
+                    if is_proposal_outcome:
+                        teams.update_team_state(
+                            root_sid, last_turn_was_proposal=True,
+                            last_design_coordinator_role_id=current_role['id'],
+                            **(_automatic_sticky_updates(
+                                (teams.get_team_session(root_sid) or {}).get('state') or {},
+                                current_role['id'], 'proposal')
+                               if current_role['id'] != entry_id and team_cfg.get('mode') != 'pipeline'
+                               and not (coordinated_workflow or preserve_sticky_role) else {}),
+                        )
                     return 'completed'
                 if answers_progress_query:
                     publish_mid_turn_progress(current_role, res)
@@ -15440,7 +15562,8 @@ def _run_dynamic_flow(
                 if (not (coordinated_workflow or preserve_sticky_role)
                         and team_cfg.get('mode') != 'pipeline' and target['id'] != entry_id
                         and not teams.is_manual_only_role(target)):
-                    teams.update_team_state(root_sid, sticky_role_id=target['id'])
+                    teams.update_team_state(root_sid, **_automatic_sticky_updates(
+                        (teams.get_team_session(root_sid) or {}).get('state') or {}, target['id'], 'auto_escalation'))
                 escalation_prompt = (
                     f"一线角色 @{current_role['mention']} 已将本轮升级给你。请接管本轮统筹、执行和验收直至交付。\n"
                     f"升级原因与摸底交接：\n{brief}\n"
@@ -15542,6 +15665,63 @@ def _run_dynamic_flow(
             resumed_first_override = None
             res_changed_files = res['changed_files']
 
+        if (not resumed_batch and not explicit_review_requested and team_cfg.get('sync_auto_review') is not True):
+            before_deflection = list(delegations)
+            dag_nodes = list(res.get('dag_nodes') or ()) if isinstance(res, dict) else []
+            # Dependency reviews must see the upstream write, and must settle without canceling descendants.
+            dag_deps = {node['node_id']: node.get('depends_on') or () for node in dag_nodes}
+            referenced = {dep for deps in dag_deps.values() for dep in deps}
+            for item in delegations:
+                referenced.update((item[6] or {}).get('depends_on') or ())
+                referenced.update((item[7] or {}).get('depends_on') or ())
+            wave_items, protected_items = [], []
+            for idx, item in enumerate(delegations):
+                node_id = item[0].get('_orch_node_id')
+                label = (item[6] or {}).get('slice') or str(idx)
+                has_deps = bool(dag_deps.get(node_id) or (item[6] or {}).get('depends_on')
+                                or (item[7] or {}).get('depends_on'))
+                if has_deps or node_id in referenced or label in referenced:
+                    protected_items.append(item)
+                else:
+                    wave_items.append(item)
+            kept_items, wave_deferred, deflect_notices = _deflect_unsolicited_sync_reviews(
+                root_sid, wave_items, changed_files=[*turn_written_files, *res_changed_files],
+                cwd=gate_cwd, turn_start_head=turn_start_head,
+                orch_run_id=res.get('orchestration_run_id') if isinstance(res, dict) else None,
+                deferred_review_files=deferred_review_files,
+            )
+            kept_items.extend(protected_items)
+            kept_ids = {id(item) for item in kept_items}
+            kept_node_ids = {item[0].get('_orch_node_id') for item in kept_items}
+            delegations = [item for item in delegations if id(item) in kept_ids]
+            deferred_to_async_review = deferred_to_async_review or wave_deferred
+            if deflect_notices:
+                board.bump_event_seq()
+                if dag_nodes:
+                    res['dag_nodes'], delegations = _prune_discarded_dag_dispatch(
+                        res.get('orchestration_run_id'), dag_nodes, delegations,
+                        discarded_node_ids=[node['node_id'] for node in dag_nodes
+                                            if node.get('ready', not node.get('depends_on'))
+                                            and id(node['delegation']) not in kept_ids
+                                            and node['node_id'] not in kept_node_ids])
+                feedback_blocks.extend(deflect_notices)
+                if before_deflection and not delegations:
+                    if sync_review_deflect_count >= 2:
+                        checkpoint = dict(checkpoint_progress(), kind='sync_review_deflection_fuse',
+                            checkpoint_id=uuid.uuid4().hex[:12],
+                            reason='主控重复派发非受邀同步审查，已停止空转；请完成定向验证后收口。',
+                            dynamic_resume_role_id=current_role['id'],
+                            pending_instruction='\n\n'.join(feedback_blocks),
+                            user_goal=user_goal)
+                        return _record_dynamic_pause_checkpoint(
+                            board, root_sid, checkpoint, role_id=current_role['id'],
+                            ledger_text=checkpoint['reason'])
+                    sync_review_deflect_count += 1
+                    pending_coordinator_summary = True
+                    current_prompt = '\n\n'.join(feedback_blocks)
+                    save_coordinator_checkpoint(current_prompt, closing=True)
+                    continue
+
         routing_items = [*delegations, *[
             entry['delegation'] for entry in res.get('dag_nodes', ())
         ]] if isinstance(res, dict) and res.get('has_dependencies') else delegations
@@ -15614,10 +15794,6 @@ def _run_dynamic_flow(
             last_wave_steps = []
             receipt_entries = _turn_receipt_entries(root_sid, turn_start_seq, current_role['id'])
             already_reviewed_clean = _receipts_have_clean_independent_review(receipt_entries, roles_by_id, cwd=gate_cwd)
-            explicit_review_fn = getattr(team_policy, 'user_explicitly_requested_code_review', None)
-            explicit_review_requested = bool(
-                callable(explicit_review_fn) and explicit_review_fn(turn_user_text or '')
-            )
             wave_payload = _build_auto_chain_wave_payload(completed_wave)
             for step in wave_payload:
                 step['changed_files'] = teams.canonicalize_workspace_paths(
@@ -15626,17 +15802,7 @@ def _run_dynamic_flow(
                 step['scope_paths'] = _normalize_review_rel_paths(
                     step['scope_paths'], cwd=gate_cwd, keep_full_scope=True,
                 )
-            wave_files = teams.canonicalize_workspace_paths([*turn_written_files,
-                *(path for step in wave_payload for path in (step['changed_files'] or step['scope_paths']))],
-                cwd=gate_cwd, preserve_deletion_suffix=True)
-            production_files = [path for path in wave_files if not _is_low_risk_asset_path(path)]
-            immediate_review = bool(
-                explicit_review_requested or len(production_files) >= 5
-                or final_gate.has_high_risk_changed_files(wave_files)
-                or final_gate.has_sensitive_changes(wave_files)
-            )
-            if immediate_review:
-                explicit_review_requested = True
+            sync_review_allowed = explicit_review_requested or team_cfg.get('sync_auto_review') is True
             chain_kwargs = {
                 'wave_steps': wave_payload,
                 'team_cfg': team_cfg,
@@ -15649,13 +15815,13 @@ def _run_dynamic_flow(
                 'has_unanswered_followups': bool(unanswered_followups),
                 'budget_exhausted': (budget_hops >= hop_budget),
                 'stage_budget_reached': _stage_budget_reached(),
-                'gate_enabled': gate_enabled or immediate_review,
+                'gate_enabled': gate_enabled or sync_review_allowed,
                 'already_reviewed_clean': already_reviewed_clean,
             }
             if _accepts_kwarg(team_policy.decide_auto_chain_next, 'explicit_code_review_requested'):
-                chain_kwargs['explicit_code_review_requested'] = explicit_review_requested
+                chain_kwargs['explicit_code_review_requested'] = sync_review_allowed
             if _accepts_kwarg(team_policy.decide_auto_chain_next, 'defer_intermediate_sync_review'):
-                chain_kwargs['defer_intermediate_sync_review'] = not immediate_review
+                chain_kwargs['defer_intermediate_sync_review'] = not sync_review_allowed
             # Failed verification must never spend a cold review before the coding wave is fixed.
             if any(step['has_failure_signal'] for step in wave_payload
                    if step['action_mode'] == 'code' and not step['review_gate']):
@@ -15663,6 +15829,8 @@ def _run_dynamic_flow(
             next_chain = team_policy.decide_auto_chain_next(**chain_kwargs)
             if (next_chain is None or not roles_by_id.get(next_chain['target_role_id'])
                     or teams.is_manual_only_role(roles_by_id[next_chain['target_role_id']])):
+                return
+            if next_chain['action'] == 'auto_review' and not sync_review_allowed:
                 return
             synth_item = (
                 roles_by_id[next_chain['target_role_id']],
@@ -15826,13 +15994,15 @@ def _run_dynamic_flow(
                 pending_specs = [s for s in pending_specs if s not in ready_specs]
             dag_sub_results = {}
             dag_canceled = set()
+            dag_deflected = set()
             dag_running = set()
             dag_observed_groups = set()
             dag_review_contexts = {}
 
             def _observe_dag_groups():
                 for deps, group in dep_groups.items():
-                    if deps in dag_observed_groups or not set(group) <= (dag_sub_results.keys() | dag_canceled):
+                    if deps in dag_observed_groups or not set(group) <= (
+                            dag_sub_results.keys() | dag_canceled | dag_deflected):
                         continue
                     dag_observed_groups.add(deps)
                     completed = [(*dag_sub_results[nid][:3], dag_sub_results[nid][4], dag_review_contexts[nid])
@@ -15850,7 +16020,8 @@ def _run_dynamic_flow(
 
             def _checkpoint_dag():
                 unfinished = [s['node_id'] for s in ordered_specs
-                    if s['node_id'] not in dag_sub_results and s['node_id'] not in dag_canceled]
+                    if s['node_id'] not in dag_sub_results and s['node_id'] not in dag_canceled
+                    and s['node_id'] not in dag_deflected]
                 if not unfinished:
                     _save_inflight_checkpoint(root_sid, {
                         'dynamic_remaining_delegations': [], **checkpoint_progress(),
@@ -15904,6 +16075,7 @@ def _run_dynamic_flow(
                 return None
 
             def _run_dag_node(node, *, cwd=None):
+                nonlocal deferred_to_async_review
                 tid, d_item = dag_item_map[node.node_id]
                 d_target, d_brief, d_fallback, d_effort, d_fresh, d_verify, d_pmeta, d_rmeta = d_item
                 d_pmeta = _normalize_parallel_meta(d_pmeta)
@@ -15917,6 +16089,25 @@ def _run_dynamic_flow(
                 if blocked_result is not None:
                     return blocked_result
                 with state_lock:
+                    if (not explicit_review_requested and team_cfg.get('sync_auto_review') is not True
+                            and d_rmeta.get('action_mode') == 'review'
+                            and not d_rmeta.get('force_sync_review') and not d_rmeta.get('auto_chained_from')):
+                        kept, wave_deferred, deflect_notices = _deflect_unsolicited_sync_reviews(
+                            root_sid, [d_item], changed_files=[*turn_written_files, *res_changed_files],
+                            cwd=cwd or gate_cwd, turn_start_head=turn_start_head, orch_run_id=None,
+                            deferred_review_files=deferred_review_files, cancel_node=False,
+                        )
+                        if not kept:
+                            deferred_to_async_review = deferred_to_async_review or wave_deferred
+                            feedback_blocks.extend(n for n in deflect_notices if n not in feedback_blocks)
+                            board.bump_event_seq()
+                            dag_deflected.add(node.node_id)
+                            _observe_dag_groups()
+                            _checkpoint_dag()
+                            return {'status': 'completed',
+                                    'summary': deflect_notices[0] if deflect_notices else '非受邀同步审查已转轨',
+                                    'verdict': '', 'outputs': {'deferred_to_async_review': bool(wave_deferred),
+                                                              'deflected_sync_review': True}}
                     step_role, step_options = _prepare_dynamic_step_role(board, step_role, d_effort, worker_executor)
                     rev_ctx = _prepare_review_step_context(
                         board, root_sid, cwd or gate_cwd, turn_start_seq, step_role, step_options,
@@ -15977,6 +16168,7 @@ def _run_dynamic_flow(
                 st = sub_meta.get('step_status') or ('failed' if sub_meta.get('worker_error') else 'ok')
                 with state_lock:
                     _commit_role_reply(board, root_sid, step_role, sub_res)
+                    track_step_writer(step_role, sub_res, cwd=cwd or gate_cwd)
                     _accumulate_stage_usage([sub_res], stage_t0)
                     _record_review_history_entry(review_history, rev_ctx['rkey'], sub_res, step_role,
                         warm_reuse=rev_ctx['warm_reuse'], scope_paths=d_pmeta.get('scope') or [],
@@ -17637,11 +17829,12 @@ def start_team_turn(
                 and dynamic_entry[0] == teams.coordinator_role_id(initial_cfg)
                 and not is_internal_turn and not req_id.startswith('workflow_')
                 and not mentioned and not state.get('sticky_role_id')):
-            state_updates['sticky_role_id'] = dynamic_entry[0]
+            state_updates.update(_automatic_sticky_updates(state, dynamic_entry[0], 'auto_escalation'))
         if (explicit_mentioned_role is not None and not teams.is_manual_only_role(explicit_mentioned_role)
                 and team_cfg.get('mode') != 'pipeline'):
             role_id = explicit_mentioned_role['id']
             state_updates['sticky_role_id'] = None if role_id == teams.entry_role_id(team_cfg) else role_id
+            state_updates['sticky_role_source'] = None if role_id == teams.entry_role_id(team_cfg) else 'user_mention'
         state_updates['post_stop_turn'] = 'followup' if post_stop_human_turn else None
         if not resume_checkpoint:
             state_updates['continuing_pending_plan'] = False
@@ -17669,7 +17862,7 @@ def start_team_turn(
                     and not state.get('sticky_role_id') and state.get('last_turn_was_proposal')):
                 proposal_role = teams.resolve_default_role_id(team_cfg, state)
                 if proposal_role != teams.entry_role_id(team_cfg):
-                    state_updates['sticky_role_id'] = proposal_role
+                    state_updates.update(_automatic_sticky_updates(state, proposal_role, 'proposal'))
             state_updates['last_turn_was_proposal'] = False
             state_updates['last_design_coordinator_role_id'] = None
         with board.lock:
@@ -17947,6 +18140,9 @@ def start_team_turn(
                     'review_history': dict(cp.get('dynamic_review_history') or {}),
                     'proposal_review_rejects': _safe_nonneg_int(cp.get('proposal_review_rejects')),
                     'turn_start_head': cp.get('turn_start_head') or '',
+                    'deferred_to_async_review': cp.get('deferred_to_async_review') is True,
+                    'sync_review_deflect_count': _safe_nonneg_int(cp.get('sync_review_deflect_count')),
+                    'deferred_review_files': list(cp.get('deferred_review_files') or ()),
                     **fresh_design_state,
                 }
                 if design_reply_intent == 'approve_with_revision':
@@ -17982,6 +18178,9 @@ def start_team_turn(
                     image_paths=image_paths,
                     stop_event=stop_event,
                     worker_executor=worker_executor,
+                    internal_control_turn=bool(worktree_task in {'post_deploy_report', 'post_deploy_continue', 'resolve_conflict'}
+                                               or is_post_deploy_report or is_worktree_conflict
+                                               or internal_repair or is_periodic_check),
                 )
             elif (not resume_checkpoint and design_reply_intent != 'approve' and not coordinated_workflow
                   and (mentioned_role is not None or retry_architect)):
@@ -18018,6 +18217,9 @@ def start_team_turn(
                     direct_mention=bool(allow_user_mention and mentioned_role and not (retry_architect or require_controller)),
                     design_gate_state=fresh_design_state,
                     preserve_sticky_role=is_human_retry,
+                    internal_control_turn=bool(worktree_task in {'post_deploy_report', 'post_deploy_continue', 'resolve_conflict'}
+                                               or is_post_deploy_report or is_worktree_conflict
+                                               or internal_repair or is_periodic_check),
                 )
             elif resume_checkpoint or design_reply_intent == 'approve':
                 cp = checkpoint
@@ -18102,6 +18304,9 @@ def start_team_turn(
                         'stage_budget_bypassed': cp.get('stage_budget_bypassed') is True,
                         'review_history': dict(cp.get('dynamic_review_history') or {}),
                         'turn_start_head': cp.get('turn_start_head') or '',
+                        'deferred_to_async_review': cp.get('deferred_to_async_review') is True,
+                        'sync_review_deflect_count': _safe_nonneg_int(cp.get('sync_review_deflect_count')),
+                        'deferred_review_files': list(cp.get('deferred_review_files') or ()),
                         **fresh_design_state,
                     }
                     if coord_id:
@@ -18161,6 +18366,9 @@ def start_team_turn(
                         image_paths=image_paths,
                         stop_event=stop_event,
                         worker_executor=worker_executor,
+                        internal_control_turn=bool(worktree_task in {'post_deploy_report', 'post_deploy_continue', 'resolve_conflict'}
+                                                   or is_post_deploy_report or is_worktree_conflict
+                                                   or internal_repair or is_periodic_check),
                     )
                 else:
                     next_idx = int(cp.get('next_stage_index', 0))
@@ -18348,6 +18556,9 @@ def start_team_turn(
                                             and not (coordinated_workflow or require_controller)),
                         design_gate_state=fresh_design_state,
                         preserve_sticky_role=is_internal_turn,
+                        internal_control_turn=bool(worktree_task in {'post_deploy_report', 'post_deploy_continue', 'resolve_conflict'}
+                                                   or is_post_deploy_report or is_worktree_conflict
+                                                   or internal_repair or is_periodic_check),
                     )
             if outcome == 'completed' and not stop_event.is_set():
                 _notify_completed_turn_archive(
@@ -18504,6 +18715,10 @@ def start_team_turn(
                         next_checkpoint['workflow_actor_sid'] = state_updates['workflow_actor_sid']
                     updates['checkpoint'] = next_checkpoint
                 updates['inflight_checkpoint'] = None
+                current_settled_state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
+                updates.update(_release_completed_sticky_role(
+                    cfg, current_settled_state, outcome=outcome, waiting_for_deploy=waiting_for_deploy,
+                    is_worktree_conflict=is_worktree_conflict, internal_repair=internal_repair))
                 if is_worktree_conflict:
                     updates['final_gate_state'] = state.get('final_gate_state')
                 if outcome in {'completed', 'awaiting_async', 'stopped'}:

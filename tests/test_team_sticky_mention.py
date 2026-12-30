@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from tatai import paths
-from tatai.core import team_orchestrator as orchestrator, teams
+from tatai.core import team_orchestrator as orchestrator, teams, proposal_review, worktree_integrator
 from tatai.core.prompts import quoted_followup
 from tatai.core.schedule_engine import ScheduleEngine
 from tatai.web.handlers import worktree
@@ -29,10 +29,12 @@ class TeamTurnSandbox:
         patches = ExitStack()
         self.addCleanup(patches.close)
         patches.enter_context(patch.object(paths, 'DATA_DIR', Path(temp.name) / 'data'))
+        patches.enter_context(patch.dict('os.environ', TOWER_PROPOSAL_REVIEW_ENABLED='0'))
         self.addCleanup(teams._invalidate_cache)
         patches.enter_context(patch.object(orchestrator, '_dispatch_next_team_followup'))
         patches.enter_context(patch.object(orchestrator, 'persist_observed'))
         patches.enter_context(patch.object(worktree, 'dispatch_ready_worktree_auto_merges'))
+        patches.enter_context(patch.object(worktree_integrator, 'flush_pending_post_deploy_continuations'))
         preset = teams.tiered_dev_preset()
         roles = {role['id']: role for role in preset['roles']}
         self.cfg = dict(
@@ -95,6 +97,112 @@ class TeamTurnSandbox:
 
 
 class TeamStickyMentionTests(TeamTurnSandbox, unittest.TestCase):
+    def test_enabled_default_review_does_not_pin_clean_nonproposal_turns(self):
+        for source in (None, 'auto_escalation'):
+            for prompt in ('完成本轮收口', '现在状态如何', '按照这个方案落地'):
+                with self.subTest(source=source, prompt=prompt):
+                    teams.update_team_state(self.sid, sticky_role_id='3-1', sticky_role_source=source,
+                                            last_turn_was_proposal=False)
+                    with patch.dict('os.environ', TOWER_PROPOSAL_REVIEW_ENABLED='1'), \
+                            patch.object(proposal_review, 'resolve_proposal_review_target', return_value={'host': 'codex'}), \
+                            patch.object(proposal_review, 'evaluate_proposal',
+                                         return_value={'status': 'passed', 'verdict': 'PASS'}) as evaluate:
+                        replies = self.run_turn(prompt, ['3-1'], initial_role='3-1',
+                                                executor=lambda *args: ('本轮核查完成，结果已确认。', None))
+                    evaluate.assert_called_once()
+                    self.assertEqual(replies[-1]['meta']['proposal_review']['trigger_reason'], 'default_proposal_review')
+                    self.assertFalse(self.state().get('last_turn_was_proposal'))
+                    self.assertIsNone(self.state().get('sticky_role_source'))
+                    self.check_public_default('2-2')
+
+    def test_explicit_no_proposal_declaration_prevents_planning_prompt_stickiness(self):
+        teams.update_team_state(self.sid, sticky_role_id='3-1', sticky_role_source='auto_escalation')
+        with patch.dict('os.environ', TOWER_PROPOSAL_REVIEW_ENABLED='1'), \
+                patch.object(proposal_review, 'resolve_proposal_review_target', return_value={'host': 'codex'}), \
+                patch.object(proposal_review, 'evaluate_proposal') as evaluate:
+            self.run_turn('梳理下一步方案', ['3-1'], initial_role='3-1',
+                          executor=lambda *args: ('仅汇报已核实状态。<tower-no-proposal/>', None))
+        evaluate.assert_not_called()
+        self.assertFalse(self.state().get('last_turn_was_proposal'))
+        self.check_public_default('2-2')
+
+    def test_structured_spec_pins_owner_even_when_proposal_review_is_disabled(self):
+        teams.update_team_state(self.sid, sticky_role_id='3-1', sticky_role_source='auto_escalation')
+        with patch.dict('os.environ', TOWER_PROPOSAL_REVIEW_ENABLED='0'), \
+                patch.object(proposal_review, 'evaluate_proposal') as evaluate:
+            self.run_turn('完成本轮收口', ['3-1'], initial_role='3-1',
+                          executor=lambda *args: ('下一步待确认。<tower-spec>拆分执行与验收</tower-spec>', None))
+        evaluate.assert_not_called()
+        self.assertTrue(self.state()['last_turn_was_proposal'])
+        self.assertEqual(self.state()['sticky_role_source'], 'proposal')
+        self.check_public_default('3-1', '3-1')
+
+    def test_proposal_then_implementation_keeps_owner_until_clean_delivery(self):
+        def proposal(role, prompt, instruction):
+            if role['id'] == '2-2':
+                return '<tower-delegate to="3-1" escalate="true">拟定方案</tower-delegate>', None
+            return '建议分开执行与验收，等待用户确认。<tower-design-confirm/>', None
+        with patch.dict('os.environ', TOWER_PROPOSAL_REVIEW_ENABLED='1'), \
+                patch.object(proposal_review, 'resolve_proposal_review_target', return_value={'host': 'codex'}), \
+                patch.object(proposal_review, 'evaluate_proposal', return_value={'status': 'passed', 'verdict': 'PASS'}):
+            self.run_turn('梳理接口方案', ['2-2', '3-1'], executor=proposal)
+        self.check_public_default('3-1', '3-1')
+        self.assertEqual(self.state()['sticky_role_source'], 'proposal')
+        self.assertTrue(self.state()['last_turn_was_proposal'])
+        self.run_turn('按照这个方案落地', ['3-1'], initial_role='3-1')
+        self.check_public_default('2-2')
+        self.assertIsNone(self.state()['sticky_role_source'])
+        self.run_turn('现在状态如何', ['2-2'], initial_role='2-2')
+
+    def test_reviewed_untagged_proposal_pins_owner(self):
+        teams.update_team_state(self.sid, sticky_role_id='3-1', sticky_role_source='auto_escalation')
+        with patch.dict('os.environ', TOWER_PROPOSAL_REVIEW_ENABLED='1'), \
+                patch.object(proposal_review, 'resolve_proposal_review_target', return_value={'host': 'codex'}), \
+                patch.object(proposal_review, 'evaluate_proposal', return_value={'status': 'passed', 'verdict': 'PASS'}):
+            self.run_turn('梳理下一步方案', ['3-1'], initial_role='3-1',
+                          executor=lambda *args: ('建议先拆开任务状态，再逐步验证。', None))
+        self.assertTrue(self.state()['last_turn_was_proposal'])
+        self.assertEqual(self.state()['last_design_coordinator_role_id'], '3-1')
+        self.assertEqual(self.state()['sticky_role_source'], 'proposal')
+
+    def test_paused_and_awaiting_async_keep_automatic_sticky_owner(self):
+        for outcome in ('paused_checkpoint', 'awaiting_async', 'failed', 'stopped'):
+            with self.subTest(outcome=outcome):
+                teams.update_team_state(self.sid, status='idle', manual_stop_active=False,
+                    sticky_role_id='3-1', sticky_role_source='auto_escalation')
+                with patch.object(orchestrator, '_run_dynamic_flow', return_value=outcome):
+                    self.run_turn('继续处理', [], initial_role='3-1', expected_outcome=outcome)
+                self.check_public_default('3-1', '3-1')
+                self.assertEqual(self.state()['sticky_role_source'], 'auto_escalation')
+
+    def test_waiting_deploy_keeps_owner_and_post_deploy_settlement_releases_it(self):
+        teams.update_team_state(self.sid, sticky_role_id='3-1', sticky_role_source='auto_escalation')
+        with patch.object(worktree, 'prepare_post_deploy_report_wait', return_value=True):
+            self.run_turn('完成当前任务', ['3-1'], initial_role='3-1')
+        self.check_public_default('3-1', '3-1')
+        with patch.object(worktree, 'finish_post_deploy_report'):
+            self.run_turn('部署验收回执', ['3-1'],
+                user_meta={'internal_worktree_task': 'post_deploy_report'}, record_user_entry=False)
+        self.check_public_default('2-2')
+
+    def test_legacy_unsourced_architect_owner_releases_after_clean_settlement(self):
+        teams.update_team_state(self.sid, sticky_role_id='3-1', sticky_role_source=None)
+        self.run_turn('完成本轮收口', ['3-1'], initial_role='3-1')
+        self.check_public_default('2-2')
+
+    def test_automatic_updates_do_not_replace_user_mention_and_release_boundaries(self):
+        explicit = {'sticky_role_id': '2-1', 'sticky_role_source': 'user_mention'}
+        self.assertEqual(orchestrator._automatic_sticky_updates(explicit, '3-1', 'auto_escalation'), {})
+        self.assertEqual(orchestrator._release_completed_sticky_role(self.cfg, explicit, outcome='completed'), {})
+        automatic = {'sticky_role_id': '3-1', 'sticky_role_source': 'auto_escalation'}
+        for flags in ({'waiting_for_deploy': True}, {'is_worktree_conflict': True}, {'internal_repair': True}):
+            self.assertEqual(orchestrator._release_completed_sticky_role(self.cfg, automatic,
+                outcome='completed', **flags), {})
+        self.assertEqual(orchestrator._release_completed_sticky_role(dict(self.cfg, mode='pipeline'),
+            automatic, outcome='completed'), {})
+        self.assertEqual(orchestrator._release_completed_sticky_role(self.cfg,
+            dict(automatic, last_turn_was_proposal=True), outcome='completed'), {})
+
     def test_manual_switch_persists_until_user_mentions_entry_again(self):
         for prompt, target, sticky in (
             ('请解释配置。', '2-2', None),
@@ -106,6 +214,7 @@ class TeamStickyMentionTests(TeamTurnSandbox, unittest.TestCase):
             with self.subTest(prompt=prompt):
                 self.run_turn(prompt, [target], initial_role=target)
                 self.check_public_default(target, sticky)
+                self.assertEqual(self.state().get('sticky_role_source'), 'user_mention' if sticky else None)
 
     def test_sticky_non_controller_reply_is_final_and_reuses_its_worker(self):
         worker_sid = '57c6999d-b166-4bdf-bc44-c079b8cf1021'
@@ -121,36 +230,36 @@ class TeamStickyMentionTests(TeamTurnSandbox, unittest.TestCase):
         self.assertFalse(replies[0]['meta'].get('session_rotated', False))
         self.assertEqual(teams.get_team_session(self.sid)['workers']['2-1']['worker_session_id'], worker_sid)
 
-    def test_active_escalation_persists_for_followups_and_scheduled_wake_until_explicit_reset(self):
+    def test_active_escalation_releases_after_clean_task_completion(self):
         def executor(role, prompt, instruction):
             if role['id'] == '2-2':
                 return '<tower-delegate to="3-1" escalate="true">进一步解释接口</tower-delegate>', None
             return '架构师答复。', None
 
         self.run_turn('如何理解这个接口？', ['2-2', '3-1'], executor=executor)
-        self.check_public_default('3-1', '3-1')
-        self.run_turn('还有哪些参数？', ['3-1'], initial_role='3-1')
-        self.run_turn('异步守望已触发，请处理外部结果。', ['3-1'], initial_role='3-1', scheduled=True)
+        self.check_public_default('2-2')
+        self.run_turn('还有哪些参数？', ['2-2'], initial_role='2-2')
+        self.run_turn('异步守望已触发，请处理外部结果。', ['2-2'], initial_role='2-2', scheduled=True)
         self.run_turn('@2-2 回到首接。', ['2-2'], initial_role='2-2')
         self.check_public_default('2-2')
         self.run_turn('这个参数怎么设置？', ['2-2'], initial_role='2-2')
 
-    def test_mechanical_escalation_persists_for_followups_and_can_be_reset(self):
+    def test_mechanical_escalation_releases_after_clean_completion(self):
         def executor(role, prompt, instruction):
             if role['id'] == '2-2':
                 return '<tower-spec>一线草稿</tower-spec>', None
             return '架构师完成对现状的核对。', None
 
-        self.run_turn('梳理接口改造。', ['2-2', '3-1'], executor=executor)
-        self.check_public_default('3-1', '3-1')
-        self.run_turn('继续说明取舍。', ['3-1'], initial_role='3-1')
+        self.run_turn('解释接口当前状态。', ['2-2', '3-1'], executor=executor)
+        self.check_public_default('2-2')
+        self.run_turn('继续说明取舍。', ['2-2'], initial_role='2-2')
         self.run_turn('@2-2 进入快答。', ['2-2'], initial_role='2-2')
         self.check_public_default('2-2')
 
     def test_legacy_proposal_owner_is_promoted_before_proposal_fields_are_cleared(self):
         teams.update_team_state(self.sid, last_turn_was_proposal=True, last_design_coordinator_role_id='3-1')
         self.run_turn('1、2都采纳', ['3-1'], initial_role='3-1')
-        self.check_public_default('3-1', '3-1')
+        self.check_public_default('2-2')
         self.assertFalse(self.state()['last_turn_was_proposal'])
         self.assertIsNone(self.state()['last_design_coordinator_role_id'])
 
