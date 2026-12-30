@@ -333,7 +333,10 @@ function renderQuestions({preserveDismissal=false}={}){
           const data=await readJson(response);
           if(!response.ok){
             uncertain=!!data.uncertain||response.status>=500;
-            throw Error(data.error||'答案提交失败')
+            const error=Error(data.error||'答案提交失败');
+            error.status=response.status;
+            error.stale=data?.stale===true;
+            throw error
           }
           const resolved=data.resolved===true;
           if(resolved){
@@ -361,6 +364,36 @@ function renderQuestions({preserveDismissal=false}={}){
           }
         }catch(error){
           const errorMessage=error.message||'答案提交失败';
+          const clearStaleQuestion=(message,refresh=true)=>{
+            if(sameComputer())rememberAnsweredQuestion(id,group.id);
+            else answeredQuestionAtByKey.set(sendKey,Date.now());
+            questionSends.delete(sendKey);
+            for(const q of group.questions)questionDrafts.delete(sendKey+':'+q.id);
+            if(sameComputer()&&pruneAnsweredQuestionsFromTask(tasks.find(t=>t.session_id===id))&&typeof renderList==='function')renderList();
+            if(stillSelected()){
+              questionGroups=questionGroups.filter(g=>g?.id!==group.id);
+              if(refresh&&typeof refreshQuestions==='function')void refreshQuestions({force:true,bypassBroker:true});
+              void refreshMessages();
+              if(typeof showTask==='function')showTask();
+              questionSignature='';
+              renderQuestions()
+            }
+            if(globalThis.Tatai?.toast?.show)globalThis.Tatai.toast.show(message);
+            else if(stillSelected())$('question-notice').textContent=message;
+            else if(typeof showListNotice==='function')showListNotice(message)
+          };
+          if(!uncertain&&error?.stale===true){
+            clearStaleQuestion(errorMessage||'该问题已回答或已过期，已为你同步最新状态');
+            return
+          }
+          if(!uncertain&&error?.status===409&&stillSelected()&&typeof refreshQuestions==='function'){
+            let live=null;
+            try{live=await refreshQuestions({force:true,bypassBroker:true})}catch{}
+            if(stillSelected()&&live?.connected===true&&Array.isArray(live.pending)&&!live.pending.some(g=>g?.id===group.id)){
+              clearStaleQuestion('该问题已回答或已过期，已为你同步最新状态',false);
+              return
+            }
+          }
           if(uncertain){
             attempt.state='uncertain';
             attempt.notice='提交结果待核对，可用原答案重试。'+errorMessage

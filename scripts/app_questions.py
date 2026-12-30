@@ -16,7 +16,9 @@ import uuid
 
 
 class QuestionError(RuntimeError):
-    pass
+    def __init__(self, *args, stale=False):
+        super().__init__(*args)
+        self.stale = bool(stale)
 
 
 class AppIPC:
@@ -216,7 +218,7 @@ class QuestionService:
                 group = next((q for q in pending if q['id'] == payload.get('question_id')
                               and q['turn_id'] == payload.get('turn_id')), None)
                 if group is None:
-                    raise QuestionError('此问题已回答或已过期，请刷新看板')
+                    raise QuestionError('此问题已回答或已过期，请刷新看板', stale=True)
                 answers = payload['answers']
                 if set(answers) != {q['id'] for q in group['questions']}:
                     raise ValueError('请回答本组所有问题')

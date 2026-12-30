@@ -270,15 +270,16 @@ async function brokerRead(connection, path, signal, init = {}) {
     const sid = data?.session?.session_id ?? data?.session_id;
     if (sid !== route.shareSid) return null; // Never map a different session onto a shared plaintext mirror.
   }
-  const expectedQuestionIds = route.field === 'questions' && Array.isArray(init?.expectedQuestionIds)
-    ? init.expectedQuestionIds.filter((qid) => typeof qid === 'string' && qid) : [];
+  const checkQuestionIds = route.field === 'questions' && Array.isArray(init?.expectedQuestionIds);
+  const expectedQuestionIds = new Set(checkQuestionIds
+    ? init.expectedQuestionIds.filter((qid) => typeof qid === 'string' && qid) : []);
   const questionsMatchExpected = (value) => {
-    if (!expectedQuestionIds.length) return true;
-    const pending = Array.isArray(value?.pending) ? value.pending : [];
-    const seen = new Set(pending.map((item) => item?.id).filter(Boolean));
-    return expectedQuestionIds.every((qid) => seen.has(qid));
+    if (!checkQuestionIds) return true;
+    if (!Array.isArray(value?.pending) || value.pending.some((item) => typeof item?.id !== 'string' || !item.id)) return false;
+    const seen = new Set(value.pending.map((item) => item.id));
+    return seen.size === expectedQuestionIds.size && [...expectedQuestionIds].every((qid) => seen.has(qid));
   };
-  if (expectedQuestionIds.length && broker.isTopicLive(route.topic) && broker.getCachedJson(route.topic) !== undefined
+  if (checkQuestionIds && broker.isTopicLive(route.topic) && broker.getCachedJson(route.topic) !== undefined
     && !questionsMatchExpected(broker.getCachedJson(route.topic)?.questions)) return null;
   if (route.sid && route.messages && !isBackground) await abortable(broker.watchSession(route.sid), signal);
   const data = await abortable(read(route.topic), signal);
@@ -288,7 +289,7 @@ async function brokerRead(connection, path, signal, init = {}) {
   if (connection.broker !== broker || !broker.hasGrant(scope) || !broker.isTopicLive(route.topic)) return null;
   let json = route.field ? data?.[route.field] : data;
   if (json === undefined || json === null) return null;
-  if (expectedQuestionIds.length && !questionsMatchExpected(json)) return null;
+  if (checkQuestionIds && !questionsMatchExpected(json)) return null;
   if (route.messages && !Array.isArray(json)) {
     const params = route.params, cachedWs = json.window_start ?? json.start ?? 0;
     const cachedTotal = json.total ?? cachedWs + json.messages.length;
@@ -385,7 +386,7 @@ export async function relayFetch(connection, path, init = {}, etagCache = null) 
   const signal = init?.signal ?? null;
   if (signal?.aborted) throw abortError(signal);
   const parts = requestParts(path, init);
-  if (parts.method === 'GET') {
+  if (parts.method === 'GET' && init?.bypassBroker !== true) {
     try { const cached = await brokerRead(connection, path, signal, init); if (cached) return cached; }
     catch (err) {
       if (signal?.aborted) throw abortError(signal);

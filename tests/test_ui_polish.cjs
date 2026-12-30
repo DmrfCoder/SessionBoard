@@ -691,11 +691,13 @@ test('message hits merge into one recent group and watched unread rows are not d
   assert.equal(list.querySelector('.pinned-group .async-watch-tag').textContent, '守望中');
 });
 
-test('recently finished row actions stay visible and leave secondary actions to hover', () => {
+test('recently finished row actions stay pinned in place with all buttons aligned and always visible', () => {
   const css = fs.readFileSync(path.join(ROOT,'web/src/styles/sidebar.css'),'utf8');
   assert.doesNotMatch(css,/is-unread-filter/);
-  assert.match(css,/\.recent-finished-group \.task:not\(:hover\):not\(:focus-within\).*:not\(\.mark-read\)\{display:none\}/);
-  assert.match(css,/\.recent-finished-group \.task:is\(:hover,:focus-within\) \.task-bottom>\.row-actions/);
+  assert.match(css,/\.mark-read,\.row-rename,\.row-archive\{[^}]*display:inline-flex;align-items:center;justify-content:center;min-height:20px/);
+  assert.match(css,/\.recent-finished-group \.task \.row-actions:has\(\.mark-read\),[\s\S]*?position:static;transform:none;display:inline-flex;align-items:center;order:6;flex:none;margin-left:auto;padding:0;background:none/);
+  assert.doesNotMatch(css,/\.recent-finished-group \.task:not\(:hover\):not\(:focus-within\) \.row-actions:has\(\.mark-read\)>:not\(\.mark-read\)/);
+  assert.doesNotMatch(css,/\.recent-finished-group \.task:is\(:hover,:focus-within\) \.task-bottom>\.row-actions:has\(\.mark-read\)/);
   assert.match(css,/\.recent-finished-group \.mark-read\{min-width:44px;min-height:36px/);
 });
 

@@ -615,6 +615,93 @@ class MultiAgentTeamsTests(unittest.TestCase):
                 assert_question(codex_sid, 'native')
                 self.assertEqual([call.args for call in native.call_args_list], [(codex_sid,)] * 3)
 
+    def test_team_empty_questions_are_stale_without_native_ipc(self):
+        root_sid, worker_sid = 'empty-team-root', 'idle-codex-worker'
+        teams.enable_team_session(root_sid, teams.daily_dev_preset(), virtual_root=True)
+        teams.bind_worker_session(root_sid, 'coder', worker_sid, 'codex', worker_sid)
+        self.board.sessions[root_sid] = {'provider': 'codex', 'is_team_root': True}
+        self.board.sessions[worker_sid] = {'provider': 'codex', 'is_team_worker': True, 'endpoint': 'codex_cli'}
+        handler = object.__new__(web_handler.Handler)
+        handler.server = self.board
+        handler.current_principal = Mock(return_value=SimpleNamespace(kind='browser'))
+        handler.send_json = Mock()
+        handler.handle_question_answer = Mock()
+        match = Mock()
+        match.group.return_value = root_sid
+        with patch.object(self.board.questions, 'get') as get, patch.object(self.board.questions, 'answer') as answer:
+            for active in (None, worker_sid):
+                with self.subTest(active=active):
+                    teams.update_team_state(root_sid, active_worker_sid=active)
+                    routes.post_questions(handler, '', match)
+                    status, body = handler.send_json.call_args.args
+                    self.assertEqual(status, 409)
+                    self.assertIs(body.get('stale'), True)
+                    handler.handle_question_answer.assert_not_called()
+            get.assert_not_called()
+            answer.assert_not_called()
+
+    def test_virtual_team_root_direct_answer_is_stale(self):
+        sid = 'virtual-team-root-answer'
+        teams.enable_team_session(sid, teams.daily_dev_preset(), virtual_root=True)
+        self.board.sessions[sid] = {'provider': 'codex'}
+        handler = object.__new__(web_handler.Handler)
+        handler.server = self.board
+        handler.read_browser_json = Mock(return_value={'answers': {'q0': '继续'}})
+        handler.send_json = Mock()
+        with patch.object(self.board.questions, 'get') as get, patch.object(self.board.questions, 'answer') as answer:
+            handler.handle_question_answer(sid)
+            self.assertEqual(handler.send_json.call_args.args[0], 409)
+            self.assertIs(handler.send_json.call_args.args[1].get('stale'), True)
+            get.assert_not_called()
+            answer.assert_not_called()
+        handler.read_browser_json.assert_called_once_with(32768)
+
+    def test_unregistered_antigravity_answer_uses_actual_provider(self):
+        sid = 'unregistered-antigravity-answer'
+        self.board.sessions[sid] = {'provider': 'antigravity'}
+        handler = object.__new__(web_handler.Handler)
+        handler.server = self.board
+        handler.read_browser_json = Mock(return_value={'question_id': 'closed', 'answers': {'q0': '继续'}})
+        handler.send_json = Mock()
+        handler.handle_antigravity_answer = Mock(wraps=handler.handle_antigravity_answer)
+        with patch.object(self.board.questions, 'answer') as answer:
+            handler.handle_question_answer(sid)
+            handler.handle_antigravity_answer.assert_called_once_with(sid)
+            self.assertEqual(handler.send_json.call_args.args[0], 409)
+            self.assertIs(handler.send_json.call_args.args[1].get('stale'), True)
+            answer.assert_not_called()
+
+    def test_team_native_probe_preserves_pending_and_disconnection(self):
+        root_sid, worker_sid = 'native-probe-root', 'native-desktop-worker'
+        teams.enable_team_session(root_sid, teams.daily_dev_preset(), virtual_root=True)
+        teams.bind_worker_session(root_sid, 'coder', worker_sid, 'codex', worker_sid)
+        teams.update_team_state(root_sid, active_worker_sid=worker_sid)
+        self.board.sessions[root_sid] = {'provider': 'codex', 'is_team_root': True}
+        self.board.sessions[worker_sid] = {'provider': 'codex'}
+        handler = object.__new__(web_handler.Handler)
+        handler.server = self.board
+        handler.current_principal = Mock(return_value=SimpleNamespace(kind='browser'))
+        handler.send_json = Mock()
+        handler.handle_question_answer = Mock()
+        match = Mock()
+        match.group.return_value = root_sid
+        for result in ({'connected': True, 'pending': [{'id': 'native'}]},
+                       {'connected': False, 'pending': []}, {'connected': True, 'pending': []}):
+            with self.subTest(result=result), patch.object(self.board.questions, 'get', return_value=result) as get:
+                handler.handle_question_answer.reset_mock()
+                routes.post_questions(handler, '', match)
+                get.assert_called_once_with(worker_sid)
+                if result['pending'] or not result['connected']:
+                    handler.handle_question_answer.assert_called_once_with(worker_sid)
+                else:
+                    handler.handle_question_answer.assert_not_called()
+                    self.assertIs(handler.send_json.call_args.args[1].get('stale'), True)
+        handler.headers = {}
+        handler.valid_write_origin = Mock(return_value=False)
+        with patch.object(self.board.questions, 'get', return_value={'connected': True, 'pending': []}):
+            routes.post_questions(handler, '', match)
+        self.assertEqual(handler.send_json.call_args.args[0], 403)
+
     def test_delegation_specs_respect_markdown_and_scope(self):
         roles = teams.active_roles(teams.daily_dev_preset())
         example = '<tower-delegate to="example"><tower-spec>样例</tower-spec></tower-delegate>'

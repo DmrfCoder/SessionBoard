@@ -176,18 +176,13 @@
 .task.has-group-meta.selected:not(:hover):not(:focus-within) .row-actions{display:none}
 .task.has-group-meta:hover .row-actions,.task.has-group-meta:focus-within .row-actions{display:inline-flex}
 .task-bottom:has(+ .task-worktree-row):has(.state-tag[hidden]):not(:has(.task-meta-info)) .task-sep{display:none}
-.mark-read,.row-rename,.row-archive{flex:none;border:1px solid var(--border-default);background:var(--bg-surface);color:var(--text-secondary);border-radius:6px;padding:1px 6px;font-size:10.5px;font-weight:600;line-height:1.45;cursor:pointer;box-shadow:0 1px 2px rgba(15,23,42,.04);transition:background .1s ease,color .1s ease,border-color .1s ease}
+.mark-read,.row-rename,.row-archive{display:inline-flex;align-items:center;justify-content:center;min-height:20px;white-space:nowrap;flex:none;border:1px solid var(--border-default);background:var(--bg-surface);color:var(--text-secondary);border-radius:6px;padding:0 6px;font-size:10.5px;font-weight:600;line-height:1;cursor:pointer;box-shadow:0 1px 2px rgba(15,23,42,.04);transition:background .1s ease,color .1s ease,border-color .1s ease}
 .mark-read:hover{background:var(--blue-50);border-color:#BFDBFE;color:var(--status-run)}
 .row-rename:hover,.row-archive:hover{background:var(--bg-muted);color:var(--text-primary);border-color:var(--border-strong)}
 
-.recent-finished-group .task .row-actions:has(.mark-read){
-  position:static;transform:none;display:inline-flex;order:6;flex:none;margin-left:auto;padding:0;background:none
-}
-.recent-finished-group .mark-read{min-height:24px;white-space:nowrap}
-.recent-finished-group .task:not(:hover):not(:focus-within) .row-actions:has(.mark-read)>:not(.mark-read){display:none}
-@media(min-width:761px){
-  .recent-finished-group .task:is(:hover,:focus-within) .task-bottom>.row-actions:has(.mark-read){position:absolute;right:0;top:50%;transform:translateY(-50%);padding:1px 0 1px 16px;background:linear-gradient(90deg,transparent 0%,var(--bg-hover) 24%,var(--bg-hover) 100%)}
-  .recent-finished-group .task.selected:is(:hover,:focus-within) .task-bottom>.row-actions:has(.mark-read){background:linear-gradient(90deg,transparent 0%,var(--bg-selected) 24%,var(--bg-selected) 100%)}
+.recent-finished-group .task .row-actions:has(.mark-read),
+.recent-finished-group .task.has-group-meta.selected:not(:hover):not(:focus-within) .row-actions:has(.mark-read){
+  position:static;transform:none;display:inline-flex;align-items:center;order:6;flex:none;margin-left:auto;padding:0;background:none
 }
 @media(max-width:760px){
   .recent-finished-group .task .row-actions:has(.mark-read),.recent-finished-group .mark-read{display:inline-flex!important;align-items:center}
@@ -11857,6 +11852,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         const maxWaitMs = Number(st.max_wait_ms) || 0;
         const timeouts = Number(st.total_timeouts) || 0;
         const hintParts = [];
+        if (typeof st.limit_worker === "number" && st.limit_worker < limitTotal) {
+          hintParts.push(`后台 ${Number(st.active_worker) || 0}/${st.limit_worker}`);
+        }
         if (acquired > 0) hintParts.push(`累计 ${acquired} 次`);
         if (maxWaitMs > 0) hintParts.push(`峰值等待 ${Math.round(maxWaitMs)}ms`);
         if (timeouts > 0) hintParts.push(`超时 ${timeouts} 次`);
@@ -19575,6 +19573,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     expanded: "空闲全速",
     recovering: "平滑恢复中",
     steady: "平稳运行",
+    throttled_load: "CPU高负载缩容",
     throttled_pressure: "资源承压缩容",
     throttled_critical: "高负载保护",
     backoff_429: "上游限流退避",
@@ -19691,11 +19690,17 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const res = state.resource || {};
       const modeLabel = MODE_LABELS[res.mode] || (dynamic ? "动态调控" : "固定上限");
       const pressureText = res.mem_pressure === "critical" ? "危急" : res.mem_pressure === "warn" ? "偏高" : "正常";
-      const memText = typeof res.mem_available_gb === "number" ? `可用内存 ${res.mem_available_gb} GB${typeof res.mem_total_gb === "number" ? ` / ${res.mem_total_gb} GB` : ""}（压力${pressureText}）` : `内存压力${pressureText}`;
-      const cpuText = `CPU 负载 ${res.load_1m ?? "-"} / ${res.cpu_count ?? "-"} 核`;
+      const memAvailable = typeof res.mem_available_gb === "number" ? `可用 ${res.mem_available_gb} GB${typeof res.mem_total_gb === "number" ? ` / ${res.mem_total_gb} GB` : ""}` : "";
+      const memText = typeof res.mem_free_pct === "number" ? `内存空闲率 ${res.mem_free_pct}%（${memAvailable ? `${memAvailable} · ` : ""}压力${pressureText}）` : typeof res.mem_available_gb === "number" ? `可用内存 ${res.mem_available_gb} GB${typeof res.mem_total_gb === "number" ? ` / ${res.mem_total_gb} GB` : ""}（压力${pressureText}）` : `内存压力${pressureText}`;
+      const cpuDetails = [
+        typeof res.cpu_idle_pct === "number" ? `空闲 ${res.cpu_idle_pct}%` : "",
+        `${res.cpu_count ?? "-"} 核`,
+        `负载 ${res.load_1m ?? "-"}`
+      ].filter(Boolean).join(" · ");
+      const cpuText = typeof res.cpu_busy_pct === "number" ? `CPU 使用率 ${res.cpu_busy_pct}%（${cpuDetails}）` : `CPU 负载 ${res.load_1m ?? "-"} / ${res.cpu_count ?? "-"} 核`;
       const codexStatus = `Codex ${state.active_codex}/${state.effective_codex_total}${state.queued_codex ? `（排队 ${state.queued_codex}）` : ""}`;
       const agyStatus = `Antigravity ${state.active_antigravity ?? 0}/${state.effective_antigravity_total ?? state.max_antigravity_turns ?? 12}${state.queued_antigravity ? `（排队 ${state.queued_antigravity}）` : ""}`;
-      const badgeTone = res.mode === "throttled_critical" ? "error" : res.mode === "throttled_pressure" || res.mode === "backoff_429" ? "warn" : "ok";
+      const badgeTone = res.mode === "throttled_critical" ? "error" : res.mode === "throttled_load" || res.mode === "throttled_pressure" || res.mode === "backoff_429" ? "warn" : "ok";
       const modeBtn = (enabled, label) => el(doc2, "button", {
         type: "button",
         className: `cn-seg-btn${dynamic === enabled ? " active" : ""}`,
@@ -19732,7 +19737,12 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         presets: AGY_PRESETS,
         locked: Boolean(state.env_override_antigravity)
       });
-      const poolText = Object.entries(state.provider_pools || {}).filter(([key, pool]) => ["aiden", "ark", "official"].includes(key) && (pool.rate_limited || Number(pool.active) > 0)).map(([key, pool]) => `${{ aiden: "Aiden", ark: "Ark", official: "官方" }[key]} ${pool.active || 0}/${pool.effective_limit ?? pool.limit ?? maxLimit}${pool.rate_limited ? "（限流退避）" : ""}`).join(" · ");
+      const poolText = Object.entries(state.provider_pools || {}).filter(([key, pool]) => ["aiden", "ark", "official"].includes(key) && (pool.rate_limited || Number(pool.active_total ?? pool.active ?? 0) > 0)).map(([key, pool]) => {
+        const active = Number(pool.active_total ?? pool.active ?? 0);
+        const limit = pool.limit_total ?? pool.effective_limit ?? pool.limit ?? maxLimit;
+        return `${{ aiden: "Aiden", ark: "Ark", official: "官方" }[key]} ${active}/${limit}${pool.rate_limited ? "（限流退避）" : ""}`;
+      }).join(" · ");
+      const throttleText = dynamic && state.effective_codex_total < state.max_codex_bridges && res.throttle_reason ? `缩容原因：${res.throttle_reason}；Codex 生效总上限 ${state.effective_codex_total}，后台上限 ${state.effective_codex_worker ?? "-"}（配置总上限 ${state.max_codex_bridges}）。` : "";
       const envWarnings = [];
       if (state.env_override) envWarnings.push(`Codex 已由环境变量锁定为 ${state.env_override}`);
       if (state.env_override_antigravity) envWarnings.push(`Antigravity 已由环境变量锁定为 ${state.env_override_antigravity}`);
@@ -19754,9 +19764,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         ),
         el(doc2, "p", {
           className: "cn-muted",
-          text: "根据本机 CPU 负载、内存压力与上游限流情况动态伸缩实际并发，不强杀在途任务；槽位满时只要前面任务仍在正常推进即自动持续排队，前台对话与主控按容量自动预留专用槽位，上游通道独立限流退避。"
+          text: "根据本机真实 CPU 使用率、系统内存余量与上游限流情况动态伸缩实际并发，不强杀在途任务；槽位满时只要前面任务仍在正常推进即自动持续排队，前台对话与主控按容量自动预留专用槽位，上游通道独立限流退避。"
         }),
         el(doc2, "p", { className: "cn-muted", text: `${cpuText} · ${memText}${poolText ? ` · ${poolText}` : ""}` }),
+        throttleText ? noticeBox(doc2, throttleText, "warn") : null,
         el(doc2, "div", {
           className: "cn-segmented",
           attrs: { role: "group", "aria-label": "并发调控模式" }
@@ -46320,8 +46331,8 @@ let questionLoadingSessionId=null,questionLoadingEpoch=null,questionLoadingPromi
 
 function refreshQuestions(opts={}){
   const id=selected,myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
-  if(!id)return;
-  if(opts?.force!==true&&questionLoadingPromise&&questionLoadingSessionId===id&&questionLoadingEpoch===myEpoch)return questionLoadingPromise;
+  if(!id)return Promise.resolve(null);
+  if(opts?.force!==true&&opts?.bypassBroker!==true&&questionLoadingPromise&&questionLoadingSessionId===id&&questionLoadingEpoch===myEpoch)return questionLoadingPromise;
   const reqSeq=++questionRequestSeq;
   const isCurrent=()=>reqSeq===questionRequestSeq&&selected===id&&
     (typeof isCurrentComputerEpoch!=='function'||isCurrentComputerEpoch(myEpoch));
@@ -46332,14 +46343,19 @@ function refreshQuestions(opts={}){
   const load=(async()=>{
     try{
       const currentTask=typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(t=>t.session_id===id):null;
-      const expectedQuestionIds=Array.isArray(currentTask?.pending_questions)
-        ?currentTask.pending_questions
-          .filter(g=>g&&g.id&&!(typeof isQuestionAnsweredLocally==='function'&&isQuestionAnsweredLocally(id,g.id)))
-          .map(g=>String(g.id))
-        :[];
-      const fetchOpts=expectedQuestionIds.length?{expectedQuestionIds}:undefined;
+      const fetchOpts={};
+      if(opts?.force===true||opts?.bypassBroker===true)fetchOpts.bypassBroker=true;
+      if(currentTask&&!(typeof isShareGuest==='function'&&isShareGuest())&&
+        !(typeof tasksHydratedFromCache==='boolean'&&tasksHydratedFromCache)&&
+        !(currentTask.awaiting==='question'&&!Array.isArray(currentTask.pending_questions))){
+        fetchOpts.expectedQuestionIds=Array.isArray(currentTask.pending_questions)
+          ?currentTask.pending_questions
+            .filter(g=>g&&g.id&&!(typeof isQuestionAnsweredLocally==='function'&&isQuestionAnsweredLocally(id,g.id)))
+            .map(g=>String(g.id))
+          :[]
+      }
       const data=await fetchBoardJson('/api/sessions/'+id+'/questions',fetchOpts);
-      if(!isCurrent())return;
+      if(!isCurrent())return null;
       questionConnected=!!data.connected;
       if(data.connected){
         const pending=Array.isArray(data.pending)?data.pending:[];
@@ -46347,13 +46363,15 @@ function refreshQuestions(opts={}){
         $('question-notice').textContent=''
       }
       renderQuestions();
-      if(!data.connected&&questionGroups.length)$('question-notice').textContent='问题连接暂不可用，已保留填写内容；连接恢复后可提交'
+      if(!data.connected&&questionGroups.length)$('question-notice').textContent='问题连接暂不可用，已保留填写内容；连接恢复后可提交';
+      return data
     }catch(e){
       if(isCurrent()&&questionGroups.length){
         questionConnected=false;
         renderQuestions();
         $('question-notice').textContent='问题连接暂不可用，已保留填写内容'
       }
+      return null
     }
   })();
   questionLoadingPromise=load.finally(()=>{
@@ -47135,7 +47153,10 @@ function renderQuestions({preserveDismissal=false}={}){
           const data=await readJson(response);
           if(!response.ok){
             uncertain=!!data.uncertain||response.status>=500;
-            throw Error(data.error||'答案提交失败')
+            const error=Error(data.error||'答案提交失败');
+            error.status=response.status;
+            error.stale=data?.stale===true;
+            throw error
           }
           const resolved=data.resolved===true;
           if(resolved){
@@ -47163,6 +47184,36 @@ function renderQuestions({preserveDismissal=false}={}){
           }
         }catch(error){
           const errorMessage=error.message||'答案提交失败';
+          const clearStaleQuestion=(message,refresh=true)=>{
+            if(sameComputer())rememberAnsweredQuestion(id,group.id);
+            else answeredQuestionAtByKey.set(sendKey,Date.now());
+            questionSends.delete(sendKey);
+            for(const q of group.questions)questionDrafts.delete(sendKey+':'+q.id);
+            if(sameComputer()&&pruneAnsweredQuestionsFromTask(tasks.find(t=>t.session_id===id))&&typeof renderList==='function')renderList();
+            if(stillSelected()){
+              questionGroups=questionGroups.filter(g=>g?.id!==group.id);
+              if(refresh&&typeof refreshQuestions==='function')void refreshQuestions({force:true,bypassBroker:true});
+              void refreshMessages();
+              if(typeof showTask==='function')showTask();
+              questionSignature='';
+              renderQuestions()
+            }
+            if(globalThis.Tatai?.toast?.show)globalThis.Tatai.toast.show(message);
+            else if(stillSelected())$('question-notice').textContent=message;
+            else if(typeof showListNotice==='function')showListNotice(message)
+          };
+          if(!uncertain&&error?.stale===true){
+            clearStaleQuestion(errorMessage||'该问题已回答或已过期，已为你同步最新状态');
+            return
+          }
+          if(!uncertain&&error?.status===409&&stillSelected()&&typeof refreshQuestions==='function'){
+            let live=null;
+            try{live=await refreshQuestions({force:true,bypassBroker:true})}catch{}
+            if(stillSelected()&&live?.connected===true&&Array.isArray(live.pending)&&!live.pending.some(g=>g?.id===group.id)){
+              clearStaleQuestion('该问题已回答或已过期，已为你同步最新状态',false);
+              return
+            }
+          }
           if(uncertain){
             attempt.state='uncertain';
             attempt.notice='提交结果待核对，可用原答案重试。'+errorMessage

@@ -208,10 +208,34 @@ def _acquire_bridge_slot(bridge, *, pool="worker"):
 
     def on_wait(stats):
         nonlocal queued_notice, previous_phase
-        queued_notice = (
-            f"排队等待 Codex 并发槽位（当前在途 {stats['active_total']}/{stats['limit_total']}，"
-            f"排队 {stats['queued']}）…"
-        )
+        bottleneck = stats.get('wait_bottleneck')
+        active = stats.get('active_total', 0)
+        total = stats.get('limit_total', 0)
+        if bottleneck == 'pool_worker':
+            detail = (f"后台槽位已满 {stats.get('active_worker', active)}/{stats.get('limit_worker', total)}，"
+                      f"前台预留 {stats.get('priority_reserve', max(0, total - stats.get('limit_worker', total)))} 个")
+        elif bottleneck == 'pool_priority_pending':
+            detail = f"优先保障前台排队，当前在途 {active}/{total}"
+        elif bottleneck == 'global_worker':
+            parent = stats.get('global_pool') or {}
+            detail = f"全局后台槽位已满 {parent.get('active_worker', 0)}/{parent.get('limit_worker', 0)}"
+        elif bottleneck == 'extra_pool':
+            upstream = stats.get('extra_pool') or {}
+            upstream_lane = stats.get('wait_lane', lane)
+            if upstream_lane == concurrency.LANE_WORKER and upstream.get('active_total', 0) < upstream.get('limit_total', 0):
+                used, limit = upstream.get('active_worker', 0), upstream.get('limit_worker', 0)
+            else:
+                used, limit = upstream.get('active_total', 0), upstream.get('limit_total', 0)
+            detail = f"上游通道 {upstream.get('name', 'Codex')} 槽位已满 {used}/{limit}"
+        elif bottleneck == 'pool_total':
+            detail = f"总槽位已满，当前在途 {active}/{total}"
+        else:
+            detail = f"当前在途 {active}/{total}"
+        summary = concurrency.codex_throttle_summary()
+        reason = summary.get('throttle_reason')
+        if reason:
+            detail += f"；动态缩容：{reason}，当前/配置上限 {summary.get('effective_limit')}/{summary.get('configured_limit')}"
+        queued_notice = f"排队等待 Codex 并发槽位（{detail}，排队 {stats.get('queued', 0)}）…"
         # Use existing visible follow-up state rather than inventing an ignored progress field.
         if team_sid:
             from tatai.core import teams
