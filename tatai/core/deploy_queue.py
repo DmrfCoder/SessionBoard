@@ -121,50 +121,55 @@ def requeue_interrupted_queued_batch(store, root, batch_id) -> bool:
     return True
 
 
-def ensure_completed_turn_armed(board, sid, *, request_id=None, record=None, store=None) -> bool:
-    """Intent-first recovery: if a completed turn emitted a deploy/merge tag while unarmed, arm it immediately."""
+def ensure_completed_turn_armed(board, sid, *, request_id=None, record=None, store=None, turn_anchor=None) -> bool:
+    """Recover only the current authorized turn's explicit delivery intent."""
     from tatai.core import worktree
     from tatai.web.handlers import worktree as handlers
 
     store = store or handlers.worktree_store(board)
     record = record or handlers.bound_worktree(board, sid)
-    if not record or not record.get('managed_by_tower') or record.get('status') not in worktree.AUTO_MERGE_STATUSES:
-        return False
-    if not handlers._auto_merge_enabled(board, record, store=store):
+    if (not record or not record.get('managed_by_tower')
+            or record.get('status') not in worktree.AUTO_MERGE_STATUSES
+            or handlers._record_sid(record) != sid
+            or not handlers._auto_merge_enabled(board, record, store=store)):
         return False
     meta = record.get('meta') or {}
-    if meta.get('auto_merge_armed') is True and not meta.get('auto_merge_internal'):
-        return False
-    if meta.get('integration_conflict_job'):
-        return False
-    turn_key = handlers._integration_turn_key(record)
-    existing_job = store.get_integration_job_by_turn(record['session_id'], turn_key)
-    if existing_job and existing_job['state'] != 'pending':
-        return False
-    # Never auto-arm genuine read-only post-deploy report turns.
+    ctx_anchor, ctx_req_id, is_internal_turn = handlers._handoff_turn_context(board, sid, record)
     with board.lock:
         followup = dict((getattr(board, 'followups', {}) or {}).get(sid) or {})
-    if handlers.is_post_deploy_report_followup(followup):
+    if (is_internal_turn or meta.get('integration_conflict_job')
+            or handlers.is_post_deploy_report_followup(followup)):
         return False
-    # Check whether the completed turn actually emitted an explicit merge or deploy tag.
-    probe_armed_at = meta.get('auto_merge_armed_at') or followup.get('submitted_at') or 1.0
+    if meta.get('auto_merge_armed') is True and not meta.get('auto_merge_internal'):
+        return False
+    effective_anchor = turn_anchor if turn_anchor is not None else ctx_anchor
+    # Recovery authorization belongs only to the turn restored by that recovery.
+    if meta.get('recovered_from') and (meta.get('recovered_at') or 0) < effective_anchor:
+        return False
+    turn_req = request_id or ctx_req_id
+    probe_armed_at = effective_anchor - 0.001 if effective_anchor > 0 else (meta.get('auto_merge_armed_at') or 1.0)
+    next_turn_key = f'request:{turn_req}' if turn_req else f'turn:{probe_armed_at}'
+    existing_job = store.get_integration_job_by_turn(record['session_id'], next_turn_key)
+    if existing_job and existing_job['state'] != 'pending':
+        return False
+    if not turn_req:
+        latest_job = store.get_latest_integration_job(record['session_id'])
+        if (latest_job and latest_job['state'] != 'pending'
+                and effective_anchor <= (latest_job.get('created_at') or 0)):
+            return False
     probe_record = {**record, 'meta': {**meta, 'auto_merge_armed_at': probe_armed_at, 'auto_merge_internal': False}}
     decision = handlers._read_agent_delivery_decision(board, sid, probe_record)
     if decision.get('action') not in {'deploy', 'merge'}:
         return False
-    turn_req = request_id or followup.get('client_request_id') or meta.get('auto_merge_request_id')
-    updates = {
-        'auto_merge_armed': True,
-        'auto_merge_armed_at': probe_armed_at,
-        'auto_merge_internal': False,
-        'auto_deploy_armed': bool(
-            decision['action'] == 'deploy' and handlers._auto_deploy_enabled(board, record, store=store)
-        ),
-        'orchestration_delivery_blocker': None,
-    }
-    if turn_req:
-        updates['auto_merge_request_id'] = turn_req
-    store.update_worktree_meta(record['session_id'], updates)
+    with handlers._auto_merge_metadata_lock(board):
+        store.update_worktree_meta(record['session_id'], {
+            'auto_merge_armed': True, 'auto_merge_armed_at': probe_armed_at,
+            'auto_merge_internal': False, 'auto_merge_turn_key': None,
+            'auto_merge_request_id': turn_req,
+            'auto_deploy_armed': bool(decision['action'] == 'deploy'
+                                      and handlers._auto_deploy_enabled(board, record, store=store)),
+            'orchestration_delivery_blocker': None,
+        })
     return True
 
 

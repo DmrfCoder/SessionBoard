@@ -101,9 +101,9 @@ class SerialDeployQueueTests(unittest.TestCase):
         records.append({'session_id': 's3', 'meta': {'deploy_handoff': {'state': 'started', 'launch_id': 'live-3'}}})
         self.assertTrue(deploy_queue.has_active_handoff_launch(records))
 
-    def test_ensure_completed_turn_armed_recovers_unarmed_and_internal_deploy_tags(self):
+    def test_ensure_completed_turn_armed_recovers_unarmed_deploy_tags(self):
         sid = '11111111-1111-4111-8111-111111111111'
-        rec, _ = self._make_worktree_session(sid, 'a.py', 'x = 1\n', armed=False, internal=True)
+        rec, _ = self._make_worktree_session(sid, 'a.py', 'x = 1\n', armed=False, internal=False)
         cfg = teams.daily_dev_preset()
         teams.enable_team_session(sid, cfg)
         teams.update_team_state(sid, status='idle', last_turn_outcome='completed',
@@ -124,6 +124,70 @@ class SerialDeployQueueTests(unittest.TestCase):
         self.assertIsNotNone(job)
         self.assertEqual(job['state'], 'queued')
         self.assertTrue(job['deploy_requested'])
+
+    def test_current_turn_does_not_use_previous_settled_request_key(self):
+        sid = '11111111-1111-4111-8111-111111111111'
+        rec, head = self._make_worktree_session(sid, 'second.txt', 'second', armed=False)
+        self.store.create_integration_job(
+            'old-job', repo_root=str(self.repo), worktree_session_id=sid, bound_session_id=sid,
+            turn_key='request:req-11111111', branch_name=rec['branch_name'], target_branch='main',
+            head_commit=head, state='deployed',
+        )
+        anchor = time.time() + 1
+        self.board.sessions[sid]['turn_started_at'] = anchor
+        self.board.followups[sid] = {'submitted_at': anchor, 'client_request_id': 'second'}
+        with patch.object(worktree_handlers, '_latest_worktree_reply', return_value=(
+                '<tower-deploy-after-merge continue="true">部署</tower-deploy-after-merge>', None)):
+            self.assertTrue(deploy_queue.ensure_completed_turn_armed(self.board, sid, record=rec))
+        meta = self.store.get_worktree(sid)['meta']
+        self.assertEqual(meta['auto_merge_request_id'], 'second')
+        self.assertEqual(meta['auto_merge_armed_at'], anchor - 0.001)
+        self.assertIsNone(meta['auto_merge_turn_key'])
+        # A native new turn without a request ID must explicitly clear the stale ID.
+        rec = self.store.update_worktree_meta(sid, {'auto_merge_armed': False})
+        self.board.followups.clear()
+        with patch.object(worktree_handlers, '_read_agent_delivery_decision', return_value={'action': 'merge'}):
+            self.assertTrue(deploy_queue.ensure_completed_turn_armed(self.board, sid, record=rec))
+        self.assertIsNone(self.store.get_worktree(sid)['meta']['auto_merge_request_id'])
+
+    def test_internal_readonly_and_conflict_turns_never_arm(self):
+        sid = '11111111-1111-4111-8111-111111111111'
+        rec, _ = self._make_worktree_session(sid, 'internal.txt', 'internal', armed=False)
+        for meta, task, followup in (
+            ({'auto_merge_internal': True}, {}, {}),
+            ({'integration_conflict_job': 'job'}, {}, {}),
+            ({}, {'main_readonly': True}, {}),
+            ({}, {}, {'workflow_read_only': True}),
+            ({}, {}, {'internal_worktree_task': 'post_deploy_report'}),
+            ({}, {}, {'internal_worktree_task': 'resolve_conflict'}),
+            ({}, {}, {'internal_worktree_task': 'deploy_restart_resume'}),
+        ):
+            with self.subTest(meta=meta, task=task, followup=followup):
+                record = {**rec, 'meta': {**rec['meta'], **meta}}
+                self.board.sessions[sid] = {'session_id': sid, **task}
+                self.board.followups[sid] = followup
+                with patch.object(worktree_handlers, '_read_agent_delivery_decision') as read:
+                    self.assertFalse(deploy_queue.ensure_completed_turn_armed(self.board, sid, record=record))
+                read.assert_not_called()
+        self.assertFalse(deploy_queue.ensure_completed_turn_armed(self.board, 'other', record=rec))
+
+    def test_worktree_continuations_can_recover_explicit_delivery_arm(self):
+        sid = '11111111-1111-4111-8111-111111111111'
+        rec, _ = self._make_worktree_session(sid, 'continue.txt', 'continue', armed=False)
+        for kind in ('post_deploy_continue', 'deploy_handoff_rejected'):
+            for action in ('deploy', 'merge'):
+                with self.subTest(kind=kind, action=action):
+                    rec = self.store.update_worktree_meta(sid, {'auto_merge_armed': False})
+                    self.board.followups[sid] = {'internal_worktree_task': kind,
+                                                'client_request_id': kind, 'submitted_at': time.time()}
+                    with patch.object(worktree_handlers, '_read_agent_delivery_decision',
+                                      return_value={'action': action}):
+                        self.assertTrue(deploy_queue.ensure_completed_turn_armed(self.board, sid, record=rec))
+                    meta = self.store.get_worktree(sid)['meta']
+                    self.assertTrue(meta['auto_merge_armed'])
+                    self.assertFalse(meta['auto_merge_internal'])
+                    self.assertEqual(meta['auto_merge_request_id'], kind)
+                    self.assertEqual(meta['auto_deploy_armed'], action == 'deploy')
 
     def test_failed_batch_releases_lock_and_coalesces_subsequent_sessions_into_one_batch(self):
         sid_a = 'aaaa1111-1111-4111-8111-111111111111'

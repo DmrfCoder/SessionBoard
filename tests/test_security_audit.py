@@ -378,6 +378,7 @@ class Surface2FilePreviewAndStaticTests(_BoardServerMixin, unittest.TestCase):
         relay_dir = self.data / 'relay'
         relay_dir.mkdir(parents=True)
         secrets_to_create = [
+            self.data / web_auth.SESSION_SECRET_FILENAME,
             self.data / 'feishu-secret.json',
             self.data / 'feishu-settings.json',
             self.data / 'remote-settings.json',
@@ -393,6 +394,7 @@ class Surface2FilePreviewAndStaticTests(_BoardServerMixin, unittest.TestCase):
 
         # Symlink inside workspace escaping to ~/.ssh/id_rsa and board secrets
         (self.workspace / 'link_ssh.txt').symlink_to(id_rsa)
+        (self.workspace / 'link_session.txt').symlink_to(self.data / web_auth.SESSION_SECRET_FILENAME)
         (self.workspace / 'link_conn.txt').symlink_to(self.data / web_auth.CONNECTOR_TOKEN_FILENAME)
         (self.workspace / 'link_relay_key.txt').symlink_to(relay_dir / 'agent-identity.pem')
         (self.workspace / 'link_feishu.txt').symlink_to(self.data / 'feishu-secret.json')
@@ -406,6 +408,8 @@ class Surface2FilePreviewAndStaticTests(_BoardServerMixin, unittest.TestCase):
             '%2fetc%2fpasswd',
             'link_ssh.txt',
             'link_conn.txt',
+            'link_session.txt',
+            str(self.data / web_auth.SESSION_SECRET_FILENAME),
             'link_relay_key.txt',
             'link_feishu.txt',
             'link_db.txt',

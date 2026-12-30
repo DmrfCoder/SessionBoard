@@ -312,6 +312,7 @@ def _callback_entry(handoff, request, *, state='armed', reason=None):
         'superseded_by_batch': None,
         'handoff_turn_at': request.get('handoff_turn_at') or request.get('turn_at') or request_at,
         'handoff_request_id': request.get('handoff_request_id'),
+        'handoff_recorded_at': request.get('handoff_recorded_at') or 0,
         'updated_at': time.time(), 'replay_count': 0,
     }
 
@@ -364,7 +365,8 @@ def _selected_callback(record, *, batch_id=None):
         return callbacks[batch_id]
     deferred = meta.get('deferred_deploy') or {}
     if (batch_id is None and deferred.get('requested') and not _is_implicit_source({'request': deferred})
-            and not handoff.get('launch_id')
+            and (not handoff.get('launch_id') or (handoff.get('state') not in {'queued', 'started'}
+                 and (deferred.get('at') or deferred.get('turn_at') or 0) > _handoff_request_at(handoff)))
             and ((deferred.get('at') or deferred.get('turn_at') or 0) > _handoff_request_at(handoff)
                  or not handoff.get('batch_id') and handoff.get('integrator_session_id')
                  and _handoff_request_at(handoff) == deferred.get('at')
@@ -422,6 +424,7 @@ def _callback_view(callback):
         'batch_id': callback['batch_id'], 'batch_seq': callback['batch_seq'], 'batch_state': batch_state,
         'mode': callback['mode'], 'state': state, 'reason': callback['reason'],
         'handoff_turn_at': callback['handoff_turn_at'],
+        'handoff_recorded_at': callback.get('handoff_recorded_at') or 0,
         'active': active, 'terminal': not active,
         'can_cancel': state == 'pending' or state == 'armed' and active_batch,
         'can_restore': state == 'canceled' and active_batch,

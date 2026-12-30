@@ -51,7 +51,7 @@ from tatai.remote.settings import (
 )
 from tatai.remote.storage import StorageError as RemoteStorageError
 from tatai.storage.db import effective_observed_db_signature, observed_domain_revision
-from tatai.web.auth import AuthManager, load_or_create_connector_token
+from tatai.web.auth import AuthManager, load_or_create_connector_token, load_or_create_session_secret
 
 _INITIAL_CREATED_THREADS_FILE = paths.CREATED_THREADS_FILE
 _INITIAL_READ_MARKERS_FILE = paths.READ_MARKERS_FILE
@@ -971,7 +971,9 @@ class Board(ThreadingHTTPServer):
         self.aiden_usage_lock = threading.Lock()
         self.token = secrets.token_urlsafe(32)
         self.connector_token = load_or_create_connector_token(paths.DATA_DIR)
-        self.auth = AuthManager(board_token=self.token, connector_token=self.connector_token)
+        self.session_secret = load_or_create_session_secret(paths.DATA_DIR)
+        self.auth = AuthManager(board_token=self.token, connector_token=self.connector_token,
+                                session_secret=self.session_secret)
         self._relay_lock = threading.RLock()
         self._relay_service = None
         self._relay_settings = None
@@ -1928,10 +1930,11 @@ class Board(ThreadingHTTPServer):
                          session_id, source_table, restored_row.get('provider') or 'codex')
             return dict(mounted)
 
-    def record_rollout_event(self, session_id, event, when, turn_id=None, title=None):
+    def record_rollout_event(self, session_id, event, when, turn_id=None, title=None, *, raw_prompt=None):
         from tatai.core import team_orchestrator
         from tatai.web.handlers import worktree
 
+        prompt_text = raw_prompt if raw_prompt is not None else title
         completed_root = False
         ignored_removed = False
         repeated_completion = False
@@ -1992,7 +1995,7 @@ class Board(ThreadingHTTPServer):
                     _clear_settled_followup(self, session_id)
                     expired_archive = _clear_expired_archive_locked(self, session_id, current)
             elif event == 'user_message' and current is not None:
-                if title and observed_sessions.is_ignored_background_session(current, title=title, prompt=title):
+                if title and observed_sessions.is_ignored_background_session(current, title=title, prompt=prompt_text):
                     self.excluded_sessions.add(session_id)
                     self.remove_session(session_id, reason='ignored_background_session', source='Board.record_rollout_event')
                     self.followups.pop(session_id, None)
@@ -2046,8 +2049,8 @@ class Board(ThreadingHTTPServer):
 
         if observe_prompt:
             from tatai.web.handlers.worktree import observe_conflict_guard_user_prompt, observe_deploy_user_prompt
-            observe_conflict_guard_user_prompt(self, session_id, title, when)
-            observe_deploy_user_prompt(self, session_id, title, when)
+            observe_conflict_guard_user_prompt(self, session_id, prompt_text, when)
+            observe_deploy_user_prompt(self, session_id, prompt_text, when)
         if expired_archive is not None:
             _delete_expired_archive(session_id, expired_archive)
         persist_observed(self)
@@ -3242,7 +3245,8 @@ def _settle_worktree_deploy_report(board, sid, followup, *, completed):
                                 or followup.get('workflow_read_only') or followup.get('internal_team_step'))
             if allow_cancel:
                 worktree.apply_agent_deploy_callback_cancel(board, sid)
-            return False, worktree.prepare_post_deploy_report_wait(board, sid)
+            return False, worktree.prepare_post_deploy_report_wait(
+                board, sid, request_id=followup.get('client_request_id'))
     except Exception:
         _LOG.exception('Unable to update deployment report state for %s', sid)
     return is_report, False

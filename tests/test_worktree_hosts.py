@@ -1,3 +1,4 @@
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -6,7 +7,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import claude_launch
@@ -152,6 +153,223 @@ class MainReadonlyHostTests(unittest.TestCase):
                     self.assertIn(MAIN_READONLY_REASON, options['prompt'])
                     if provider == 'claude':
                         self.assertTrue(options['read_only_shell'])
+
+
+class HostStopHandoffTests(unittest.TestCase):
+    def _context(self, provider, **fields):
+        from tatai.web.handlers import claude, antigravity
+        module = claude if provider == 'claude' else antigravity
+        cls = module.ClaudeHandlers if provider == 'claude' else module.AntigravityHandlers
+        handler = cls()
+        handler.server = SimpleNamespace()
+        event = {'session_id': 'root', 'hook_event_name': 'Stop', 'fully_idle': True}
+        event.update(fields)
+        return module, handler, event
+
+    def test_normal_stop_prepares_before_completion(self):
+        for provider in ('claude', 'antigravity'):
+            with self.subTest(provider=provider):
+                module, handler, event = self._context(provider)
+                with patch.object(module.worktree, 'settle_background_periodic_watch'), \
+                     patch.object(module.schedule_store, 'session_watch_armed_at', return_value=17), \
+                     patch('tatai.core.team_orchestrator.is_team_run_active', return_value=False), \
+                     patch.object(module.worktree, 'prepare_post_deploy_report_wait', return_value=True) as prepare, \
+                     patch.object(module.worktree, 'handoff_completion_suppressed') as suppress:
+                    self.assertEqual(getattr(handler, f'_{provider}_completion_context')(event), (True, 17))
+                    prepare.assert_called_once_with(handler.server, 'root')
+                    suppress.assert_not_called()
+
+    def test_error_cancel_and_non_stop_do_not_suppress(self):
+        for provider in ('claude', 'antigravity'):
+            for fields in ({'error': 'failed'}, {'user_canceled': True}, {'board_stopped': True},
+                           {'hook_event_name': 'StopFailure'}, {'hook_event_name': 'SessionEnd'}):
+                with self.subTest(provider=provider, fields=fields):
+                    module, handler, event = self._context(provider, **fields)
+                    with patch.object(module.worktree, 'settle_background_periodic_watch'), \
+                         patch.object(module.schedule_store, 'session_watch_armed_at', return_value=17), \
+                         patch.object(module.worktree, 'prepare_post_deploy_report_wait') as prepare, \
+                         patch.object(module.worktree, 'handoff_completion_suppressed') as suppress:
+                        self.assertEqual(getattr(handler, f'_{provider}_completion_context')(event), (False, 17))
+                        prepare.assert_not_called()
+                        suppress.assert_not_called()
+
+    def test_continuing_stop_skips_preparation(self):
+        for provider in ('claude', 'antigravity'):
+            with self.subTest(provider=provider):
+                module, handler, event = self._context(provider)
+                with patch.object(module.worktree, 'prepare_post_deploy_report_wait') as prepare, \
+                     patch.object(module.worktree, 'settle_background_periodic_watch') as settle:
+                    self.assertEqual(getattr(handler, f'_{provider}_completion_context')(event, continuing=True),
+                                     (False, None))
+                    prepare.assert_not_called()
+                    settle.assert_not_called()
+
+    def test_child_busy_and_non_idle_stop_use_existing_suppression(self):
+        for provider in ('claude', 'antigravity'):
+            cases = [({'subagent': True}, False), ({'is_child_continuation': True}, False), ({}, True)]
+            if provider == 'antigravity':
+                cases.append(({'fully_idle': False}, False))
+            for fields, busy in cases:
+                with self.subTest(provider=provider, fields=fields, busy=busy):
+                    module, handler, event = self._context(provider, **fields)
+                    with patch.object(module.worktree, 'settle_background_periodic_watch'), \
+                         patch.object(module.schedule_store, 'session_watch_armed_at', return_value=17), \
+                         patch('tatai.core.team_orchestrator.is_team_run_active', return_value=busy), \
+                         patch.object(module.worktree, 'prepare_post_deploy_report_wait') as prepare, \
+                         patch.object(module.worktree, 'handoff_completion_suppressed', return_value=True) as suppress:
+                        self.assertEqual(getattr(handler, f'_{provider}_completion_context')(event), (True, 17))
+                        prepare.assert_not_called()
+                        suppress.assert_called_once_with(handler.server, 'root')
+
+    def test_prepare_failure_does_not_hide_completion(self):
+        for provider in ('claude', 'antigravity'):
+            with self.subTest(provider=provider):
+                module, handler, event = self._context(provider)
+                with patch.object(module.worktree, 'settle_background_periodic_watch'), \
+                     patch.object(module.schedule_store, 'session_watch_armed_at', return_value=17), \
+                     patch('tatai.core.team_orchestrator.is_team_run_active', return_value=False), \
+                     patch.object(module.worktree, 'prepare_post_deploy_report_wait', side_effect=RuntimeError):
+                    self.assertEqual(getattr(handler, f'_{provider}_completion_context')(event), (False, 17))
+
+    def test_claude_http_stop_prepares_and_suppresses_unread(self):
+        from tests import test_claude_http as fixture_module
+        from tatai.web.handlers import claude
+        fixture = fixture_module.ClaudeHTTPTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        sid = fixture.hook('UserPromptSubmit', prompt='检查任务')[1]['session_id']
+
+        def prepare(board, session_id):
+            self.assertEqual(session_id, sid)
+            self.assertEqual(board.sessions[sid]['status'], 'running')
+            self.assertFalse(board.lock._is_owned())
+            return True
+
+        with patch.object(claude.worktree, 'prepare_post_deploy_report_wait', side_effect=prepare) as prepare_mock:
+            fixture.hook('Stop')
+            prepare_mock.assert_called_once()
+        self.assertEqual(fixture.board.sessions[sid]['status'], 'completed')
+        self.assertFalse(fixture.board.sessions[sid]['app_unread'])
+
+    def test_claude_http_policy_block_passes_continuing(self):
+        from tests import test_claude_http as fixture_module
+        from tatai.web.handlers import claude
+        fixture = fixture_module.ClaudeHTTPTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.hook('UserPromptSubmit', prompt='继续任务')
+        with patch.object(claude.hook_bridge, 'request_policy', return_value={'block': True}), \
+             patch.object(claude.worktree, 'prepare_post_deploy_report_wait') as prepare:
+            fixture.hook('Stop')
+            prepare.assert_not_called()
+
+    def test_antigravity_http_idle_stop_prepares_and_suppresses_unread(self):
+        from tests import test_antigravity_http as fixture_module
+        from tatai.web.handlers import antigravity
+        fixture = fixture_module.AntigravityHttpTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        sid = fixture.hook('PreInvocation', invocationNum=1)['session_id']
+
+        def prepare(board, session_id):
+            self.assertEqual(session_id, sid)
+            self.assertEqual(board.sessions[sid]['status'], 'running')
+            self.assertFalse(board.lock._is_owned())
+            return True
+
+        with patch.object(antigravity.worktree, 'prepare_post_deploy_report_wait', side_effect=prepare) as prepare_mock:
+            fixture.hook('Stop', executionNum=1, terminationReason='SUCCESS', fullyIdle=True)
+            prepare_mock.assert_called_once()
+        self.assertEqual(fixture.board.sessions[sid]['status'], 'completed')
+        self.assertFalse(fixture.board.sessions[sid]['app_unread'])
+
+    def test_antigravity_http_policy_block_passes_continuing(self):
+        from tests import test_antigravity_http as fixture_module
+        from tatai.web.handlers import antigravity
+        fixture = fixture_module.AntigravityHttpTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.hook('PreInvocation', invocationNum=1)
+        with patch.object(antigravity.hook_bridge, 'request_policy', return_value={'block': True}), \
+             patch.object(antigravity.worktree, 'prepare_post_deploy_report_wait') as prepare:
+            fixture.hook('Stop', executionNum=1, terminationReason='SUCCESS', fullyIdle=True)
+            prepare.assert_not_called()
+
+    def _codex_handler(self):
+        from tatai.web.handlers import codex
+        handler = codex.CodexHandlers()
+        handler.server = SimpleNamespace(lock=threading.RLock(), sessions={
+            'root': {'session_id': 'root', 'status': 'running', 'title': '检查任务'}},
+            excluded_sessions=set(), followups={}, rollout_paths={})
+        handler.valid_local_tool = Mock(return_value=True)
+        handler.send_json = Mock()
+        handler.send_error = Mock()
+        return codex, handler
+
+    def _codex_stop(self, module, handler, entry, **fields):
+        if entry == 'plugin':
+            handler.record_plugin_activity({'hook_event_name': 'Stop', 'session_id': 'root', **fields})
+        else:
+            body = json.dumps({'event': 'Stop', 'session_id': 'root', **fields}).encode()
+            handler.headers = {'Content-Type': 'application/json', 'Content-Length': str(len(body))}
+            handler.rfile = io.BytesIO(body)
+            handler.handle_hook()
+            handler.send_json.assert_called_once_with(200, {'ok': True})
+
+    def test_codex_stop_prepares_outside_lock_before_completed(self):
+        for entry in ('plugin', 'legacy'):
+            with self.subTest(entry=entry):
+                module, handler = self._codex_handler()
+
+                def prepare(board, sid):
+                    self.assertEqual(sid, 'root')
+                    self.assertEqual(board.sessions[sid]['status'], 'running')
+                    self.assertFalse(board.lock._is_owned())
+                    return True
+
+                with patch.object(module.cli_continuations, 'root_for_child', return_value=None), \
+                     patch.object(module, 'persist_observed'), patch.object(module, 'wake_worktree_waiters'), \
+                     patch.object(module.team_orchestrator, 'is_team_run_active', return_value=False), \
+                     patch.object(module.worktree_handlers, 'prepare_post_deploy_report_wait', side_effect=prepare) as prepare_mock:
+                    self._codex_stop(module, handler, entry)
+                    prepare_mock.assert_called_once_with(handler.server, 'root')
+                self.assertEqual(handler.server.sessions['root']['status'], 'completed')
+
+    def test_codex_active_team_stop_preserves_root_status(self):
+        for entry in ('plugin', 'legacy'):
+            with self.subTest(entry=entry):
+                module, handler = self._codex_handler()
+                with patch.object(module.cli_continuations, 'root_for_child', return_value=None), \
+                     patch.object(module, 'persist_observed'), patch.object(module, 'wake_worktree_waiters'), \
+                     patch.object(module.team_orchestrator, 'is_team_run_active', return_value=True), \
+                     patch.object(module.worktree_handlers, 'prepare_post_deploy_report_wait') as prepare:
+                    self._codex_stop(module, handler, entry)
+                    prepare.assert_not_called()
+                self.assertEqual(handler.server.sessions['root']['status'], 'running')
+                self.assertEqual(handler.server.sessions['root']['worker_status'], 'completed')
+
+    def test_codex_child_and_trae_stop_skip_preparation(self):
+        for fields, child in (({'cli_runner': True}, None), ({}, 'root'),
+                              ({'provider': 'trae', 'native_session_id': 'root'}, None)):
+            with self.subTest(fields=fields, child=child):
+                module, handler = self._codex_handler()
+                with patch.object(module.cli_continuations, 'root_for_child', return_value=child), \
+                     patch.object(module, 'persist_observed'), patch.object(module, 'wake_worktree_waiters'), \
+                     patch.object(module.team_orchestrator, 'is_team_run_active', return_value=False), \
+                     patch.object(module.worktree_handlers, 'prepare_post_deploy_report_wait') as prepare:
+                    self._codex_stop(module, handler, 'plugin', **fields)
+                    prepare.assert_not_called()
+
+    def test_codex_prepare_failure_still_completes(self):
+        for entry in ('plugin', 'legacy'):
+            with self.subTest(entry=entry):
+                module, handler = self._codex_handler()
+                with patch.object(module.cli_continuations, 'root_for_child', return_value=None), \
+                     patch.object(module, 'persist_observed'), patch.object(module, 'wake_worktree_waiters'), \
+                     patch.object(module.team_orchestrator, 'is_team_run_active', return_value=False), \
+                     patch.object(module.worktree_handlers, 'prepare_post_deploy_report_wait', side_effect=RuntimeError):
+                    self._codex_stop(module, handler, entry)
+                self.assertEqual(handler.server.sessions['root']['status'], 'completed')
 
 
 if __name__ == '__main__':

@@ -548,3 +548,65 @@ class WorktreeDeployContinuationTests(GitWorktreeFixture):
                 self.assertIn(warning['message'], self.store.get_latest_integration_job(SID)['message'])
                 next_prompt = handlers.worktree_deploy_prompt('继续检查', self.record())
                 self.assertIn(warning['message'], next_prompt)
+
+
+    def test_new_deferred_batch_is_not_hidden_by_finished_direct_launch(self):
+        for state in ('completed', 'failed', 'settled', 'blocked'):
+            record = self.store.update_worktree_meta(SID, {
+                'deploy_handoff': {'launch_id': 'old-launch', 'state': state, 'request_at': 10},
+                'deferred_deploy': {'requested': True, 'source': 'agent_handoff', 'at': 20,
+                                    'turn_at': 15, 'handoff_recorded_at': 21},
+            })
+            callback = integration.resolve_deploy_callback(record)
+            self.assertEqual(callback['state'], 'armed')
+            self.assertIsNone(callback['batch_id'])
+            self.assertEqual(callback['handoff_turn_at'], 15)
+            self.assertEqual(callback['handoff_recorded_at'], 21)
+        record = self.store.update_worktree_meta(SID, {
+            'deploy_handoff': {'launch_id': 'live-launch', 'state': 'started', 'request_at': 10},
+        })
+        self.assertIsNone(integration.resolve_deploy_callback(record))
+
+    def test_internal_prompts_never_advance_deploy_human_watermark(self):
+        record = self.store.update_worktree_meta(SID, {'last_human_turn_at': 10})
+        for text in (
+            '<session-board-request>request</session-board-request>\n继续',
+            '<tower-post-deploy-report batch="1">回执</tower-post-deploy-report>',
+            'Tower 发布终态回执已送达。继续验收',
+            '上线未执行。\n不要等待部署回执。',
+            '【Tower 内部任务】继续解冲突',
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(handlers.is_tower_dispatched_or_system_prompt(text))
+                handlers.observe_deploy_user_prompt(self.board, SID, text, 20)
+                self.assertEqual(self.meta()['last_human_turn_at'], 10)
+        text = '部署进度如何\n<tower-worktree-status>合回中</tower-worktree-status>'
+        self.assertFalse(handlers.is_tower_dispatched_or_system_prompt(text))
+        handlers.observe_deploy_user_prompt(self.board, SID, text, 20)
+        self.assertEqual(self.meta()['last_human_turn_at'], 20)
+
+    def test_handoff_turn_context_only_exempts_continuation_tasks(self):
+        record = self.record()
+        for source in ('followup', 'team_state'):
+            for kind, expected in (('post_deploy_continue', False), ('deploy_handoff_rejected', False),
+                                   ('resolve_conflict', True), ('post_deploy_report', True)):
+                with self.subTest(source=source, kind=kind):
+                    self.board.followups[SID] = {'submitted_at': 20, 'client_request_id': 'request'}
+                    state = {}
+                    if source == 'followup':
+                        self.board.followups[SID]['internal_worktree_task'] = kind
+                    else:
+                        state['active_internal_worktree_task'] = kind
+                    with patch.object(teams, 'is_team_session', return_value=True), \
+                            patch.object(teams, 'get_team_session', return_value={'state': state}), \
+                            patch.object(handlers, 'main_readonly_root', return_value=False):
+                        self.assertEqual(handlers._handoff_turn_context(self.board, SID, record),
+                                         (20, 'request', expected))
+
+    def test_single_agent_settlement_forwards_request_identity(self):
+        with patch.object(team_orchestrator, 'is_team_run_active', return_value=False), \
+                patch.object(handlers, 'apply_agent_deploy_callback_cancel'), \
+                patch.object(handlers, 'prepare_post_deploy_report_wait', return_value=True) as prepare:
+            self.assertEqual(_settle_worktree_deploy_report(
+                self.board, SID, {'client_request_id': 'native-request'}, completed=True), (False, True))
+        prepare.assert_called_once_with(self.board, SID, request_id='native-request')

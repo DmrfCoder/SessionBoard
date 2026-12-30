@@ -450,7 +450,9 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
             elif (not root_for_codex and kind == 'response_item'
                   and payload.get('type') == 'message' and payload.get('role') == 'user'):
                 if session_id in active_turns:
-                    board.record_rollout_event(session_id, 'user_message', when, active_turns[session_id], rollout_title(payload))
+                    board.record_rollout_event(
+                        session_id, 'user_message', when, active_turns[session_id], rollout_title(payload),
+                        raw_prompt=message_text(payload))
         with board.lock:
             target_sid = root_for_codex or session_id
             task = board.sessions.get(target_sid)
