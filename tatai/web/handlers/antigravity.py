@@ -373,7 +373,7 @@ class AntigravityHandlers:
                 desktop_match = self._match_live_desktop_question(session_id, payload, answers, pending)
             if desktop_match is None:
                 if pending:
-                    self.send_json(409, {'error': '问题已处理或会话状态已变化，请刷新看板'})
+                    self.send_json(409, {'error': '问题已处理或会话状态已变化，请刷新看板', 'stale': True})
                 else:
                     self._handle_antigravity_desktop_answer(session_id, payload, answers)
                 return
@@ -381,7 +381,7 @@ class AntigravityHandlers:
         else:
             ticket = next((t for t in pending if t['id'] == req_qid), None)
             if ticket is None or payload.get('turn_id', req_qid) != req_qid:
-                self.send_json(409, {'error': '此问题已回答或已过期（可能已回到 Antigravity 处理），请刷新看板'})
+                self.send_json(409, {'error': '此问题已回答或已过期（可能已回到 Antigravity 处理），请刷新看板', 'stale': True})
                 return
         group = antigravity_queue.question_group(ticket)
         if set(answers) != {q['id'] for q in group['questions']}:
@@ -395,7 +395,7 @@ class AntigravityHandlers:
             if desktop_match is not None:
                 _, task, step_index = desktop_match
                 if not _desktop_question_is_current(self.server, session_id, task, step_index):
-                    self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板'})
+                    self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板', 'stale': True})
                     return
             # Waits.pending() returns snapshots. Claim the stored ticket before releasing board.lock.
             with waits.lock:
@@ -406,7 +406,7 @@ class AntigravityHandlers:
                 else:
                     live_ticket['resolving'] = True
         if live_ticket is None:
-            self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板'})
+            self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板', 'stale': True})
             return
         resolved = None
         try:
@@ -450,7 +450,7 @@ class AntigravityHandlers:
             self.send_json(503, {'error': '提交答案失败，请重试'})
             return
         if not resolved:
-            self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板'})
+            self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板', 'stale': True})
             return
         try:
             from tatai.core import teams as _teams
@@ -534,7 +534,7 @@ class AntigravityHandlers:
             self.send_json(404, {'error': '任务未被看板收录'})
             return
         if not pending_q or not self._matches_desktop_card(session_id, payload, pending_q['step_index']):
-            self.send_json(409, {'error': '此问题已回答或已过期（可能已回到 Antigravity 处理），请刷新看板'})
+            self.send_json(409, {'error': '此问题已回答或已过期（可能已回到 Antigravity 处理），请刷新看板', 'stale': True})
             return
         group = antigravity_queue.question_group({'id': req_qid, 'detail': pending_q})
         if set(answers) != {q['id'] for q in group['questions']}:
@@ -562,7 +562,7 @@ class AntigravityHandlers:
             if (not _desktop_question_is_current(self.server, session_id, task, step_index)
                     or hook_protocol.in_flight_question_registry(self.server).get(session_id) is not None
                     or antigravity_waits(self.server).pending(session_id, 'question')):
-                self.send_json(409, {'error': '问题已处理或会话状态已变化，请刷新看板'})
+                self.send_json(409, {'error': '问题已处理或会话状态已变化，请刷新看板', 'stale': True})
                 return
             if not can_continue:
                 self.send_json(503, {'error': 'Antigravity 桌面桥接离线且本机未找到 agy CLI，请打开 Antigravity 后重试'})
@@ -623,7 +623,10 @@ class AntigravityHandlers:
                 if takeovers.get(session_id) is takeover:
                     takeovers.pop(session_id)
             status = 409 if isinstance(exc, InterruptedError) else 503
-            self.send_json(status, {'error': f'提交答案并继续执行失败：{str(exc)[:300]}'})
+            error = {'error': f'提交答案并继续执行失败：{str(exc)[:300]}'}
+            if status == 409:
+                error['stale'] = True
+            self.send_json(status, error)
             return
         try:
             _teams.record_user_question_confirmation(

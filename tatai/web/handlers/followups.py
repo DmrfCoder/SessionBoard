@@ -547,19 +547,32 @@ class FollowupHandlers:
 
     def _handle_question_answer(self, session_id):
         session_id = teams.question_session_id(session_id)
-        provider = session_hosts.owner(session_id)['provider']
-        if provider == 'claude':
+        with self.server.lock:
+            known = session_id in self.server.sessions
+            task = dict(self.server.sessions.get(session_id) or {})
+            state = self.server.followups.get(session_id) if known else None
+            bridge = state.get('bridge') if state else None
+        team_state = ((teams.get_team_session(session_id) or {}).get('state') or {}) \
+            if teams.is_team_session(session_id) else {}
+        is_virtual_root = bool(task.get('is_team_root') or team_state.get('virtual_root'))
+        owner = session_hosts.owner(session_id)
+        if task.get('provider') in ('claude', 'antigravity', 'trae', 'team'):
+            provider = task['provider']
+        elif owner['provider'] in ('claude', 'antigravity', 'trae'):
+            provider = owner['provider']
+        else:
+            provider = task.get('provider') or owner['provider']
+        if not is_virtual_root and provider == 'claude':
             self.handle_claude_answer(session_id)
             return
-        if provider == 'antigravity':
+        if not is_virtual_root and provider == 'antigravity':
             self.handle_antigravity_answer(session_id)
             return
         try:
             payload = _normalize_question_answers_payload(self.read_browser_json(32768))
-            with self.server.lock:
-                known = session_id in self.server.sessions
-                state = self.server.followups.get(session_id) if known else None
-                bridge = state.get('bridge') if state else None
+            if is_virtual_root or provider in ('team', 'trae'):
+                self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板', 'stale': True})
+                return
             if not known:
                 self.send_json(404, {'error': 'task not observed'})
                 return
@@ -592,7 +605,11 @@ class FollowupHandlers:
                     return
                 was_expired = getattr(bridge, 'was_question_expired', None)
                 if callable(was_expired) and was_expired(payload.get('question_id') if isinstance(payload, dict) else None):
-                    raise BridgeError('此问题已回答或已过期，请刷新看板')
+                    self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板', 'stale': True})
+                    return
+            if provider == 'codex' and (task.get('is_team_worker') or task.get('endpoint') == 'codex_cli'):
+                self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板', 'stale': True})
+                return
             matched_native_q = None
             try:
                 matched_native_q = next((
@@ -630,7 +647,10 @@ class FollowupHandlers:
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
             self.send_json(400, {'error': str(exc)[:400]})
         except (QuestionError, BridgeError, OSError) as exc:
-            self.send_json(409, {'error': str(exc)[:400]})
+            error = {'error': str(exc)[:400]}
+            if getattr(exc, 'stale', False):
+                error['stale'] = True
+            self.send_json(409, error)
 
     def handle_interrupt(self, session_id):
         from tatai.core import cli_restart_resume, team_orchestrator

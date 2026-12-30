@@ -417,3 +417,34 @@ test('expectedQuestionIds rejects stale empty broker meta cache and falls back t
   assert.equal(freshJson.pending[0].id,'q-1');
   assert.equal(f.client.requests.length,1);
 });
+
+for (const source of ['live', 'fetch']) {
+  for (const [label, expectedQuestionIds, pending, matches] of [
+    ['empty expectation rejects old question', [], [{id: 'q-1'}], false],
+    ['empty expectation matches closed questions', [], [], true],
+    ['extra old id is rejected', ['q-2'], [{id: 'q-1'}, {id: 'q-2'}], false],
+    ['invalid id is rejected', [], [{id: ''}], false],
+    ['missing pending array is rejected', [], undefined, false],
+    ['exact set ignores order', ['q-2', 'q-1'], [{id: 'q-1'}, {id: 'q-2'}], true],
+  ]) {
+    test(`questions ${source} mirror: ${label}`, async t => {
+      const f = await fixture(); t.after(() => f.broker.close());
+      const topic = 'session:a:meta', meta = {session_id: 'a', questions: {connected: true, pending}};
+      if (source === 'live') await f.cache(topic, meta);
+      else f.broker.fetchOnce = async () => { await f.cache(topic, meta); return f.broker.getCachedJson(topic); };
+      const data = await (await relayFetch(f.connection, '/api/sessions/a/questions', {expectedQuestionIds})).json();
+      assert.equal(data.fallback, matches ? undefined : true);
+      assert.equal(f.client.requests.length, matches ? 0 : 1);
+    });
+  }
+}
+
+test('bypassBroker skips even a matching questions mirror without reading broker', async t => {
+  const f = await fixture(); t.after(() => f.broker.close());
+  await f.cache('session:a:meta', {session_id: 'a', questions: {connected: true, pending: []}});
+  f.broker.getCachedJson = () => { throw new Error('must not read broker'); };
+  f.broker.fetchOnce = () => { throw new Error('must not fetch broker'); };
+  assert.deepEqual(await (await relayFetch(f.connection, '/api/sessions/a/questions',
+    {bypassBroker: true, expectedQuestionIds: []})).json(), {fallback: true});
+  assert.equal(f.client.requests.length, 1);
+});

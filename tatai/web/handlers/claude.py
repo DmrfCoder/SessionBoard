@@ -241,7 +241,7 @@ class ClaudeHandlers:
         waits = claude_waits(self.server)
         ticket = next((t for t in waits.pending(session_id, 'question') if t['id'] == payload.get('question_id')), None)
         if ticket is None or payload.get('turn_id', ticket['id']) != ticket['id']:
-            self.send_json(409, {'error': '此问题已回答或已过期（可能已回到 Claude App 处理），请刷新看板'})
+            self.send_json(409, {'error': '此问题已回答或已过期（可能已回到 Claude App 处理），请刷新看板', 'stale': True})
             return
         group = claude_queue.question_group(ticket)
         if set(answers) != {q['id'] for q in group['questions']}:
@@ -252,7 +252,7 @@ class ClaudeHandlers:
         with self.server.lock, waits.lock:
             live = waits.tickets.get(ticket['id'])
             if live is None or live.get('result') is not None or live.get('resolving'):
-                self.send_json(409, {'error': '此问题已回答或正在提交，请刷新看板'})
+                self.send_json(409, {'error': '此问题已回答或正在提交，请刷新看板', 'stale': True})
                 return
             live['resolving'] = True
         resolved = False
@@ -268,7 +268,7 @@ class ClaudeHandlers:
                 if waits.tickets.get(ticket['id']) is live:
                     live.pop('resolving', None)
         if not resolved:
-            self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板'})
+            self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板', 'stale': True})
             return
         try:
             from tatai.core import teams as _teams

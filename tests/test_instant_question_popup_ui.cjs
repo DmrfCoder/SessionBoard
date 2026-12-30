@@ -75,7 +75,7 @@ function fixture(tasks, {guest = false} = {}) {
       return new Promise((resolve, reject) => {
         requests.push({
           path, options, reject,
-          reply: data => resolve({ok: true, text: async () => JSON.stringify(data)}),
+          reply: (data, status = 200) => resolve({ok: status >= 200 && status < 300, status, text: async () => JSON.stringify(data)}),
         });
       });
     },
@@ -266,4 +266,133 @@ test('cold-cache tasks and share guests cannot hydrate a pending question on sel
     assert.equal(f.panel.hidden, true);
     assert.deepEqual(f.questionText(), []);
   }
+});
+
+test('fresh empty task explicitly expects no question IDs and forced reads bypass broker and return data', async () => {
+  const f = fixture([session(A)]);
+  f.run('selected=initialTasks[0].session_id');
+  const normal = f.scope.refreshQuestions();
+  const first = f.latest(questionsPath(A));
+  assert.deepEqual(Array.from(first.options.expectedQuestionIds), []);
+  assert.equal(first.options.bypassBroker, undefined);
+  const forced = f.scope.refreshQuestions({force: true});
+  const latest = f.latest(questionsPath(A));
+  assert.equal(latest.options.bypassBroker, true);
+  assert.deepEqual(Array.from(latest.options.expectedQuestionIds), []);
+  const data = {connected: true, pending: []};
+  latest.reply(data);
+  assert.equal(JSON.stringify(await forced), JSON.stringify(data));
+  first.reply({connected: true, pending: [question('old', '旧问题')]});
+  assert.equal(await normal, null);
+  assert.equal(f.panel.hidden, true);
+});
+
+test('question reads retain legacy, disk cache and guest compatibility and resolve failures to null', async () => {
+  for (const mode of ['legacy', 'cache', 'guest']) {
+    const f = fixture([session(A, null, mode === 'legacy' ? {awaiting: 'question'} : {})], {guest: mode === 'guest'});
+    f.run('selected=initialTasks[0].session_id');
+    if (mode === 'cache') f.run('tasksHydratedFromCache=true');
+    const read = f.scope.refreshQuestions({bypassBroker: true});
+    const request = f.latest(questionsPath(A));
+    assert.equal(request.options.expectedQuestionIds, undefined);
+    assert.equal(request.options.bypassBroker, true);
+    request.reject(Error('无法连接'));
+    assert.equal(await read, null);
+  }
+});
+
+function submittingFixture() {
+  const group = question('expired', '选择档案？');
+  const f = fixture([session(A, group)]), toasts = [], reads = [];
+  let messageReads = 0;
+  f.scope.Tatai = {toast: {show: (...args) => toasts.push(args)}};
+  f.scope.refreshMessages = async () => { messageReads++; };
+  f.scope.select(A);
+  const option = f.elements('input')[0];
+  option.checked = true; option.listeners.get('change')();
+  const refresh = f.scope.refreshQuestions;
+  f.scope.refreshQuestions = opts => { reads.push(opts); return refresh(opts); };
+  const submit = f.elements('form')[0].listeners.get('submit')({preventDefault() {}});
+  return {...f, group, submit, toasts, reads, messageReads: () => messageReads};
+}
+
+function assertStaleCleaned(f) {
+  assert.equal(f.panel.hidden, true);
+  assert.equal(f.run('questionGroups.length'), 0);
+  assert.equal(f.run('questionDrafts.size'), 0);
+  assert.equal(f.run('questionSends.size'), 0);
+  for (const field of ['pending_questions', 'questions_connected', 'awaiting', 'awaiting_ticket', 'needs_input'])
+    assert.equal(f.run(`tasks[0].${field}`), undefined);
+  assert.equal(f.scope.isQuestionAnsweredLocally(A, f.group.id), true);
+  assert.ok(f.reads.some(opts => opts.force === true && opts.bypassBroker === true));
+  assert.ok(f.messageReads() > 0);
+  assert.equal(f.toasts.length, 1);
+  assert.equal(f.toasts[0].length, 1, 'stale notification is not an error toast');
+}
+
+test('structured stale conflict clears the card, drafts and task flags without an error toast', async () => {
+  const f = submittingFixture();
+  f.latest(questionsPath(A), 'POST').reply({error: '此问题已回答或已过期', stale: true}, 409);
+  await f.submit;
+  assertStaleCleaned(f);
+  assert.equal(f.latest(questionsPath(A)).options.bypassBroker, true);
+  f.latest(questionsPath(A)).reply({connected: true, pending: [f.group]});
+  await afterRequests();
+  assert.equal(f.panel.hidden, true, 'late stale payload cannot revive the card');
+});
+
+for (const outcome of ['closed', 'pending', 'disconnected', 'failed', 'unstructured']) {
+  test(`unmarked conflict reconciles live questions before deciding: ${outcome}`, async () => {
+    const f = submittingFixture();
+    f.latest(questionsPath(A), 'POST').reply({error: '原连接错误'}, 409);
+    await afterRequests();
+    assert.equal(f.toasts.length, 0, 'wait for live reconciliation before reporting conflict');
+    const live = f.latest(questionsPath(A));
+    assert.equal(live.options.bypassBroker, true);
+    if (outcome === 'failed') live.reject(Error('拉取失败'));
+    else live.reply(outcome === 'unstructured' ? {} : {
+      connected: outcome !== 'disconnected', pending: outcome === 'pending' ? [f.group] : [],
+    });
+    await f.submit;
+    if (outcome === 'closed') assertStaleCleaned(f);
+    else {
+      assert.equal(f.panel.hidden, false);
+      assert.equal(f.run('questionGroups.length'), 1);
+      assert.equal(f.run('questionDrafts.size'), 1);
+      assert.equal(f.run('questionSends.size'), 0);
+      assert.equal(f.run('tasks[0].awaiting'), 'question');
+      assert.equal(f.scope.isQuestionAnsweredLocally(A, f.group.id), false);
+      assert.deepEqual(f.toasts, [['原连接错误', 'error']]);
+    }
+  });
+}
+
+for (const [status, data, uncertain] of [
+  [409, {error: '结果待确认', uncertain: true, stale: true}, true],
+  [400, {error: '答案格式错误'}, false],
+]) {
+  test(`non-stale submission behavior remains unchanged (${status}, uncertain=${uncertain})`, async () => {
+    const f = submittingFixture();
+    f.latest(questionsPath(A), 'POST').reply(data, status);
+    await f.submit;
+    assert.equal(f.reads.length, 0, 'no stale reconciliation for unrelated or uncertain failures');
+    assert.equal(f.panel.hidden, false);
+    assert.equal(f.run('questionGroups.length'), 1);
+    assert.equal(f.run('questionDrafts.size'), 1);
+    assert.equal(f.run('questionSends.size'), uncertain ? 1 : 0);
+    if (uncertain) assert.equal(f.run('[...questionSends.values()][0].state'), 'uncertain');
+    assert.deepEqual(f.toasts, [[data.error, 'error']]);
+  });
+}
+
+test('fresh question expectations exclude locally answered IDs even when the resulting set is empty', async () => {
+  const group = question('answered', '已回答');
+  const f = fixture([session(A, group)]);
+  f.run('selected=initialTasks[0].session_id');
+  f.scope.rememberAnsweredQuestion(A, group.id);
+  const read = f.scope.refreshQuestions();
+  const request = f.latest(questionsPath(A));
+  assert.deepEqual(Array.from(request.options.expectedQuestionIds), []);
+  request.reply({connected: true, pending: []});
+  await read;
 });

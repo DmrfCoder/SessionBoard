@@ -2870,10 +2870,43 @@ def post_questions(self, path, match):
     if self.current_principal().kind != 'share_guest' and (integrator is not None or teams.is_team_session(sid)):
         sids, sources = _session_question_sources(self, sid)
         if sids:
-            answer_sid, _, _ = _find_session_questions(self.server, sids, sources)
+            answer_sid, q_data, _ = _find_session_questions(self.server, sids, sources)
+            if not (q_data and q_data.get('pending')):
+                disconnected_codex_sid = None
+                for cand_sid in sids:
+                    source = sources.get(cand_sid)
+                    if source is None:
+                        continue
+                    task = source[0]
+                    team_state = ((teams.get_team_session(cand_sid) or {}).get('state') or {}) \
+                        if teams.is_team_session(cand_sid) else {}
+                    if ((task.get('provider') or 'codex') != 'codex'
+                            or task.get('is_team_root') or team_state.get('virtual_root')
+                            or task.get('is_team_worker') or task.get('endpoint') == 'codex_cli'):
+                        continue
+                    probed, _ = _build_session_questions_for_sid(
+                        self.server, cand_sid, *source, probe_native=True,
+                    )
+                    if probed and probed.get('pending'):
+                        answer_sid = cand_sid
+                        break
+                    if probed and probed.get('connected') is False:
+                        disconnected_codex_sid = cand_sid
+                else:
+                    if disconnected_codex_sid is not None:
+                        self.handle_question_answer(disconnected_codex_sid)
+                        return
+                    if getattr(self, 'headers', None) is not None and not self.valid_write_origin():
+                        self.send_json(403, {'error': 'origin'})
+                        return
+                    self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板', 'stale': True})
+                    return
             self._routed_antigravity_desktop_question = answer_sid != sid
         elif integrator is not None:
-            self.send_json(409, {'error': '当前没有待回答的问题'})
+            if getattr(self, 'headers', None) is not None and not self.valid_write_origin():
+                self.send_json(403, {'error': 'origin'})
+                return
+            self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板', 'stale': True})
             return
     self.handle_question_answer(answer_sid)
     if (target and target != sid) or answer_sid != sid:

@@ -26,7 +26,7 @@ import antigravity_hook_dispatch
 import antigravity_launch
 import antigravity_sessions
 import app_server_bridge
-from app_questions import QuestionError
+from app_questions import QuestionError, QuestionService
 import claude_hook
 import claude_hook_dispatch
 import claude_sessions
@@ -997,6 +997,80 @@ class G16CodexQuestionCardTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
+    def test_question_service_missing_group_marks_stale(self):
+        client = MagicMock()
+        client.__enter__.return_value = client
+        client.snapshot.return_value = {}
+        service = QuestionService(client_factory=Mock(return_value=client))
+        with self.assertRaises(QuestionError) as caught:
+            service.answer('sid', {'question_id': 'closed', 'turn_id': 'old',
+                                   'answers': {'q0': '继续'}, 'client_request_id': 'request-0001'})
+        self.assertIs(caught.exception.stale, True)
+        client.request.assert_not_called()
+        self.assertFalse(service.submissions)
+
+    def test_stale_virtual_answer_keeps_browser_validation(self):
+        for error, expected in ((PermissionError('origin'), 403), (ValueError('content type'), 400)):
+            with self.subTest(expected=expected):
+                sid = 'virtual-validation-answer'
+                h = object.__new__(web_handler.Handler)
+                h.read_browser_json = Mock(side_effect=error)
+                h.send_json = Mock()
+                h.send_error = Mock()
+                h.server = SimpleNamespace(lock=threading.Lock(),
+                                           sessions={sid: {'provider': 'team', 'is_team_root': True}},
+                                           followups={}, questions=Mock())
+                h.handle_question_answer(sid)
+                if expected == 403:
+                    h.send_error.assert_called_once_with(403)
+                else:
+                    self.assertEqual(h.send_json.call_args.args[0], 400)
+                h.server.questions.answer.assert_not_called()
+
+    def test_cli_and_team_worker_empty_bridge_never_use_app_ipc(self):
+        for task in ({'provider': 'codex', 'endpoint': 'codex_cli'},
+                     {'provider': 'codex', 'is_team_worker': True}):
+            for expired in (False, True):
+                for has_bridge in (False, True):
+                    with self.subTest(task=task, expired=expired, has_bridge=has_bridge):
+                        sid = 'stale-codex-cli-answer'
+                        bridge = Mock(spec=app_server_bridge.AppServerBridge)
+                        bridge.pending_questions.return_value = []
+                        bridge.was_question_expired.return_value = expired
+                        h = object.__new__(web_handler.Handler)
+                        h.read_browser_json = Mock(return_value={'question_id': 'closed', 'answers': {'q0': '继续'}})
+                        h.send_json = Mock()
+                        h.server = SimpleNamespace(
+                            lock=threading.Lock(), sessions={sid: task},
+                            followups={sid: {'bridge': bridge}} if has_bridge else {}, questions=Mock(),
+                        )
+                        h.handle_question_answer(sid)
+                        self.assertEqual(h.send_json.call_args.args[0], 409)
+                        self.assertIs(h.send_json.call_args.args[1].get('stale'), True)
+                        h.server.questions.answer.assert_not_called()
+                        h.server.questions.get.assert_not_called()
+
+    def test_question_error_stale_flag_preserves_real_connection_errors(self):
+        for exc, expected in ((QuestionError('此问题已回答或已过期', stale=True), True),
+                              (QuestionError('Codex App 问题连接暂不可用'), False)):
+            with self.subTest(expected=expected):
+                sid = 'real-codex-desktop-answer'
+                h = object.__new__(web_handler.Handler)
+                h.read_browser_json = Mock(return_value={'question_id': 'closed', 'answers': {'q0': '继续'}})
+                h.send_json = Mock()
+                h.server = SimpleNamespace(lock=threading.Lock(), sessions={sid: {'provider': 'codex'}},
+                                           followups={}, questions=Mock())
+                h.server.questions.answer.side_effect = exc
+                with patch.object(followup_handlers, '_native_question_groups', return_value=[]):
+                    h.handle_question_answer(sid)
+                self.assertEqual(h.send_json.call_args.args[0], 409)
+                body = h.send_json.call_args.args[1]
+                self.assertEqual(body['error'], str(exc))
+                if expected:
+                    self.assertIs(body.get('stale'), True)
+                else:
+                    self.assertNotIn('stale', body)
+
     def test_auto_resolution_ms_expires_pending_question_and_rejects_late_answer(self):
         log_out = self.root / 'auto_res_rpc.jsonl'
         fake_codex = _write_fake_codex(
@@ -1076,6 +1150,7 @@ for raw in sys.stdin:
         h.handle_question_answer('44441111-2222-4333-8444-555555555555')
         app_questions_mock.answer.assert_not_called()
         self.assertEqual(h.send_json.call_args.args[0], 409)
+        self.assertIs(h.send_json.call_args.args[1].get('stale'), True)
 
     def test_is_other_propagated_and_free_text_answers_accepted(self):
         log_out = self.root / 'is_other_rpc.jsonl'
