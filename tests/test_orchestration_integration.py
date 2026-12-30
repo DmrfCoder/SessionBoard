@@ -29,6 +29,9 @@ from tatai.web.handlers import worktree as worktree_handlers
 
 class OrchestrationIntegrationTests(unittest.TestCase):
     def setUp(self):
+        proposal_isolation = patch.dict(os.environ, TOWER_PROPOSAL_REVIEW_ENABLED='0')
+        proposal_isolation.start()
+        self.addCleanup(proposal_isolation.stop)
         model_catalog = patch.object(Board, 'available_models', return_value=[
             {'id': 'gpt-6.2-sol', 'default_effort': 'medium', 'efforts': ['low', 'medium', 'high', 'xhigh']}])
         model_catalog.start()
@@ -280,7 +283,7 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         self.assertEqual(result['reply_meta']['probe_wait']['label'], 'ready')
 
     def test_dag_review_pipeline_and_live_downstream_checkpoint(self):
-        cfg = dict(self.cfg, auto_chain=False, orchestration_control_enabled=True)
+        cfg = dict(self.cfg, auto_chain=False, sync_auto_review=True, orchestration_control_enabled=True)
         teams.enable_team_session(self.sid, cfg)
         lead_calls, checkpoints, review_calls = [], [], []
         original_execute = team_orchestrator._execute_role_step
@@ -400,7 +403,7 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         for bad_status in (None, 'blocked', 'REVISE'):
             with self.subTest(bad_status=bad_status):
                 sid = self.sid + '-' + str(bad_status)
-                cfg = dict(self.cfg, auto_chain=False, orchestration_control_enabled=True)
+                cfg = dict(self.cfg, auto_chain=False, sync_auto_review=True, orchestration_control_enabled=True)
                 cfg['roles'] = [dict(r, host='codex', model='gpt-6.1-sol', effort='high') if r['id'] == 'lead' else dict(r)
                                 for r in self.cfg['roles']]
                 teams.enable_team_session(sid, cfg)
@@ -913,7 +916,7 @@ class OrchestrationIntegrationTests(unittest.TestCase):
 
     def test_structured_dag_routes_tiered_roles_and_preserves_node_metadata(self):
         cfg = teams.tiered_dev_preset()
-        cfg.update(entry_role='lead', coordinator_role='lead', auto_chain=False,
+        cfg.update(entry_role='lead', coordinator_role='lead', auto_chain=False, sync_auto_review=True,
                    orchestration_control_enabled=True, final_gate={'enabled': False})
         cfg['roles'].append(next(r for r in self.cfg['roles'] if r['id'] == 'lead'))
         for role in cfg['roles']:

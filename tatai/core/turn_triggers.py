@@ -114,6 +114,12 @@ def build_async_watch_trigger(job, run, *, prompt, context, remaining_wakeups=No
         'team_controller_role_id': controller,
         'team_escalated_to_coordinator': meta.get('team_escalated_to_coordinator') is True,
     } if controller else {}
+    inspector = (_text(meta.get('inspector_role_id')).strip()
+                 or _text(meta.get('team_inspector_role_id')).strip())
+    if inspector:
+        controller_state['team_inspector_role_id'] = inspector
+    if meta.get('disable_light_inspector') is True:
+        controller_state['disable_light_inspector'] = True
     if watch_trigger == 'periodic_check':
         controller_state.update(watch_mode='periodic', silent_trigger=True)
     elif (job.get('job_kind') == 'async_watch' and job.get('target_kind') == 'session_followup'
@@ -159,11 +165,20 @@ def build_post_deploy_continue_trigger(pending, *, prompt=''):
     receipt = pending.get('receipt')
     batch = f'第 {seq} 批' if _detail_text(seq) else ''
     summary = ' · '.join(filter(None, ('Tower 发布终态回执', batch, _text(state).strip())))
+    verification = {}
+    if isinstance(pending.get('post_verify'), list) and pending['post_verify']:
+        verification = dict(
+            post_verify=pending['post_verify'],
+            post_verify_auto_close=bool(pending.get('post_verify_auto_close')),
+            continue_after_deploy=bool(pending.get('continue_after_deploy')),
+            handoff_role_id=_text(pending.get('handoff_role_id')).strip(),
+        )
     return build_trigger_payload(
         'post_deploy_continue', summary=summary, prompt=prompt, raw_context=receipt,
         details=_details(('批次', batch), ('批次状态', state), ('结算结果', outcome),
                          ('部署后提交', commit), ('部署回执', receipt)),
         batch_seq=seq, batch_state=state, outcome=outcome, post_deploy_commit=commit, receipt=receipt,
+        **verification,
     )
 
 

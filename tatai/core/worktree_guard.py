@@ -11,6 +11,7 @@ WORKTREE_CONTEXT_INTRO = '本会话在 Tower Git Worktree 隔离目录 '
 WORKTREE_STATUS_MARKER = '<tower-worktree-status>'
 WORKTREE_STATUS_END = '</tower-worktree-status>'
 DEPLOY_HANDOFF_TAG = 'tower-deploy-after-merge'
+POST_DEPLOY_VERIFY_TAG = 'tower-post-deploy-verify'
 MERGE_HANDOFF_TAG = 'tower-merge-to-main'
 CANCEL_DEPLOY_CALLBACK_TAG = 'tower-cancel-deploy-callback'
 POST_DEPLOY_REPORT_TAG = 'tower-post-deploy-report'
@@ -75,20 +76,20 @@ _MERGE_DELIVERY_GUIDANCE = (
     '代码已完成并验证、适合合回但暂不部署时，在最终回复末尾单独一行附上 '
     f'<{MERGE_HANDOFF_TAG} />，Tower 仅合回主干。'
 )
-_DEPLOY_DELIVERY_DETAILS = (
+_LEGACY_DEPLOY_DELIVERY_DETAILS = (
     '标签摘要仅写主干部署目标与基础健康核验。若部署后仍需唤醒原隔离会话继续验收或迭代，请改用 '
     f'<{DEPLOY_HANDOFF_TAG} continue="true">部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
 )
 _PREVIOUS_AUTONOMOUS_MERGE_HANDOFF_GUIDANCE = (
     '本会话已授权你自主决定何时合回主干，自动部署已关闭。'
-    + _HOLD_DELIVERY_GUIDANCE + _MERGE_DELIVERY_GUIDANCE + _REPO_DEPLOY_HANDOFF + _DEPLOY_DELIVERY_DETAILS
+    + _HOLD_DELIVERY_GUIDANCE + _MERGE_DELIVERY_GUIDANCE + _REPO_DEPLOY_HANDOFF + _LEGACY_DEPLOY_DELIVERY_DETAILS
 )
 _PREVIOUS_AUTONOMOUS_DEPLOY_HANDOFF_GUIDANCE = (
     '本会话已授权你自主决定何时合回主干与部署。'
     + _HOLD_DELIVERY_GUIDANCE + _MERGE_DELIVERY_GUIDANCE
     + '代码已完成并验证、符合用户意图且适合上线时，无需询问是否部署，在最终回复末尾单独一行附上 '
     f'<{DEPLOY_HANDOFF_TAG}>部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
-    + _DEPLOY_DELIVERY_DETAILS
+    + _LEGACY_DEPLOY_DELIVERY_DETAILS
 )
 _DEPLOY_HANDOFF_DISPOSITION_GUIDANCE = (
     '上线对象是主干最新提交。隔离分支没有新改动且仅凭自动部署授权时，只有该提交尚未成功部署才会执行。'
@@ -105,8 +106,19 @@ _PREVIOUS_MERGE_ONLY_HANDOFF_GUIDANCE = _PREVIOUS_AUTONOMOUS_MERGE_HANDOFF_GUIDA
 _PREVIOUS_AUTO_DISPOSITION_HANDOFF_GUIDANCE = (
     _PREVIOUS_AUTONOMOUS_DEPLOY_HANDOFF_GUIDANCE + _DEPLOY_HANDOFF_DISPOSITION_GUIDANCE
 )
-MERGE_ONLY_HANDOFF_GUIDANCE = _PREVIOUS_MERGE_ONLY_HANDOFF_GUIDANCE + _APP_DISTRIBUTION_HANDOFF_GUIDANCE
-AUTO_DEPLOY_HANDOFF_GUIDANCE = _PREVIOUS_AUTO_DISPOSITION_HANDOFF_GUIDANCE + _APP_DISTRIBUTION_HANDOFF_GUIDANCE
+_DEPLOY_DELIVERY_DETAILS = _LEGACY_DEPLOY_DELIVERY_DETAILS + (
+    f'可在部署标签正文附上 <{POST_DEPLOY_VERIFY_TAG}>JSON 步骤列表</{POST_DEPLOY_VERIFY_TAG}>，'
+    '预设部署后只读验收链（最多6步，仅 ops/research/review）；全部通过默认收口，'
+    'continue="true" 默认继续，可用 auto_close="true|false" 显式指定。'
+)
+MERGE_ONLY_HANDOFF_GUIDANCE = (
+    _PREVIOUS_MERGE_ONLY_HANDOFF_GUIDANCE + _APP_DISTRIBUTION_HANDOFF_GUIDANCE
+    + _DEPLOY_DELIVERY_DETAILS[len(_LEGACY_DEPLOY_DELIVERY_DETAILS):]
+)
+AUTO_DEPLOY_HANDOFF_GUIDANCE = (
+    _PREVIOUS_AUTO_DISPOSITION_HANDOFF_GUIDANCE + _APP_DISTRIBUTION_HANDOFF_GUIDANCE
+    + _DEPLOY_DELIVERY_DETAILS[len(_LEGACY_DEPLOY_DELIVERY_DETAILS):]
+)
 HOLD_ONLY_HANDOFF_GUIDANCE = (
     '本会话未开启自动合回。改动完成后留在隔离分支，由用户手动合并或在后续回合处理。'
     f'不要添加 <{MERGE_HANDOFF_TAG} /> 或部署交接标签。'
@@ -128,6 +140,8 @@ WORKTREE_DEPLOY_NOTICES = (
 )
 DEPLOY_HANDOFF_GUIDANCES = (
     MERGE_ONLY_HANDOFF_GUIDANCE, AUTO_DEPLOY_HANDOFF_GUIDANCE, HOLD_ONLY_HANDOFF_GUIDANCE,
+    _PREVIOUS_MERGE_ONLY_HANDOFF_GUIDANCE + _APP_DISTRIBUTION_HANDOFF_GUIDANCE,
+    _PREVIOUS_AUTO_DISPOSITION_HANDOFF_GUIDANCE + _APP_DISTRIBUTION_HANDOFF_GUIDANCE,
     _PREVIOUS_MERGE_ONLY_HANDOFF_GUIDANCE + _CONTEXT_DEPLOY_RECEIPT_GUIDANCE,
     _PREVIOUS_AUTO_DISPOSITION_HANDOFF_GUIDANCE + _CONTEXT_DEPLOY_RECEIPT_GUIDANCE,
     _PREVIOUS_MERGE_ONLY_HANDOFF_GUIDANCE, _PREVIOUS_AUTO_DISPOSITION_HANDOFF_GUIDANCE,
@@ -150,6 +164,13 @@ _HANDOFF_BLOCK = re.compile(
     rf'<{DEPLOY_HANDOFF_TAG}(?P<attrs>(?:[ \t]+{_HANDOFF_ATTRIBUTE.pattern})*)[ \t]*>'
     rf'(?P<summary>.*?)</{DEPLOY_HANDOFF_TAG}>',
     re.IGNORECASE | re.DOTALL,
+)
+_POST_DEPLOY_VERIFY_BLOCK = re.compile(
+    rf'<{POST_DEPLOY_VERIFY_TAG}>(?P<payload>.*?)</{POST_DEPLOY_VERIFY_TAG}>',
+    re.IGNORECASE | re.DOTALL,
+)
+_POST_DEPLOY_VERIFY_MARKER = re.compile(
+    rf'</?{POST_DEPLOY_VERIFY_TAG}(?=$|[^\w:-])', re.IGNORECASE,
 )
 _MERGE_HANDOFF_OPEN = re.compile(rf'<{MERGE_HANDOFF_TAG}(?=$|[^\w:-])', re.IGNORECASE)
 _MERGE_HANDOFF_BLOCK = re.compile(
@@ -426,9 +447,71 @@ def _handoff_openings(prose, pattern):
     ]
 
 
+def _normalize_post_deploy_verify(payload):
+    """Validate a bounded read-only DAG; never silently drop invalid input."""
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('duplicate field')
+            result[key] = value
+        return result
+
+    items = json.loads(payload, object_pairs_hook=unique_object)
+    if not isinstance(items, list) or not 1 <= len(items) <= 6:
+        raise ValueError('expected 1..6 steps')
+    steps, ids = [], set()
+    allowed = {'id', 'to', 'mode', 'brief', 'depends_on', 'effort'}
+    for index, item in enumerate(items, 1):
+        if not isinstance(item, dict) or set(item) - allowed:
+            raise ValueError('unknown field or non-object step')
+        step = dict(item)
+        identifier = step.get('id', f'verify-{index}')
+        if (not isinstance(identifier, str) or not identifier or len(identifier) > 64
+                or any(char.isspace() for char in identifier) or identifier in ids):
+            raise ValueError('invalid step id')
+        ids.add(identifier)
+        step['id'] = identifier
+        if 'to' in step:
+            if not isinstance(step['to'], str):
+                raise ValueError('invalid target')
+            step['to'] = step['to'].strip().lstrip('@')
+            if not step['to'] or len(step['to']) > 64:
+                raise ValueError('invalid target')
+        mode = step.get('mode', 'ops')
+        if not isinstance(mode, str) or mode not in {'ops', 'research', 'review'}:
+            raise ValueError('invalid mode')
+        step['mode'] = mode
+        brief = step.get('brief')
+        if not isinstance(brief, str) or not brief.strip() or len(brief) > 1200:
+            raise ValueError('invalid brief')
+        step['brief'] = brief.strip()
+        dependencies = step.get('depends_on', [])
+        if (not isinstance(dependencies, list)
+                or any(not isinstance(dep, str) for dep in dependencies)):
+            raise ValueError('invalid dependencies')
+        step['depends_on'] = dependencies
+        if 'effort' in step and (not isinstance(step['effort'], str)
+                                or step['effort'] not in {'low', 'medium', 'high'}):
+            raise ValueError('invalid effort')
+        steps.append(step)
+    for step in steps:
+        if any(dep not in ids or dep == step['id'] for dep in step['depends_on']):
+            raise ValueError('unknown or self dependency')
+    resolved = set()
+    while len(resolved) < len(steps):
+        ready = {step['id'] for step in steps if step['id'] not in resolved
+                 and set(step['depends_on']) <= resolved}
+        if not ready:
+            raise ValueError('cyclic dependencies')
+        resolved.update(ready)
+    return steps
+
+
 def _deploy_handoff(text):
     """Read a standalone trailing handoff and explain rejected protocol declarations."""
-    empty = {'summary': '', 'continue_after_deploy': False, 'rejected_reason': '', 'warning': ''}
+    empty = {'summary': '', 'continue_after_deploy': False, 'post_verify': [],
+             'post_verify_auto_close': False, 'rejected_reason': '', 'warning': ''}
     if not isinstance(text, str) or WORKTREE_CONTEXT_MARKER in text:
         return empty, None
     prose = _request_prose(text)
@@ -449,13 +532,35 @@ def _deploy_handoff(text):
         return rejected('not_trailing', '请将交接标签独立放在回复末尾。')
     start, end = match.span('summary')
     summary = text[start:end].strip()
+    post_verify = []
+    markers = list(_POST_DEPLOY_VERIFY_MARKER.finditer(summary))
+    if markers:
+        blocks = list(_POST_DEPLOY_VERIFY_BLOCK.finditer(summary))
+        if len(markers) != 2 or len(blocks) != 1:
+            return rejected('invalid_post_verify', '后置验收链必须完整闭合且仅允许一处，不能嵌套。')
+        block = blocks[0]
+        try:
+            post_verify = _normalize_post_deploy_verify(block['payload'])
+        except (ValueError, TypeError, RecursionError):
+            return rejected('invalid_post_verify', '后置验收链 JSON 或只读步骤、依赖关系无效。')
+        summary = (summary[:block.start()] + summary[block.end():]).strip()
     if summary.strip('<>[]{}\x60 ').lower() in {'', '...', '…', '部署要求摘要', '部署摘要', 'summary', 'deployment summary'}:
         return rejected('placeholder_summary', '请填写实际部署目标和要求。')
     continuations = [attr['value'].strip('"\x27').lower() for attr in _HANDOFF_ATTRIBUTE.finditer(match['attrs'])
                      if attr['name'].lower() == 'continue']
     if len(continuations) > 1:
         return rejected('duplicate_continue', 'continue 属性只能填写一次。')
-    return {**empty, 'summary': summary[:1200], 'continue_after_deploy': continuations in (['true'], ['1'], ['yes'])}, match
+    auto_close = [attr['value'].strip('"\x27').lower() for attr in _HANDOFF_ATTRIBUTE.finditer(match['attrs'])
+                  if attr['name'].lower() == 'auto_close']
+    if len(auto_close) > 1:
+        return rejected('duplicate_auto_close', 'auto_close 属性只能填写一次。')
+    if auto_close and auto_close[0] not in {'true', 'false', '1', '0', 'yes', 'no'}:
+        return rejected('invalid_auto_close', 'auto_close 必须为布尔值。')
+    continue_after_deploy = continuations in (['true'], ['1'], ['yes'])
+    return {**empty, 'summary': summary[:1200], 'continue_after_deploy': continue_after_deploy,
+            'post_verify': post_verify,
+            'post_verify_auto_close': (auto_close[0] in {'true', '1', 'yes'} if auto_close
+                                       else bool(post_verify) and not continue_after_deploy)}, match
 
 
 def parse_worktree_deploy_handoff(text):
@@ -519,12 +624,14 @@ def parse_worktree_delivery_decision(text):
     merge = parse_worktree_merge_handoff(text)
     decision = {
         'action': 'hold', 'summary': '', 'continue_after_deploy': False,
+        'post_verify': [], 'post_verify_auto_close': False,
         'rejected_reason': '', 'warning': '', 'deploy_parsed': deploy, 'merge_parsed': merge,
     }
     if (deploy['summary'] or deploy['rejected_reason']) and (merge['requested'] or merge['rejected_reason']):
         decision.update(rejected_reason='conflicting_tags', warning='交付交接未生效：不能同时输出合回标签与部署交接标签。')
     elif deploy['summary']:
-        decision.update(action='deploy', summary=deploy['summary'], continue_after_deploy=deploy['continue_after_deploy'])
+        decision.update(action='deploy', summary=deploy['summary'], continue_after_deploy=deploy['continue_after_deploy'],
+                        post_verify=deploy['post_verify'], post_verify_auto_close=deploy['post_verify_auto_close'])
     elif merge['requested']:
         decision.update(action='merge', summary=merge['summary'])
     elif rejected := next((parsed for parsed in (deploy, merge) if parsed['rejected_reason']), None):

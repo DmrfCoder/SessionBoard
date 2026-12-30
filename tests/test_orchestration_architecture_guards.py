@@ -97,7 +97,7 @@ class ArchitectureGuards(unittest.TestCase):
             compaction_count=2, last_injected_compaction_count=2)['static_rules'], '')
 
     def test_outer_compact_prompt_budget_and_hot_zero_overhead(self):
-        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '7')
+        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '8')
         config = teams.tiered_dev_preset()
         cases = [('3-1', dict(is_coordinator=True)), ('2-2', dict(is_coordinator=True)),
                  ('2-2', dict(action_mode='review')), ('2-1', dict(action_mode='code')),

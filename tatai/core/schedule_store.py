@@ -457,9 +457,27 @@ def _root_id(value):
 def _watch_metadata(value, previous):
     text_fields = ('summary', 'stage', 'next_action', 'parent_job_id', 'parent_run_id')
     list_fields = ('external_ids', 'artifact_paths')
-    if not isinstance(value, dict) or value.keys() - set(text_fields + list_fields + ('handoff_at', 'backoff_intervals')):
+    if not isinstance(value, dict) or value.keys() - set(text_fields + list_fields + (
+            'handoff_at', 'backoff_intervals', 'inspector_role_id', 'disable_light_inspector')):
         raise ScheduleValidationError('watch_meta 包含无效字段')
     meta = dict(previous or {})
+    if 'inspector_role_id' in value:
+        role_id = value['inspector_role_id']
+        if role_id is not None:
+            if not isinstance(role_id, str) or '\n' in role_id or '\r' in role_id:
+                raise ScheduleValidationError('watch_meta.inspector_role_id 必须为无换行的字符串')
+            role_id = role_id.strip()
+            if len(role_id) > 64:
+                raise ScheduleValidationError('watch_meta.inspector_role_id 长度不得超过 64')
+        meta['inspector_role_id'] = role_id or None
+    else:
+        meta.setdefault('inspector_role_id', None)
+    if 'disable_light_inspector' in value:
+        if type(value['disable_light_inspector']) is not bool:
+            raise ScheduleValidationError('watch_meta.disable_light_inspector 必须为布尔值')
+        meta['disable_light_inspector'] = value['disable_light_inspector']
+    else:
+        meta.setdefault('disable_light_inspector', False)
     if 'backoff_intervals' in value:
         intervals = value['backoff_intervals']
         if not isinstance(intervals, list) or not 1 <= len(intervals) <= 8:
@@ -1539,7 +1557,8 @@ def _update_watch_metadata(conn, job, meta, **fields):
 
 
 def mark_watch_handoff(job_id, *, at=None, summary=None, team_controller_role_id=None,
-                       team_escalated_to_coordinator=None, update_handoff_at=True):
+                       team_escalated_to_coordinator=None, update_handoff_at=True,
+                       team_inspector_role_id=None):
     _check_job_id(job_id)
     now = _now(at)
     with _connection(write=True) as conn:
@@ -1550,6 +1569,8 @@ def mark_watch_handoff(job_id, *, at=None, summary=None, team_controller_role_id
         if update_handoff_at:
             meta['handoff_at'] = now
         _apply_watch_controller(meta, team_controller_role_id, team_escalated_to_coordinator)
+        if isinstance(team_inspector_role_id, str) and team_inspector_role_id.strip():
+            meta['team_inspector_role_id'] = team_inspector_role_id.strip()
         summary = (summary or '').strip()
         if summary and not (meta.get('summary') or '').strip():
             meta['summary'] = summary

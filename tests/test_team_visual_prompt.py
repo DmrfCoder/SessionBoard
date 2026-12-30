@@ -253,10 +253,10 @@ class TeamVisualPromptTests(unittest.TestCase):
                                            prior_review_findings=prior, user_input=False)
             self.assertNotIn('上轮审查发现：', prompt)
 
-    def test_prior_hot_sessions_upgrade_to_v7_once_then_return_to_zero(self):
-        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '7')
+    def test_prior_hot_sessions_upgrade_to_v8_once_then_return_to_zero(self):
+        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '8')
         for old_version, role_id, rule, options in (
-            (version, role_id, rule, options) for version in ('3', '4', '5', '6')
+            (version, role_id, rule, options) for version in ('3', '4', '5', '6', '7')
             for role_id, rule, options in (
                 ('3-1', teams._COMPACT_DESIGN_CONFIRM_RULE, dict(is_coordinator=True)),
                 ('3-1', teams._COMPACT_COORD_GOVERNANCE_RULE, dict(is_coordinator=True)),

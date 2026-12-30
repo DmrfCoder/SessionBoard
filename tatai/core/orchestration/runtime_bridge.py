@@ -16,7 +16,6 @@ _local = threading.local()
 _lock = threading.RLock()
 def _db_path(data_dir=None): return Path(data_dir or paths.DATA_DIR) / 'orchestration.sqlite3'
 def _store(data_dir=None): return OrchestrationStore(_db_path(data_dir))
-
 def _latest_run(store, root_sid):
     row = store._db.execute('SELECT run_id FROM orch_runs WHERE root_session_id=? ORDER BY created_at DESC LIMIT 1', (root_sid,)).fetchone()
     return store.get_run(row[0]) if row else None
@@ -58,7 +57,6 @@ def begin_step_control_session(root_sid, role_id, *, is_coordinator, node_id=Non
             'TOWER_TEAM_IS_COORDINATOR': '1' if is_coordinator else '0',
             'TOWER_BOARD_URL': board_url or 'http://127.0.0.1:' + str(paths.PORT),
             'TOWER_BOARD_TOKEN_FILE': str(token_file or Path(paths.DATA_DIR) / 'token')}
-
 def finish_step_control_session(step_token, run_id):
     desktop_auth.unregister_step_token(step_token)
     with closing(_store()) as store, store.transaction():
@@ -204,7 +202,6 @@ def finish_current_step():
         _local.used_desktop_mcp = desktop_auth.used_desktop_mcp(token)
         _local.intents = finish_step_control_session(token, env['TOWER_TEAM_RUN_ID'])
     return _local.intents
-
 def _step_conversation_ids(board, sid, role, bound, team_info, *, is_coordinator=False):
     sessions = getattr(board, 'sessions', None) or {}
     root_native = (sessions.get(sid) or {}).get('native_session_id') if isinstance(sid, str) and isinstance(sessions.get(sid), dict) else None
@@ -237,6 +234,7 @@ def controlled_step(function):
         if task_kind not in ('research', 'plan', 'code', 'ops', 'review', 'integrate'):
             task_kind = 'plan'
         team_info = teams.get_team_session(sid) or {}
+        if bound.get('dynamic_controller') and cfg.get('mode') != 'pipeline' and teams.is_execution_steward_role(cfg, team_info.get('state'), role['id']): coordinator = True
         turn_seq = bound.get('turn_start_seq') or team_info.get('state', {}).get('turn_start_seq', 0)
         started_at = time.time()
         with _lock, closing(_store()) as store, store.transaction():
@@ -328,6 +326,8 @@ def project_control_intents(intents, cfg):
                 out['has_dependencies'] = out['has_dependencies'] or bool(deps)
                 target = next((r for r in roles if task.get('target_role') in
                                (r['id'], r.get('mention'), '@' + r.get('mention', ''), r.get('name'), '@' + r.get('name', ''))), None)
+                if task.get('handoff_steward') is True and str(task.get('target_role') or '').strip().lower() in ('', 'auto', 'steward'):
+                    target = teams.resolve_execution_steward_role(cfg, teams.coordinator_role_id(cfg)) or dict(id='__auto_steward__', mention='steward', name='执行领班')
                 if teams.is_manual_only_role(target):
                     out['delegation_diagnostics'].append({'reason': f'角色 @{target["mention"]} 仅限用户手动 @ 触发，禁止自动派单'})
                     cancel_dispatch_nodes(intent.run_id, [nid], reason='manual_only')
@@ -344,7 +344,7 @@ def project_control_intents(intents, cfg):
                          **({'session_mode': smode} if smode != 'auto' else {})}
                 rmeta = {'action_mode': task['task_kind'], **({'depends_on': deps} if deps else {}),
                          **({'session_mode': smode} if smode != 'auto' else {})}
-                rmeta.update({k: task[k] for k in ('effort_reason', 'confirm_design', 'escalation_reason') if k in task})
+                rmeta.update({k: task[k] for k in ('effort_reason', 'confirm_design', 'escalation_reason', 'handoff_steward') if k in task})
                 level = teams.normalize_role_level(task.get('level'))
                 if level:
                     rmeta['level'] = level

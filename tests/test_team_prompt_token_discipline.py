@@ -120,7 +120,7 @@ class TeamPromptTokenDisciplineTests(unittest.TestCase):
 
     def test_proposal_self_check_is_short_and_architect_only_in_compact_rules(self):
         self.assertLessEqual(len(teams._COMPACT_PROPOSAL_SELF_CHECK_RULE), 95)
-        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '7')
+        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '8')
         for role_id, coordinator, frontline in (('3-1', True, False), ('2-2', True, True),
                                                 ('2-1', False, False)):
             with self.subTest(role=role_id):

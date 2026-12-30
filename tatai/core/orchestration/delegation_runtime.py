@@ -1,0 +1,201 @@
+"""Bounded, host-neutral evidence handoffs and fail-closed delegation decisions."""
+import json
+import posixpath
+from tatai.core import turn_triggers, worktree_guard
+
+_CONTROL = '<' + 'tower-'
+
+
+def _text(result):
+    return str(result.get('clean_reply') or result.get('raw_reply') or result.get('summary') or '')
+
+
+def _role_label(role):
+    return '@' + str(role.get('mention') or role.get('id') or '') + ' ' + str(role.get('name') or '')
+
+
+def _result_failed(result, *, allow_audit_artifacts=False):
+    meta = result.get('reply_meta') or {}
+    writes = [*(result.get('changed_files') or []), *(meta.get('changed_files') or [])]
+    if allow_audit_artifacts:
+        writes = [p for p in writes if not isinstance(p, str) or not posixpath.normpath(p).startswith('.ui-audit/')]
+    return bool(meta.get('worker_error') or result.get('worker_error') or result.get('error')
+                or result.get('probe_error') or writes or meta.get('step_status') in ('failed', 'blocked', 'canceled')
+                or result.get('status') in ('failed', 'blocked', 'canceled')
+                or str(result.get('verdict') or meta.get('verdict') or '').upper() in ('REVISE', 'ALERT'))
+
+
+def build_dag_upstream_handoff_block(dep_ids, sub_results, deflected_ids, item_map, *, max_per_dep=1200, max_total=3200):
+    blocks = []
+    for dep in dep_ids:
+        item = item_map.get(dep)
+        label = item[0] if isinstance(item, tuple) else dep
+        raw = sub_results.get(dep)
+        if dep in deflected_ids:
+            block = f'节点 {label} ({dep})：上游同步审查已转轨异步审查，非已通过。'
+        elif raw:
+            if isinstance(raw, tuple):
+                role, _, _, label, result = raw
+            else:
+                role, result = raw.get('role', {}), raw.get('result', raw)
+            meta = result.get('reply_meta') or {}
+            status = meta.get('step_status') or result.get('status') or ('failed' if meta.get('worker_error') else 'ok')
+            files = result.get('changed_files') or meta.get('changed_files') or []
+            verdict = result.get('verdict') or meta.get('verdict') or ''
+            block = (f'节点 {label} | {_role_label(role)} | 状态 {status} | 评审 {verdict}\n'
+                     f'node_id={dep}；按需用 tower_read_context(kind="node_receipt", node_id="{dep}") 取全文。\n'
+                     f'变更文件：{", ".join(map(str, files[:20])) or "无"}\n上游原始回执：{_text(result)}')
+        else:
+            block = f'节点 {label} ({dep})：缺少上游回执，禁止推测成功。'
+        blocks.append(block[:max(0, max_per_dep)])
+    return ('【直接上游精准交接】\n' + '\n\n'.join(blocks))[:max(0, max_total)] if blocks else ''
+
+
+def build_watch_inspector_prompt(base_instruction, saved_controller_role):
+    return (f'{base_instruction}\n\n只读巡检；原决策主控 {_role_label(saved_controller_role)}。'
+            '严禁改文件/配置/重复提交作业。明确仍正常等待且无异常时，仅输出 '
+            f'{_CONTROL}watch-still-waiting summary="客观进度" />。'
+            '已完成、出错、停滞、缺工具权限或无法判定时，禁止 still-waiting，保留原始发现并附 '
+            f'{_CONTROL}watch-escalate reason="原因" />。')
+
+
+def evaluate_watch_inspector_result(inspector_res, *, unexpected_writes=()):
+    if not isinstance(inspector_res, dict):
+        return 'escalate', '巡检无有效回执'
+    text = _text(inspector_res)
+    meta = inspector_res.get('reply_meta') or {}
+    control_text = '\n'.join((text, str(inspector_res.get('raw_reply') or ''),
+                               str(meta.get('_worktree_merge_control') or ''), str(meta.get('_worktree_deploy_control') or '')))
+    parsed = turn_triggers.parse_watch_control_tags(control_text)
+    unsafe = any(_CONTROL + tag in control_text.lower() for tag in (
+        'watch-escalate', 'deploy', 'merge', 'post-deploy', 'checkpoint', 'design-confirm', 'confirm', 'question',
+        'delegate', 'async-handoff', 'probe', 'spec', 'wait', 'handoff', 'cancel', 'worktree'))
+    if (not _result_failed(inspector_res) and not unexpected_writes and not unsafe
+            and not inspector_res.get('control_intents') and not inspector_res.get('delegations')
+            and not inspector_res.get('delegation_diagnostics') and not inspector_res.get('blocked_escalations')
+            and not inspector_res.get('design_confirm_requested') and not inspector_res.get('async_handoff')
+            and not meta.get('worker_error') and parsed['still_waiting'] and not parsed['done']):
+        return 'quiet_noop', parsed['summary']
+    return 'escalate', str(meta.get('error') or inspector_res.get('error') or
+                           (meta.get('worker_error') if isinstance(meta.get('worker_error'), str) else '') or
+                           ('巡检出现意外文件改动' if unexpected_writes else '状态变化、异常或无法安全判定'))[:400]
+
+
+def build_watch_escalation_prompt(base_instruction, inspector_role, inspector_res, reason):
+    return (f'{base_instruction}\n\n巡检员 {_role_label(inspector_role)} 已停止轻量巡检，请原主控决策。'
+            f'升级原因：{reason}\n原始发现：{_text(inspector_res)[:3200]}')
+
+
+def resolve_post_deploy_verify_nodes(post_verify, cur_roles, team_cfg):
+    try:
+        items = worktree_guard._normalize_post_deploy_verify(json.dumps(post_verify, ensure_ascii=False))
+    except (TypeError, ValueError):
+        return [], '后置验收链格式或依赖关系无效'
+    roles = [r for r in cur_roles if r.get('enabled', True) and not r.get('manual_only')]
+    policy = team_cfg.get('channel_policy') or {}
+    if policy.get('mode') == 'company_only':
+        providers = policy.get('allowed_providers') or []
+        profiles = policy.get('allowed_profiles') or []
+        roles = [r for r in roles if (r.get('model_provider') or str(r.get('model') or '').partition('/')[0]) in providers
+                 or r.get('codex_profile') in profiles]
+    nodes = []
+    for item in items:
+        key, mode = item.get('to'), item['mode']
+        if key:
+            target = next((r for r in roles if key in (r.get('id'), r.get('mention'), r.get('name'))), None)
+        else:
+            candidates = [r for r in roles if mode != 'ops' or r.get('permission_mode') != 'read_only']
+            candidates.sort(key=lambda r: (0 if r.get('action_mode') == mode else 1,
+                                           0 if bool(r.get('review_gate')) == (mode == 'review') else 1,
+                                           1 if r.get('can_delegate') else 0))
+            target = candidates[0] if candidates else None
+        if target is None:
+            return [], f'验收节点 {item["id"]} 无合法目标角色'
+        nodes.append(dict(item, role=dict(target, action_mode=mode,
+                    permission_mode='standard' if mode == 'ops' else 'read_only')))
+    return nodes, ''
+
+
+def build_post_deploy_verify_report_prompt(base_instruction, node_receipts, *, all_green, skipped_labels=()):
+    blocks = [str(base_instruction), '后置验收链全绿。仅凭原始回执汇报收口，禁重复验收或派单。'
+              if all_green else '后置验收链未通过，请原发起主控处理失败，禁止宣称部署完成。']
+    for receipt in node_receipts:
+        result = receipt.get('result', receipt)
+        blocks.append(f'节点 {receipt.get("id", "")} | {_role_label(receipt.get("role", {}))}\n'
+                      f'原始回执/截图/失败证据：{_text(result)}\n元数据：{json.dumps(result.get("reply_meta") or {}, ensure_ascii=False, default=str)}')
+    if skipped_labels:
+        blocks.append('已取消/跳过：' + ', '.join(map(str, skipped_labels)))
+    return '\n\n'.join(blocks)
+
+
+def _path(value):
+    value = str(value).strip().strip('`\"\'').removesuffix(' (已删除/还原)')
+    if not value or value.startswith('/') or '\\' in value or ':' in value:
+        return ''
+    normalized = posixpath.normpath(value)
+    return '' if normalized in ('.', '..') or normalized.startswith('../') else normalized
+
+
+def extract_spec_contract(spec_text):
+    contract = dict(file_boundaries=[], verify_commands=[])
+    if not isinstance(spec_text, str):
+        return contract
+    try:
+        payload = json.loads(spec_text)
+    except (TypeError, ValueError):
+        payload = None
+    if isinstance(payload, dict):
+        boundaries, commands = payload.get('file_boundaries'), payload.get('verify_commands')
+        contract['file_boundaries'] = [_path(v) for v in boundaries if isinstance(v, str) and _path(v)] if isinstance(boundaries, list) else []
+        contract['verify_commands'] = [v for v in commands if isinstance(v, str)] if isinstance(commands, list) else []
+        return contract
+    section = ''
+    for line in spec_text.splitlines():
+        stripped = line.strip().lstrip('#').strip()
+        if any(title in stripped for title in ('文件边界', 'file_boundaries', 'File boundaries')):
+            section = 'file_boundaries'
+            stripped = stripped.partition('：')[2] or stripped.partition(':')[2]
+        elif any(title in stripped for title in ('验收命令', '验证命令', 'verify_commands')):
+            section = 'verify_commands'
+            stripped = stripped.partition('：')[2] or stripped.partition(':')[2]
+        elif line.lstrip().startswith('#') or stripped.startswith(_CONTROL) or stripped.startswith('</tower-'):
+            section = ''
+        if section and stripped:
+            text = stripped.lstrip('-* ').strip()
+            if section == 'verify_commands':
+                contract[section].append(text.strip('`'))
+            else:
+                # Only explicit path lists inside the named boundary section, never prose guesses.
+                for part in text.replace('，', ',').split(','):
+                    candidate = part.strip().strip('`')
+                    if not any(ch.isspace() for ch in candidate) and ('/' in candidate or '.' in candidate or (candidate.isascii() and candidate.replace('-', '_').isidentifier())):
+                        path = _path(candidate)
+                        if path:
+                            contract[section].append(path)
+    return {key: list(dict.fromkeys(values)) for key, values in contract.items()}
+
+
+def detect_steward_boundary_violation(changed_files, file_boundaries):
+    if not file_boundaries:
+        return []
+    boundaries = [_path(p) for p in file_boundaries if _path(p)]
+    violations = []
+    for raw in changed_files:
+        path = _path(raw)
+        name = posixpath.basename(path)
+        if path.startswith('.ui-audit/') or path.startswith(('tests/', 'test/')) or '/tests/' in path or name.startswith('test_') or '_test.' in name or '.test.' in name or '.spec.' in name:
+            continue
+        if not path or not any(path == b or path.startswith(b + '/') for b in boundaries):
+            violations.append(raw)
+    return violations
+
+
+def build_steward_handoff_prompt(brief, senior_role, locked_spec, contract, handoff_id=''):
+    return (f'{brief}\n\n执行领班授权，发起主控 {_role_label(senior_role)}；handoff_id={handoff_id}。'
+            '仅在锁定契约与文件边界内推进修测、等待部署及全绿收口。越界、连续失败或需改方案立即升级原主控。'
+            f'\n锁定契约：{locked_spec}\n明确边界与验收：{json.dumps(contract, ensure_ascii=False)}')
+
+
+def build_steward_re_escalation_prompt(reason, steward_role, detail, handoff_id=''):
+    return (f'执行领班 {_role_label(steward_role)} 授权已撤销，handoff_id={handoff_id}。'
+            f'请原高级主控裁决；原因：{reason}\n原始证据：{detail}')

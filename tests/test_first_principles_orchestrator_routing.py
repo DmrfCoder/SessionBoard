@@ -277,12 +277,14 @@ class AutoShardedReviewTests(_IsolatedRoutingTestCase):
                 return '已完成 bulk 模块 14 个文件。', 'coder-1'
             return '本片审查通过 <tower-verdict status="PASS">PASS</tower-verdict>', f"rev-{role.get('worker_binding_role_id', 'x')}"
 
-        with patch.object(final_gate, 'evaluate', return_value={
+        # Explicit review admission and model inventory belong to this mocked scenario.
+        with patch.object(self.board, 'available_models', return_value=[]), patch.object(final_gate, 'evaluate', return_value={
             'verdict': 'PASS', 'summary': '通过', 'hard_issues': [], 'advisory_notes': [],
         }):
             outcome = team_orchestrator._run_dynamic_flow(
                 self.board, root_sid, cfg, roles['3-1'], '实现并审查 bulk 模块',
-                user_goal='实现并审查 bulk 模块', turn_start_seq=turn_seq, worker_executor=worker,
+                user_goal='实现并审查 bulk 模块', turn_user_text='请审查代码',
+                turn_start_seq=turn_seq, worker_executor=worker,
             )
         self.assertEqual(outcome, 'completed')
 

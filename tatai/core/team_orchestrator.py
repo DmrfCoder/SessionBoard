@@ -9,6 +9,7 @@ worker sessions, cursor-based delta context sync, sequential pipelines with
 from __future__ import annotations
 
 import atexit
+from contextlib import closing
 import concurrent.futures
 from collections import deque
 from copy import deepcopy
@@ -47,7 +48,7 @@ import project_groups
 import session_hosts
 
 from tatai import identity, paths
-from tatai.core.orchestration import runtime_bridge
+from tatai.core.orchestration import runtime_bridge, delegation_runtime
 from tatai.core import archive_bridge, compliance_sanitizer, final_gate, final_gate_evidence, goal_anchor, goal_ledger, hook_bridge, probe_wait, proposal_review, review_guard, schedule_store, step_state_sensor, team_policy, teams
 from tatai.core.convergence_guard import (
     ConvergenceTracker as _ConvergenceTracker,
@@ -8167,6 +8168,7 @@ def _execute_role_attempt(
     scope_paths=None,
     worker_binding_role_id=None,
     parallel_scope_note=None,
+    upstream_handoff_context=None,
     sibling_scope_paths=None,
     parallel_batch_id=None,
     parallel_size=None,
@@ -8202,7 +8204,8 @@ def _execute_role_attempt(
     entry_id = teams.entry_role_id(team_cfg)
     is_coordinator = (
         team_cfg.get('mode') != 'pipeline' and (dynamic_controller or allow_delegation)
-        and (role['id'] in {coord_id, entry_id} or (dynamic_controller and role.get('can_delegate')))
+        and (role['id'] in {coord_id, entry_id} or (dynamic_controller and (role.get('can_delegate')
+             or teams.is_execution_steward_role(team_cfg, state, role['id']))))
     )
     role, instruction_text, codex_options = _prepare_light_inquiry_step(
         role, instruction_text, codex_options, user_goal=user_goal, entry_id=entry_id,
@@ -8724,6 +8727,7 @@ def _execute_role_attempt(
             user_input=dispatch_intent['team_meta']['user_input'],
             verify_mode=effective_verify,
             parallel_scope_note=parallel_scope_note,
+            upstream_handoff_context=upstream_handoff_context,
             allow_async_wait=planned_async_wait,
             turn_spec=turn_spec or None,
             review_diff_context=review_diff_context or None,
@@ -12113,6 +12117,7 @@ def _normalize_routing_meta(raw):
         **({'session_mode': session_mode} if session_mode else {}),
         **({'depends_on': depends_on} if depends_on else {}),
         **({'escalate': True} if raw.get('escalate') is True else {}),
+        **({'handoff_steward': True} if raw.get('handoff_steward') is True else {}),
         **({'confirm_design': raw['confirm_design']} if isinstance(raw.get('confirm_design'), bool) else {}),
         **({'escalation_reason': esc_reason} if esc_reason else {}),
         **({'effort_reason': effort_reason} if effort_reason else {}),
@@ -13832,9 +13837,9 @@ def _release_completed_sticky_role(cfg, state, *, outcome, waiting_for_deploy=Fa
     source = state.get('sticky_role_source')
     if (cfg.get('mode') != 'pipeline' and outcome == 'completed' and not waiting_for_deploy
             and not is_worktree_conflict and not internal_repair and not state.get('last_turn_was_proposal')
-            and sticky_id and (source in {'auto_escalation', 'proposal'}
+            and sticky_id and (source in {'auto_escalation', 'proposal', 'steward_handoff'}
                                or (source is None and sticky_id == teams.coordinator_role_id(cfg)))):
-        return {'sticky_role_id': None, 'sticky_role_source': None}
+        return {'sticky_role_id': None, 'sticky_role_source': None, 'execution_steward': None}
     return {}
 
 
@@ -13929,6 +13934,7 @@ def _run_dynamic_flow(
     entry_id = coord_id if team_cfg.get('mode') == 'pipeline' else teams.entry_role_id(team_cfg)
     coordinated_workflow = bool(root_req_id and root_req_id.startswith('workflow_') and team_cfg.get('mode') == 'dynamic')
     current_role = start_role
+    steward_handoffs = 0
     pending_escalation_takeover = False
     if escalated_to_coordinator and current_role['id'] == coord_id and frame.get('blocked_role') is None:
         saved_takeover = frame.get('pending_escalation_takeover')
@@ -13967,6 +13973,8 @@ def _run_dynamic_flow(
     stage_token_limit = team_cfg.get('stage_budget_uncached_tokens', STAGE_SOFT_GATE_UNCACHED_TOKENS)
     stage_window_started_at = -math.inf
     initial_state = (teams.get_team_session(root_sid) or {}).get('state') or {}
+    steward_handoffs = sum(bool((e.get('meta') or {}).get('steward_handoff') or (e.get('meta') or {}).get('kind') == 'steward_handoff_rejected')
+                           for e in teams.list_ledger_entries(root_sid, after_seq=turn_start_seq))
     turn_trigger_kind = str(initial_state.get('last_turn_trigger_kind') or 'human')
     worktree_task = str(initial_state.get('active_internal_worktree_task') or '')
     is_internal_control_turn = bool(internal_control_turn or worktree_task in {
@@ -14765,7 +14773,30 @@ def _run_dynamic_flow(
             f'本次暂缓的工单：\n{deferred_orders}'
         )
 
+    def revoke_steward(reason, detail):
+        nonlocal current_role, current_prompt, escalated_to_coordinator, pending_coordinator_summary
+        saved = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('execution_steward') or {}
+        if not saved.get('active') or current_role['id'] != saved.get('role_id'):
+            return False
+        senior = roles_by_id.get(saved.get('granted_by')) or roles_by_id.get(coord_id)
+        if senior is None:
+            raise RuntimeError('执行领班原发起主控已不可用')
+        prompt = delegation_runtime.build_steward_re_escalation_prompt(reason, current_role, detail, saved.get('handoff_id', ''))
+        teams.update_team_state(root_sid, execution_steward=None, sticky_role_id=senior['id'], sticky_role_source='auto_escalation')
+        teams.append_ledger_entry(root_sid, 'handoff', prompt, role_id=current_role['id'],
+                                  meta={'kind': 'steward_re_escalation', 'reason': reason, 'to_role_id': senior['id']})
+        current_role, current_prompt = senior, prompt
+        escalated_to_coordinator, pending_coordinator_summary = True, False
+        return True
+
     while budget_hops <= hop_budget or pending_coordinator_summary:
+        steward_state = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('execution_steward') or {}
+        if steward_state.get('active') and current_role['id'] == steward_state.get('role_id'):
+            current_role = dict(current_role, can_delegate=True, _execution_steward_active=True)
+            roles_by_id[current_role['id']] = current_role
+            if (gate_rejects >= 1 or steward_state.get('rework_failures', 0) >= 2) and revoke_steward('返修或终验失败', current_prompt):
+                continue
+        wave_failed = False
         allow_escalation = not escalated_to_coordinator and coord_id in roles_by_id
         effective_allow_escalation = bool(allow_escalation and not coordinated_workflow)
         closing_step = pending_coordinator_summary
@@ -14913,6 +14944,18 @@ def _run_dynamic_flow(
                 step_direct_written = set(_normalize_review_rel_paths([
                     p.removesuffix(_DELETION_SUFFIX) if isinstance(p, str) else p for p in direct_changes
                 ], cwd=gate_cwd))
+            if steward_state.get('active') and current_role['id'] == steward_state.get('role_id'):
+                violations = delegation_runtime.detect_steward_boundary_violation(
+                    res.get('changed_files') or step_meta.get('changed_files') or [], steward_state.get('file_boundaries') or [])
+                explicit_up = any((item[7] or {}).get('escalate') for item in res.get('delegations') or [] if len(item) > 7)
+                failures = int(steward_state.get('rework_failures') or 0) + int(bool(step_meta.get('worker_error') or step_meta.get('step_status') in ('failed', 'blocked') or res.get('verdict') == 'REVISE'))
+                teams.update_team_state(root_sid, execution_steward=dict(steward_state, rework_failures=failures))
+                reason = '越界生产文件' if violations else ('领班显式升级' if explicit_up else ('连续返修失败' if failures >= 2 else ''))
+                if reason:
+                    if res.get('seq') is None:
+                        _commit_role_reply(board, root_sid, current_role, res)
+                    if revoke_steward(reason, str(violations) + '\n' + (res.get('clean_reply') or '')):
+                        continue
             track_step_writer(current_role, res)
             if not (res.get('delegations') or res.get('probe_directive')):
                 from tatai.web.handlers import worktree as watch_handlers
@@ -15000,6 +15043,54 @@ def _run_dynamic_flow(
                 _normalize_delegation_tuple(item, include_routing=True)
                 for item in (res['delegations'] or [])
             ]
+            steward_orders = [item for item in delegations if item[7].get('handoff_steward')]
+            if steward_orders:
+                locked_spec = res.get('spec_text') or teams.latest_turn_spec(root_sid, after_seq=turn_start_seq) or ''
+                if not locked_spec:
+                    bb = runtime_bridge.get_blackboard_context(root_sid).get('blackboard') or {}
+                    locked_spec = bb.get('spec_text') or bb.get('contract') or '\n'.join(bb.get('contracts') or [])
+                    if isinstance(locked_spec, dict):
+                        locked_spec = json.dumps(locked_spec, ensure_ascii=False)
+                target, brief = steward_orders[0][:2]
+                target = teams.resolve_execution_steward_role(team_cfg, current_role['id'],
+                    explicit_role_id=None if target['id'] == '__auto_steward__' else target['id'])
+                contract = delegation_runtime.extract_spec_contract(locked_spec)
+                authorized = (current_role['id'] == coord_id or current_role.get('can_delegate')) and current_role.get('permission_mode') != 'read_only'
+                if (len(delegations) != 1 or steward_handoffs or current_role.get('_execution_steward_active')
+                        or not authorized or initial_state.get('turn_read_only') or res.get('design_confirm_requested')
+                        or (design_confirmation_required and not design_confirmed)
+                        or not target or not locked_spec or not contract['file_boundaries']
+                        or target.get('permission_mode') not in ('write', 'standard')
+                        or not teams._company_delegation_allowed(team_cfg, target)):
+                    teams.append_ledger_entry(root_sid, 'system', '执行领班交棒已拒绝：须单独下交合法可写角色、锁定明确文件契约且每轮仅一次。',
+                                              role_id=current_role['id'], meta={'kind': 'steward_handoff_rejected'})
+                    if res.get('seq') is None:
+                        _commit_role_reply(board, root_sid, current_role, res)
+                    if steward_handoffs:
+                        raise RuntimeError('执行领班重复下交已拒绝：缺少有效契约或本轮已下交过')
+                    current_prompt = '执行领班交棒未生效，请说明契约/角色/授权缺口，保留当前主控，禁止宣称已交棒。'
+                    steward_handoffs += 1
+                    continue
+                handoff_id = uuid.uuid4().hex
+                pack = runtime_bridge.record_handoff_pack(root_sid, from_role=current_role['id'], to_role=target['id'],
+                    brief=brief, spec_text=locked_spec, raw_reply=res.get('raw_reply') or res.get('clean_reply') or '',
+                    changed_files=res.get('changed_files') or [])
+                handoff_id = pack.get('handoff_id') or handoff_id
+                saved = dict(active=True, role_id=target['id'], granted_by=current_role['id'], handoff_id=handoff_id,
+                    spec_text=locked_spec, file_boundaries=contract['file_boundaries'], verify_commands=contract['verify_commands'],
+                    granted_at=time.time(), rework_failures=0, baseline_written_files=list(turn_written_files))
+                teams.update_team_state(root_sid, execution_steward=saved, sticky_role_id=target['id'], sticky_role_source='steward_handoff')
+                teams.append_ledger_entry(root_sid, 'handoff', brief, role_id=current_role['id'],
+                    meta={'steward_handoff': True, 'handoff_id': handoff_id, 'to_role_id': target['id'], 'contract': contract})
+                if res.get('seq') is None:
+                    _commit_role_reply(board, root_sid, current_role, res)
+                current_prompt = delegation_runtime.build_steward_handoff_prompt(brief, current_role, locked_spec, contract, handoff_id)
+                current_role = dict(target, can_delegate=True, _execution_steward_active=True)
+                roles_by_id[target['id']] = current_role
+                escalated_to_coordinator, pending_coordinator_summary = False, False
+                steward_handoffs += 1
+                total_hops += 1
+                continue
             auto_escalation_reason = ''
             if is_frontline_escalatable and not any(item[7].get('escalate') for item in delegations):
                 mutating_delegations = []
@@ -16127,12 +16218,14 @@ def _run_dynamic_flow(
                     _checkpoint_dag()
                 stage_t0 = time.monotonic()
                 t0 = time.time()
+                upstream_block = delegation_runtime.build_dag_upstream_handoff_block(node.deps, dag_sub_results, dag_deflected, dag_item_map)
                 sub_res = _execute_role_step(
                     board,
                     root_sid,
                     team_cfg,
                     step_role,
                     d_brief,
+                    upstream_handoff_context=upstream_block or None,
                     allow_delegation=False,
                     expect_verdict=bool(step_role.get('review_gate') or
                         teams.normalize_action_mode(step_role.get('action_mode')) == 'review'),
@@ -16166,6 +16259,8 @@ def _run_dynamic_flow(
                 t1 = time.time()
                 sub_meta = sub_res.get('reply_meta') or {}
                 st = sub_meta.get('step_status') or ('failed' if sub_meta.get('worker_error') else 'ok')
+                if (sub_res.get('verdict') or sub_meta.get('verdict')) in ('REVISE', 'ALERT'):
+                    st = 'failed'
                 with state_lock:
                     _commit_role_reply(board, root_sid, step_role, sub_res)
                     track_step_writer(step_role, sub_res, cwd=cwd or gate_cwd)
@@ -16215,6 +16310,21 @@ def _run_dynamic_flow(
                 max_workers=max(2, min(4, len(nodes_spec))),
                 cancel_event=stop_event,
             )
+            wave_failed = bool(dag_outcome.get('failed_node_ids') or dag_outcome.get('canceled_node_ids'))
+            for failed_id in dag_outcome.get('failed_node_ids') or []:
+                if failed_id not in dag_sub_results:
+                    failed_result = (dag_outcome.get('results') or {}).get(failed_id) or {}
+                    failed_role = dag_item_map[failed_id][1][0]
+                    raw_error = str(failed_result.get('summary') or failed_result.get('error') or '上游执行失败且缺少有效回执')
+                    failure = dict(clean_reply=raw_error, raw_reply=raw_error, changed_files=[], verdict=None, seq=None,
+                        reply_meta={'worker_error': True, 'step_status': 'failed', 'permission_mode': failed_role.get('permission_mode')})
+                    _commit_role_reply(board, root_sid, failed_role, failure)
+                    feedback_blocks.append(_format_delegation_feedback(failed_role, failure, slice_label=dag_item_map[failed_id][0]))
+            teams.append_ledger_entry(root_sid, 'system', '依赖链执行统计', meta={
+                'kind': 'dag_execution_summary', 'node_count': len(nodes_spec),
+                'dep_edge_count': sum(len(n['deps']) for n in nodes_spec),
+                'targeted_handoff_count': sum(bool(n['deps']) and n['node_id'] in dag_sub_results for n in nodes_spec),
+                'canceled_count': len(dag_outcome.get('canceled_node_ids') or ())})
             integration = dag_outcome.get('integration')
             if integration is not None and not getattr(integration, 'ok', True):
                 feedback_blocks.append('并行写合龙冲突（主工作区未落盘）：' + str(getattr(integration, 'conflicts', ())))
@@ -16829,6 +16939,7 @@ def _run_dynamic_flow(
                 track_step_writer(step_role, sub_res)
                 last_executed_role = step_role
                 role_total_calls[step_role['id']] = prior_calls + 1
+                wave_failed |= _receipts_have_failure_signal([{'text': sub_res.get('clean_reply'), 'meta': sub_res.get('reply_meta') or {}}])
                 observe_completed_wave([(step_role, brief, parallel_meta, sub_res, rev_ctx)])
                 feedback_blocks.append(_format_delegation_feedback(step_role, sub_res, slice_label=single_slice))
                 last_wave_steps = [(step_role, brief, parallel_meta, sub_res, rev_ctx)]
@@ -17312,6 +17423,7 @@ def _run_dynamic_flow(
             for rid in {role['id'] for role, *_ in wave_steps}:
                 role_total_calls[rid] = role_total_calls.get(rid, 0) + 1
             _accumulate_stage_usage([res for _, _, _, res, _ in wave_steps], batch_t0, ended_at=batch_ended_at)
+            wave_failed |= _receipts_have_failure_signal([{'text': item[3].get('clean_reply'), 'meta': item[3].get('reply_meta') or {}} for item in wave_steps])
             observe_completed_wave(wave_steps)
             _maybe_emit_stage_duration_notice()
 
@@ -17354,6 +17466,14 @@ def _run_dynamic_flow(
             pos = batch_end
             _maybe_append_auto_chain()
 
+        saved = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('execution_steward') or {}
+        if saved.get('active') and current_role['id'] == saved.get('role_id'):
+            violations = delegation_runtime.detect_steward_boundary_violation(list(set(turn_written_files) - set(saved.get('baseline_written_files') or [])), saved.get('file_boundaries') or [])
+            failed_wave = wave_failed or _receipts_have_failure_signal([{'text': text, 'meta': {}} for text in feedback_blocks])
+            failures = int(saved.get('rework_failures') or 0) + int(failed_wave)
+            teams.update_team_state(root_sid, execution_steward=dict(saved, rework_failures=failures))
+            if (violations or failures >= 2) and revoke_steward('越界生产文件' if violations else '连续返修失败', '\n'.join(feedback_blocks)):
+                continue
         if unanswered_followups:
             closing_disqualified = True
             feedback_blocks.append('待回复的用户中途追问\n' + '\n\n'.join(unanswered_followups))
@@ -17433,7 +17553,7 @@ def _dynamic_turn_default_role_id(cfg, state, *, internal_repair=False, require_
     role_id = teams.resolve_default_role_id(cfg, state)
     if (internal_repair or require_controller) and role_id != teams.coordinator_role_id(cfg):
         role = next((r for r in teams.active_roles(cfg) if r['id'] == role_id), None)
-        if not (role and role.get('can_delegate')):
+        if not (role and (role.get('can_delegate') or teams.is_execution_steward_role(cfg, state, role_id))):
             return teams.entry_role_id(cfg)
     return role_id
 
@@ -17443,8 +17563,11 @@ def _resolve_dynamic_turn_entry(cfg, state, *, cur_roles=None, system_trigger=No
                                 user_prompt='', allow_direct_architect_route=False) -> tuple[str, bool]:
     coord_id, entry_id = teams.coordinator_role_id(cfg), teams.entry_role_id(cfg)
     roles = teams.active_roles(cfg) if cur_roles is None else cur_roles
+    steward = teams.active_execution_steward(cfg, state)
     controllers = [r['id'] for r in roles if r.get('enabled', True) and not teams.is_manual_only_role(r)
                    and (r['id'] in {coord_id, entry_id} or r.get('can_delegate'))]
+    if steward and steward['id'] not in controllers:
+        controllers.append(steward['id'])
     if isinstance(system_trigger, dict) and system_trigger.get('kind') == 'async_watch':
         saved = system_trigger
         job_id = saved.get('job_id')
@@ -17468,6 +17591,120 @@ def _resolve_dynamic_turn_entry(cfg, state, *, cur_roles=None, system_trigger=No
             raise RuntimeError('当前编队没有可用的主控角色')
         role_id = coord_id if coord_id in controllers else controllers[0]
     return role_id, role_id == coord_id and coord_id != entry_id
+
+
+def _run_post_deploy_verify_chain(board, root_sid, cfg, roles, instruction, payload, *,
+                                  request_id, turn_start_seq, stop_event, worker_executor):
+    """Execute one persisted post-deploy DAG, then one report or one owner wakeup."""
+    state = (teams.get_team_session(root_sid) or {}).get('state') or {}
+    saved = state.get('execution_steward') or {}
+    coord_id = teams.coordinator_role_id(cfg)
+    owner_id = payload.get('handoff_role_id') or saved.get('granted_by') or coord_id
+    owner = next((r for r in roles if r['id'] == owner_id and r.get('enabled', True) and not teams.is_manual_only_role(r)), None)
+    owner = owner or next((r for r in roles if r['id'] == coord_id and not teams.is_manual_only_role(r)), None)
+    if owner is None:
+        raise RuntimeError('部署验收原发起主控不可用')
+    senior_owner = next((r for r in roles if r['id'] == saved.get('granted_by') and r.get('enabled', True)
+                         and not teams.is_manual_only_role(r)), None) or owner
+    batch_state = payload.get('batch_state')
+    instruction += '\n部署原始回执：' + json.dumps(payload.get('receipt') or {}, ensure_ascii=False, default=str)
+    receipts, skipped, passed, error = [], [], 0, ''
+    nodes = []
+    if batch_state != 'settled':
+        error = 'deploy_not_settled'
+    else:
+        nodes, error = delegation_runtime.resolve_post_deploy_verify_nodes(payload.get('post_verify'), roles, cfg)
+    if not error:
+        run_id = root_sid + ':post-verify:' + request_id
+        ids = {n['id']: run_id + ':' + n['id'] for n in nodes}
+        item_map = {ids[n['id']]: (n['id'], n) for n in nodes}
+        completed = {}
+        lock = threading.RLock()
+        def execute(node, *, cwd=None):
+            nonlocal passed
+            label, item = item_map[node.node_id]
+            role = dict(item['role'], _orch_node_id=node.node_id)
+            with lock:
+                handoff = delegation_runtime.build_dag_upstream_handoff_block(node.deps, completed, set(), item_map)
+            try:
+                result = _execute_role_step(board, root_sid, cfg, role, item['brief'],
+                    upstream_handoff_context=handoff or None,
+                    allow_delegation=False, allow_probe=False, allow_escalation=False, dynamic_controller=False,
+                    expect_verdict=item['mode'] == 'review', effort_override=item.get('effort'),
+                    user_goal=instruction, root_req_id=request_id, turn_start_seq=turn_start_seq,
+                    stop_event=stop_event, worker_executor=worker_executor)
+            except _ServiceShutdownInterrupt:
+                raise
+            except Exception as exc:
+                if stop_event.is_set() or is_service_shutting_down():
+                    raise
+                result = {'clean_reply': str(exc), 'reply_meta': {'worker_error': True, 'step_status': 'failed'}}
+                _commit_role_reply(board, root_sid, role, dict(result, seq=None))
+            failed = (delegation_runtime._result_failed(result, allow_audit_artifacts=True) or bool(result.get('delegations') or result.get('control_intents'))
+                      or (result.get('reply_meta') or {}).get('step_status') == 'waiting' or result.get('async_handoff')
+                      or item['mode'] == 'review' and (result.get('verdict') or (result.get('reply_meta') or {}).get('verdict')) not in ('PASS', 'CLEAN'))
+            with lock:
+                completed[node.node_id] = (role, item['brief'], {}, label, result)
+                receipts.append(dict(id=label, role=role, result=result))
+                passed += int(not failed)
+            return {'status': 'failed' if failed else 'completed', 'summary': result.get('clean_reply') or '',
+                    'verdict': result.get('verdict') or '', 'outputs': {'result': result}}
+        specs = [dict(node_id=ids[n['id']], deps=[ids[d] for d in n['depends_on']], role_id=n['role']['id'],
+                      task_kind=n['mode'], side_effect_class='read_only_idempotent') for n in nodes]
+        with closing(runtime_bridge._store()) as store:
+            for item in nodes:
+                prior = store.get_node(ids[item['id']])
+                if prior is not None and prior.receipt is not None and prior.status.value in ('completed', 'failed', 'canceled'):
+                    result = prior.receipt.outputs.get('result') or {'clean_reply': prior.receipt.summary,
+                        'reply_meta': {'step_status': prior.status.value}, 'verdict': prior.receipt.verdict}
+                    completed[prior.node_id] = (item['role'], item['brief'], {}, item['id'], result)
+                    receipts.append(dict(id=item['id'], role=item['role'], result=result))
+                    passed += int(prior.status.value == 'completed' and prior.receipt.verdict != 'ALERT')
+        result = runtime_bridge.execute_structured_dag(run_id, specs, execute,
+            enable_cow_parallel_write=False, max_workers=1, cancel_event=stop_event)
+        skipped = [n['id'] for n in nodes if ids[n['id']] in (result.get('canceled_node_ids') or [])]
+        if not result.get('ok') or passed != len(nodes) or skipped:
+            error = 'verification_failed_or_canceled'
+    green = not error and passed == len(nodes)
+    report = delegation_runtime.build_post_deploy_verify_report_prompt(instruction, receipts,
+        all_green=green, skipped_labels=skipped)
+    auto_close = green and payload.get('post_verify_auto_close') is True
+    def record_chain(auto_closed=False, escalation_reason=error):
+        teams.append_ledger_entry(root_sid, 'system', '部署后置验收链回执', meta={
+            'kind': 'post_deploy_verify_chain', 'batch_state': batch_state, 'batch_seq': payload.get('batch_seq'),
+            'total_nodes': len(nodes) if nodes else len(payload.get('post_verify') or []), 'passed_nodes': passed,
+            'failed_nodes': len(receipts) - passed, 'all_green': green, 'auto_closed': auto_closed,
+            'skipped_reason': error if error == 'deploy_not_settled' else '', 'escalated_reason': escalation_reason})
+    if error:
+        record_chain()
+        if saved.get('active'):
+            owner = senior_owner
+            teams.update_team_state(root_sid, execution_steward=None, sticky_role_id=owner['id'], sticky_role_source='auto_escalation')
+        return False, owner, report + '\n失败原因：' + error
+    if not auto_close:
+        record_chain()
+        return False, owner, report
+    reporter = teams.active_execution_steward(cfg, state) or teams.resolve_execution_steward_role(cfg, owner['id']) or owner
+    reporter = dict(reporter, permission_mode='read_only', action_mode='research', can_delegate=True)
+    try:
+        res = _execute_role_step(board, root_sid, cfg, reporter, report, allow_delegation=False,
+            allow_probe=False, allow_escalation=False, dynamic_controller=True, user_goal=instruction,
+            root_req_id=request_id, turn_start_seq=turn_start_seq, stop_event=stop_event, worker_executor=worker_executor)
+    except _ServiceShutdownInterrupt:
+        raise
+    except Exception as exc:
+        if stop_event.is_set() or is_service_shutting_down():
+            raise
+        res = {'clean_reply': str(exc), 'reply_meta': {'worker_error': True}}
+    if (delegation_runtime._result_failed(res, allow_audit_artifacts=True) or res.get('delegations') or res.get('control_intents')
+            or (res.get('reply_meta') or {}).get('step_status') == 'waiting' or res.get('async_handoff')):
+        owner = senior_owner
+        teams.update_team_state(root_sid, execution_steward=None, sticky_role_id=owner['id'], sticky_role_source='auto_escalation')
+        record_chain(escalation_reason='closeout_failed')
+        teams.append_ledger_entry(root_sid, 'system', '全绿收口失败，回原主控', meta={'kind': 'post_deploy_closeout_failed'})
+        return False, owner, report + '\n收口原始失败：' + (res.get('clean_reply') or '')
+    record_chain(auto_closed=True)
+    return True, reporter, report
 
 
 def _format_design_confirm_approval_text(checkpoint, note='') -> tuple[str, str]:
@@ -17558,6 +17795,7 @@ def start_team_turn(
     checkpoint = checkpoint or {}
     service_restart = resume_checkpoint and checkpoint.get('kind') == 'service_restart'
     worktree_task = ((user_meta or {}).get('internal_worktree_task')
+                     or ('post_deploy_continue' if (system_trigger or {}).get('kind') == 'post_deploy_continue' else None)
                      or (checkpoint.get('active_internal_worktree_task') if service_restart else None))
     is_post_deploy_report = worktree_task == 'post_deploy_report'
     if is_post_deploy_report:
@@ -17774,6 +18012,19 @@ def start_team_turn(
                 'design_gate_reason': '',
             }
         initial_inflight = None
+        saved_steward = state.get('execution_steward') or {}
+        failed_deploy = worktree_task == 'post_deploy_continue' and ({**(system_trigger or {}), **(user_meta or {})}).get('batch_state') != 'settled'
+        if saved_steward.get('active') and (is_worktree_conflict or failed_deploy):
+            original = saved_steward.get('granted_by') or teams.coordinator_role_id(current['config'])
+            if failed_deploy and ({**(system_trigger or {}), **(user_meta or {})}).get('handoff_role_id') == saved_steward.get('role_id'):
+                user_meta = dict(user_meta or {}, handoff_role_id=original)
+            teams.update_team_state(root_session_id, execution_steward=None, sticky_role_id=original, sticky_role_source='auto_escalation')
+            teams.append_ledger_entry(root_session_id, 'system', '冲突或部署失败，执行领班授权撤销并回原主控',
+                meta={'kind': 'steward_re_escalation', 'to_role_id': original, 'reason': 'conflict_or_deploy_failed'})
+            state = dict(state, execution_steward=None, sticky_role_id=original, sticky_role_source='auto_escalation')
+        elif design_reply_intent == 'cancel' or ((pre_mentioned_role or explicit_mentioned_role) and (pre_mentioned_role or explicit_mentioned_role)['id'] != saved_steward.get('role_id')):
+            teams.update_team_state(root_session_id, execution_steward=None)
+            state = dict(state, execution_steward=None)
         initial_cfg = current['config']
         dynamic_entry = None
         mentioned = pre_mentioned_role or explicit_mentioned_role or intent_role
@@ -18077,7 +18328,16 @@ def start_team_turn(
                 (r for r in cur_roles if r['id'] == teams.coordinator_role_id(cfg)), None,
             ) if retry_upgrade else None
             # An explicitly bound workflow actor owns the turn even if its prompt mentions another role.
-            if is_post_deploy_report:
+            post_payload = {**(system_trigger or {}), **(user_meta or {})}
+            if cfg.get('mode') != 'pipeline' and worktree_task == 'post_deploy_continue' and post_payload.get('post_verify'):
+                handled, target_role, verify_instruction = _run_post_deploy_verify_chain(
+                    board, root_session_id, cfg, cur_roles, continuation_instruction(clean_text), post_payload,
+                    request_id=req_id, turn_start_seq=turn_start_seq, stop_event=stop_event, worker_executor=worker_executor)
+                if not handled:
+                    outcome = _run_dynamic_flow(board, root_session_id, cfg, target_role, verify_instruction,
+                        user_goal=turn_goal(clean_text), turn_start_seq=turn_start_seq, turn_started_at=turn_started_at,
+                        root_req_id=req_id, stop_event=stop_event, worker_executor=worker_executor, internal_control_turn=True)
+            elif is_post_deploy_report:
                 from tatai.web.handlers.worktree import bound_worktree
 
                 record = bound_worktree(board, root_session_id, include_inactive=True) or {}
@@ -18089,7 +18349,7 @@ def start_team_turn(
                 if dynamic:
                     entry_id, _ = _resolve_dynamic_turn_entry(cfg, state, cur_roles=cur_roles, require_controller=True)
                     if preferred_role and not (preferred in {teams.coordinator_role_id(cfg), teams.entry_role_id(cfg)}
-                                               or preferred_role.get('can_delegate')):
+                                               or preferred_role.get('can_delegate') or teams.is_execution_steward_role(cfg, st, preferred)):
                         preferred_role = None
                 else:
                     entry_id = teams.resolve_default_role_id(cfg, st)
@@ -18533,31 +18793,67 @@ def start_team_turn(
                     entry = next((r for r in cur_roles if r['id'] == entry_id), cur_roles[0])
                     resume_frame = ({'escalated_to_coordinator': True, 'pending_escalation_takeover': False,
                                      **fresh_design_state} if entry_escalated else None)
-                    outcome = _run_dynamic_flow(
-                        board,
-                        root_session_id,
-                        cfg,
-                        entry,
-                        instruction,
-                        user_goal=user_goal,
-                        turn_start_seq=turn_start_seq,
-                        turn_started_at=turn_started_at,
-                        turn_user_text=turn_user_text,
-                        role_mandates=role_mandates,
-                        harness_override=harness_override,
-                        root_req_id=req_id,
-                        image_paths=image_paths,
-                        stop_event=stop_event,
-                        worker_executor=worker_executor,
-                        resume_frame=resume_frame,
-                        direct_mention=bool(allow_user_mention and pinned_id and pinned_id == entry_id
-                                            and not (coordinated_workflow or require_controller)),
-                        design_gate_state=fresh_design_state,
-                        preserve_sticky_role=is_internal_turn,
-                        internal_control_turn=bool(worktree_task in {'post_deploy_report', 'post_deploy_continue', 'resolve_conflict'}
-                                                   or is_post_deploy_report or is_worktree_conflict
-                                                   or internal_repair or is_periodic_check),
-                    )
+                    quiet_inspection = False
+                    context = (system_trigger or {}).get('raw_context') or {}
+                    context = context if isinstance(context, dict) else {}
+                    if (is_periodic_check and fresh_info['config'].get('mode') != 'pipeline' and not (resume_checkpoint or is_post_deploy_report or is_design_cp_reply or mentioned_role)
+                            and not context.get('stage_expired') and not context.get('paused_by')
+                            and not (system_trigger or {}).get('disable_light_inspector')):
+                        inspector = teams.resolve_watch_inspector_role(cfg, entry_id,
+                            explicit_role_id=(system_trigger or {}).get('team_inspector_role_id'))
+                        if inspector:
+                            inspector_role = dict(inspector, action_mode='ops', permission_mode=(
+                                'read_only' if inspector.get('permission_mode') == 'read_only' else 'standard'))
+                            try:
+                                inspector_res = _execute_role_step(board, root_session_id, cfg, inspector_role,
+                                    delegation_runtime.build_watch_inspector_prompt(instruction, entry),
+                                    effort_override='low', allow_delegation=False, allow_probe=False,
+                                    allow_escalation=False, dynamic_controller=False, root_req_id=req_id,
+                                    turn_start_seq=turn_start_seq, stop_event=stop_event, worker_executor=worker_executor)
+                            except _ServiceShutdownInterrupt:
+                                raise
+                            except Exception as exc:
+                                if stop_event.is_set() or is_service_shutting_down():
+                                    raise
+                                inspector_res = {'clean_reply': str(exc), 'reply_meta': {'worker_error': True}}
+                            action, reason = delegation_runtime.evaluate_watch_inspector_result(inspector_res,
+                                unexpected_writes=_step_changed_files(inspector_res))
+                            quiet_inspection = action == 'quiet_noop'
+                            teams.append_ledger_entry(root_session_id, 'system', reason, meta={
+                                'kind': 'watch_inspector_intercepted' if quiet_inspection else 'watch_inspector_escalated',
+                                'inspector_role_id': inspector['id'], 'saved_controller_role_id': entry_id,
+                                'summary' if quiet_inspection else 'reason': reason})
+                            if quiet_inspection:
+                                outcome = 'awaiting_async'
+                                turn_triggers.mark_turn_trigger_outcome(root_session_id, req_id, quiet_noop=True, quiet_summary=reason)
+                            else:
+                                instruction = delegation_runtime.build_watch_escalation_prompt(instruction, inspector, inspector_res, reason)
+                    if not quiet_inspection:
+                        outcome = _run_dynamic_flow(
+                            board,
+                            root_session_id,
+                            cfg,
+                            entry,
+                            instruction,
+                            user_goal=user_goal,
+                            turn_start_seq=turn_start_seq,
+                            turn_started_at=turn_started_at,
+                            turn_user_text=turn_user_text,
+                            role_mandates=role_mandates,
+                            harness_override=harness_override,
+                            root_req_id=req_id,
+                            image_paths=image_paths,
+                            stop_event=stop_event,
+                            worker_executor=worker_executor,
+                            resume_frame=resume_frame,
+                            direct_mention=bool(allow_user_mention and pinned_id and pinned_id == entry_id
+                                                and not (coordinated_workflow or require_controller)),
+                            design_gate_state=fresh_design_state,
+                            preserve_sticky_role=is_internal_turn,
+                            internal_control_turn=bool(worktree_task in {'post_deploy_report', 'post_deploy_continue', 'resolve_conflict'}
+                                                       or is_post_deploy_report or is_worktree_conflict
+                                                       or internal_repair or is_periodic_check),
+                        )
             if outcome == 'completed' and not stop_event.is_set():
                 _notify_completed_turn_archive(
                     board, root_session_id, cfg, req_id, turn_start_seq,

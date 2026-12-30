@@ -2833,7 +2833,8 @@ def _latest_worktree_reply(board, sid, armed_at):
             meta = entry['meta']
             is_coord = meta.get('is_coordinator')
             authorized_role = (
-                is_coord is True
+                teams.is_execution_steward_role(team_cfg, team.get('state'), entry['role_id'])
+                or is_coord is True
                 or (team_cfg.get('mode') == 'pipeline' and entry['role_id'] == coordinator)
                 or (is_coord is None and entry['role_id'] in {coordinator, entry_role})
             )
@@ -3010,7 +3011,8 @@ def is_authorized_deploy_continue_handoff(board, sid, draft_text, *, checkout=No
         if meta.get('auto_merge_armed') is not True or not turn_at:
             return False
         decision = worktree_guard.parse_worktree_delivery_decision(draft_text)
-        if (decision['action'] != 'deploy' or decision['continue_after_deploy'] is not True
+        if (decision['action'] != 'deploy'
+                or not (decision['continue_after_deploy'] is True or bool(decision.get('post_verify')))
                 or decision['rejected_reason']):
             return False
         store = worktree_store(board)
@@ -3079,7 +3081,8 @@ def _record_agent_deploy_handoff(board, sid, store, record, result, *, parsed=No
             reason = parsed['rejected_reason']
         if reason:
             return _record_delivery_warning(
-                store, current, sid, reason, warning, continue_requested=parsed.get('continue_after_deploy'),
+                store, current, sid, reason, warning,
+                continue_requested=bool(parsed.get('continue_after_deploy') or parsed.get('post_verify')),
                 revoke_deferred=bool(summary),
             )
         previous = current_meta.get('deploy_handoff_warning') or {}
@@ -3093,6 +3096,9 @@ def _record_agent_deploy_handoff(board, sid, store, record, result, *, parsed=No
         else:
             intent = _deploy_intent(record, 'agent_handoff', turn_at=turn_at,
                                     handoff_request_id=meta.get('auto_merge_request_id'), deploy_summary=summary)
+        if parsed.get('post_verify'):
+            intent['post_verify'] = parsed['post_verify']
+            intent['post_verify_auto_close'] = bool(parsed.get('post_verify_auto_close'))
         if parsed.get('role_id'):
             intent['role_id'] = parsed['role_id']
         if enabled and not explicit:

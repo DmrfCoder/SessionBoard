@@ -287,7 +287,7 @@ _CANCEL_REASONS = {'user_canceled', 'model_canceled'}
 
 
 def _callback_mode(request):
-    return 'continue' if request.get('continue_after_deploy') is True else 'report'
+    return 'continue' if (request.get('continue_after_deploy') is True or bool(request.get('post_verify'))) else 'report'
 
 
 def _handoff_request_at(handoff):
@@ -526,6 +526,14 @@ def _callback_delivery(record, sid, callback, handoff, *, replay=False):
         'receipt': deployment_status_lines(handoff, callback=callback),
         'final_answer_summary': handoff.get('final_answer_summary'),
     }
+    request = handoff.get('request') or {}
+    # Keep the legacy callback envelope unchanged unless a new contract is present.
+    if request.get('post_verify'):
+        pending['post_verify'] = request['post_verify']
+        pending['post_verify_auto_close'] = bool(request.get('post_verify_auto_close'))
+        pending['continue_after_deploy'] = request.get('continue_after_deploy') is True
+    if request.get('role_id'):
+        pending['handoff_role_id'] = request['role_id']
     if replay:
         pending['replay'] = True
     if callback['mode'] == 'report':
@@ -877,8 +885,8 @@ def _source(board, record, *, job=None, handoff=None, implicit=False):
         if is_implicit
         else {'source': 'agent_handoff', 'deploy_summary': job.get('deploy_summary') or title}
     )
-    if is_implicit and 'continue_after_deploy' in request:
-        request = {**request, 'continue_after_deploy': False}
+    if is_implicit:
+        request = {**request, 'continue_after_deploy': False, 'post_verify': [], 'post_verify_auto_close': False}
     snapshot = {'request': request} if (raw_request or is_implicit) else {}
     changes = job_meta.get('merge_changes')
     if not changes and record_meta.get('merged_commit') in (None, commit):
@@ -891,6 +899,9 @@ def _source(board, record, *, job=None, handoff=None, implicit=False):
         'request_at': handoff.get('request_at') or raw_request.get('at') or handoff.get('at') or job.get('updated_at'),
         'handoff': snapshot, 'implicit': is_implicit,
         'continue_after_deploy': not is_implicit and raw_request.get('continue_after_deploy') is True,
+        'post_verify': request.get('post_verify') or [],
+        'post_verify_auto_close': bool(request.get('post_verify_auto_close')),
+        **({'role_id': request['role_id']} if request.get('role_id') else {}),
         'original_task': job_meta.get('deploy_context') or (
             record_meta.get('deferred_deploy_context') if handoff else None
         ),
@@ -1152,7 +1163,7 @@ def _batch_request(row, batch, manual, *, launch_request=None):
         '全量部署完成后，Tower 会按全局开关执行本地全量 git add -A 与 git commit。'
         f'部署会话内无需拆分提交或推送。{push_note}'
     )
-    if any(source.get('continue_after_deploy') for source in explicit_sources):
+    if any(source.get('continue_after_deploy') or source.get('post_verify') for source in explicit_sources):
         footer += ('\n本批完成后 Tower 会自动将结果回传并唤醒原隔离会话继续后续验收或迭代。'
                    '本部署会话只需完成主干部署与基础健康核验并简短回报生效提交、关键状态与产物路径。')
     project_script = _resolve_project_deploy_script(root)
@@ -2791,7 +2802,9 @@ def flush_pending_post_deploy_continuations(board, *, batch_id=None):
                 team_orchestrator.start_team_turn(
                     board, sid, prompt=prompt, request_id=pending['request_id'], require_idle=True,
                     user_meta={'internal_worktree_task': task_kind, 'batch_id': pending['batch_id'],
-                               'batch_seq': pending['batch_seq'], 'batch_state': pending['batch_state']},
+                               'batch_seq': pending['batch_seq'], 'batch_state': pending['batch_state'],
+                               **{key: pending[key] for key in ('post_verify', 'post_verify_auto_close',
+                                      'continue_after_deploy', 'handoff_role_id') if key in pending}},
                     **turn_options,
                 )
             else:

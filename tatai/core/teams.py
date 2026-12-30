@@ -83,8 +83,8 @@ VALID_HOSTS = ('codex', 'claude', 'antigravity')
 VALID_HARNESS = ('auto', 'app', 'cli')
 VALID_PERMISSION_MODES = ('read_only', 'standard', 'write')
 VALID_TEAM_MODES = ('dynamic', 'pipeline')
-VALID_STICKY_ROLE_SOURCES = ('user_mention', 'proposal', 'auto_escalation')
-COMPACT_PROMPT_RULES_VERSION = '7'
+VALID_STICKY_ROLE_SOURCES = ('user_mention', 'proposal', 'auto_escalation', 'steward_handoff')
+COMPACT_PROMPT_RULES_VERSION = '8'
 COMPACT_VISUAL_RULES_VERSION = '1'
 _COMPACT_SCHEDULE_WATCH_RULE = (
     '定时/巡检用 tower-schedule 回传 job_id，禁自建 launchd/crontab；超过 3 分钟长作业先用 '
@@ -112,7 +112,7 @@ _COMPACT_REVIEW_FOCUS_RULE = (
 _COMPACT_WORKER_VERIFY_LOG_RULE = (
     '验证与日志：同类读查与改码合并批量完成，避免单文件碎步多轮往返；按工单档位最小跑测（禁小改跑全量）；'
     '测试用摘要参数，长日志与真机 logcat 先写临时文件再抽关键片段。'
-    '工单已承载用户授权，范围内直接闭环，禁中途二次索要确认。'
+    '工单已承载用户授权，契约与文件边界内跑定向测试→修错/补断言→复跑全绿，禁二次确认。'
 )
 _COMPACT_OPERATOR_FALLBACK_RULE = (
     '执行与浏览器：工单已承载用户授权，范围内桌面/浏览器/终端操作直接闭环，禁二次索要确认或复读口令；Web 优先内置浏览器，异常降级临时目录无头浏览器截图落盘。'
@@ -3395,6 +3395,8 @@ def validate_team_config(raw):
            if 'orchestration_cow_enabled' in raw else {}),
         **({'orchestration_control_enabled': bool(raw.get('orchestration_control_enabled'))}
            if 'orchestration_control_enabled' in raw else {}),
+        **({'sync_auto_review': raw['sync_auto_review']}
+           if isinstance(raw.get('sync_auto_review'), bool) else {}),
         'final_gate': normalize_final_gate(raw.get('final_gate')),
         **({'proposal_review': {
             key: value for key, value in raw['proposal_review'].items()
@@ -3778,6 +3780,99 @@ def entry_role_id(config):
     return role_id or coordinator_role_id(config)
 
 
+def _role_level_rank(role):
+    return {'1-2': 1, '2-1': 2, '': 2, '2-2': 3, '3-1': 4}.get(role.get('level') or '', 2)
+
+
+def _role_effort_rank(role):
+    return {'low': 0, 'medium': 1, '': 1, 'high': 2, 'xhigh': 3, 'max': 3}.get(role.get('effort') or '', 1)
+
+
+def _role_model_family(role):
+    model = str(role.get('model') or '').strip().lower().rsplit('/', 1)[-1]
+    if model.startswith('aiu-'):
+        model = model[4:]
+    return re.split(r'[-_.\s\d]', model, maxsplit=1)[0] if model else str(role.get('host') or '')
+
+
+def _delegation_candidates(config):
+    # Unlike active_roles, never revive a roster whose members are all disabled.
+    return [r for r in config.get('roles') or [] if r.get('enabled', True) and not is_manual_only_role(r)]
+
+
+def _explicit_delegation_role(roles, key):
+    key = str(key or '').strip().lstrip('@')
+    return next((r for r in roles if key in (r.get('id'), r.get('mention'))), None)
+
+
+def _company_delegation_allowed(config, role):
+    return not is_company_only_team(config) or is_allowed_company_target(
+        config, host=role.get('host'), model=role.get('model', ''),
+        model_provider=role.get('model_provider', ''), codex_profile=role.get('codex_profile', ''),
+        profile_provider=role.get('profile_provider', ''))[0]
+
+
+def resolve_watch_inspector_role(config, controller_role_id, *, explicit_role_id=None):
+    if config.get('mode') == 'pipeline' or config.get('watch_light_inspector') is False:
+        return None
+    roles = _delegation_candidates(config)
+    explicit = explicit_role_id or config.get('watch_inspector_role')
+    if explicit:
+        role = _explicit_delegation_role(roles, explicit)
+        return role if role and role['id'] != controller_role_id else None
+    controller = _explicit_delegation_role(roles, controller_role_id) or {}
+    candidates = [(idx, r) for idx, r in enumerate(roles)
+                  if r['id'] not in (controller_role_id, coordinator_role_id(config))
+                  and r.get('review_gate') is not True and not is_operator_role(r)
+                  and base_role_id(r['id']) not in {'qa', 'designer', 'ui-reviewer'}
+                  and _role_level_rank(r) <= _role_level_rank(controller)
+                  and _company_delegation_allowed(config, r)]
+    candidates.sort(key=lambda item: (
+        1 if item[1].get('can_delegate') else 0, _role_level_rank(item[1]),
+        0 if item[1].get('harness') == 'cli' else 1,
+        0 if item[1].get('model_provider') else 1, _role_effort_rank(item[1]),
+        0 if item[1].get('permission_mode') in ('read_only', 'standard') else 1, item[0]))
+    return candidates[0][1] if candidates else None
+
+
+def resolve_execution_steward_role(config, senior_role_id, *, explicit_role_id=None):
+    if config.get('mode') == 'pipeline' or config.get('execution_steward_enabled') is False:
+        return None
+    roles = _delegation_candidates(config)
+    explicit = explicit_role_id or config.get('execution_steward_role')
+    if explicit:
+        role = _explicit_delegation_role(roles, explicit)
+        return role if role and role['id'] != senior_role_id and role.get('review_gate') is not True else None
+    senior = _explicit_delegation_role(roles, senior_role_id) or {}
+    candidates = [(idx, r) for idx, r in enumerate(roles)
+                  if r['id'] != senior_role_id and r.get('review_gate') is not True
+                  and not is_operator_role(r) and base_role_id(r['id']) not in {'qa', 'designer', 'ui-reviewer'}
+                  and _role_level_rank(r) <= _role_level_rank(senior)
+                  and r.get('permission_mode') in ('write', 'standard')
+                  and _company_delegation_allowed(config, r)]
+    def rank(item):
+        idx, r = item
+        same_quota_bucket = (r.get('host') == senior.get('host')
+                             and (r.get('harness') == senior.get('harness') or senior.get('harness') == 'cli')
+                             and _role_model_family(r) == _role_model_family(senior))
+        return (1 if same_quota_bucket else 0, 0 if r.get('permission_mode') == 'write' else 1,
+                -_role_level_rank(r), 0 if r.get('model_provider') else 1, _role_effort_rank(r), idx)
+    candidates.sort(key=rank)
+    return candidates[0][1] if candidates else None
+
+
+def active_execution_steward(config, state):
+    steward = (state or {}).get('execution_steward')
+    if not isinstance(steward, dict) or steward.get('active') is not True:
+        return None
+    return next((r for r in _delegation_candidates(config) if r['id'] == steward.get('role_id')), None)
+
+
+def is_execution_steward_role(config, state, role_id):
+    role = active_execution_steward(config, state)
+    return bool(role and role['id'] == role_id)
+
+
 def normalize_sticky_role_source(value):
     return value if isinstance(value, str) and value in VALID_STICKY_ROLE_SOURCES else None
 
@@ -3818,6 +3913,9 @@ def resolve_active_controller_state(config, state) -> tuple[str | None, bool]:
         role['id'] for role in delegatable_roles(config)
         if role.get('enabled', True) and (role['id'] in (coord_id, entry_id) or role.get('can_delegate'))
     ]
+    steward = active_execution_steward(config, state)
+    if steward and steward['id'] not in controllers:
+        controllers.append(steward['id'])
     if not controllers:
         return None, False
     checkpoint = (state.get('inflight_checkpoint') or {}) if state.get('status') == 'running' else {}
@@ -7364,7 +7462,7 @@ def parse_delegations(text, roles, *, include_fresh=False, include_verify=False,
 
 
 def parse_delegations_with_diagnostics(
-    text, roles, *, include_fresh=False, include_verify=False, include_parallel=False, include_routing=False,
+    text, roles, *, include_fresh=False, include_verify=False, include_parallel=False, include_routing=False, resolve_steward_fn=None,
 ):
     """Return valid delegation tuples and a diagnostic for each rejected opening."""
     if not isinstance(text, str) or '<tower-delegate' not in text.lower():
@@ -7410,7 +7508,11 @@ def parse_delegations_with_diagnostics(
             diagnostics.append({'code': 'unclosed_tag', 'line': line, 'reason': '派单缺少 </tower-delegate>'})
             continue
         raw_target = attrs.get('to', '').strip().lstrip('@')
+        handoff_steward = attrs.get('handoff', '').strip().lower() in {'steward', 'execution_steward', 'downward'}
         target = by_key.get(raw_target.lower())
+        if handoff_steward and raw_target.lower() in {'', 'auto', 'steward'}:
+            target = (resolve_steward_fn() if resolve_steward_fn else None) or {
+                'id': '__auto_steward__', 'mention': 'steward', 'name': '执行领班'}
         if not target:
             name = ' '.join(raw_target.split())[:64]
             reason = f'目标角色 @{name} 不在当前名册' if name else '派单缺少目标角色 to'
@@ -7435,7 +7537,7 @@ def parse_delegations_with_diagnostics(
         session_mode = normalize_session_mode(attrs.get('session_mode'))
         force_fresh = bool(raw_fresh or session_mode == 'fresh')
         verify_mode = normalize_verify_mode(attrs.get('verify'))
-        slice_label = normalize_delegate_slice(attrs.get('slice'))
+        slice_label = normalize_delegate_slice(attrs.get('slice') or attrs.get('id'))
         scope_paths = normalize_delegate_scope(attrs.get('scope'))
         depends_on = normalize_delegate_depends_on(attrs.get('depends_on'))
         raw_parallel = attrs.get('parallel')
@@ -7460,6 +7562,7 @@ def parse_delegations_with_diagnostics(
             row.append(parallel_meta)
         if include_routing:
             routing_info = {
+                **({'handoff_steward': True} if handoff_steward else {}),
                 'level': normalize_role_level(attrs.get('level')),
                 'action_mode': normalize_action_mode(attrs.get('mode')) or normalize_action_mode(attrs.get('action')),
                 **({'escalate': True} if attrs.get('escalate', '').strip().lower() in {'1', 'true', 'yes'} else {}),
@@ -8124,7 +8227,7 @@ _LOG_TO_FILE_BATCH_RULE = (
     '多项用例按小组分批执行，保持上下文精炼。'
 )
 _CODE_TARGETED_VERIFY_RULE = (
-    '定向验证边界纪律：编码完成后须在同一热步内运行与本次改动直接相关的最小定向单测并附原始结果再交卷'
+    '定向验证边界纪律：契约与文件边界内跑最小定向测试→修错/补断言→复跑全绿，附原始结果再交卷'
     '（勿为常规切片单测再多派额外 ops 跳次），勿在编码步骤内反复跑全仓慢测试或压测（跨切片/全量回归由合龙或运维统一执行）。'
 )
 
@@ -8156,6 +8259,7 @@ def build_worker_prompt_with_delta(
     user_input=True,
     verify_mode=None,
     parallel_scope_note=None,
+    upstream_handoff_context=None,
     allow_async_wait=None,
     allow_probe=True,
     turn_spec=None,
@@ -8201,6 +8305,8 @@ def build_worker_prompt_with_delta(
     ]
     unseen = list_ledger_entries(root_session_id, after_seq=cursor_seq, data_dir=data_dir)
     delta_block = _summarize_delta_entries(unseen, exclude_role_id=role_spec['id'] if cursor_seq > 0 else None)
+    clean_upstream = upstream_handoff_context.strip() if isinstance(upstream_handoff_context, str) else ''
+    clean_upstream = clean_upstream.replace(TEAM_CONTEXT_OPEN.strip(), '').replace(TEAM_CONTEXT_CLOSE.strip(), '').strip()
 
     if lifecycle_state and (lifecycle_state.get('mcp_control_active') or lifecycle_state.get('enabled')):
         from tatai.core.orchestration.policy import build_lifecycle_context
@@ -8298,7 +8404,7 @@ def build_worker_prompt_with_delta(
                         str(r.get('prompt') or '')[:60] for r in other_roles))
                         if is_coordinator and context['rules_injected'] else '',
                    goal_ledger.format_prompt_block(ledger) if is_coordinator else '',
-                   parallel_scope_note or '', review_diff_context or '', operator_research_note,
+                   parallel_scope_note or '', review_diff_context or '', clean_upstream, operator_research_note,
                    manual_stop_notice or '',
                    '本轮只读：主控及所有受委派角色禁止写入。' if turn_read_only else '',
                    '本步只读规划：方案确认前禁止写入，需确认时提交结构化确认。' if design_confirm_mode else '',
@@ -8597,6 +8703,9 @@ def build_worker_prompt_with_delta(
     if delta_block:
         parts.append("自你上次发言以来的共享上下文增量（所有角色共享同一本地工作区目录，可直接按路径读取最新文件）：\n" + delta_block)
 
+    if clean_upstream:
+        parts.append(clean_upstream)
+
     if is_first_line:
         researcher = next((r for r in downward_roles if r['id'] == '1-2'), None) or next(
             (r for r in downward_roles if r['id'] == 'researcher'), None,
@@ -8751,17 +8860,19 @@ def build_worker_prompt_with_delta(
         parts.append(
             delegation_heading
             + f'`<tower-delegate to="{coder_mention}" verify="targeted" mode="research|plan|code|ops|review" '
-            'level="1-2|2-1|2-2|3-1" effort="low|medium|high" effort_reason="理由" slice="简短需求名" scope="路径1,路径2" parallel="false" fallback="cli">任务与验收命令</tower-delegate>`\n'
+            'level="1-2|2-1|2-2|3-1" effort="low|medium|high" id="step2" depends_on="step1" scope="路径1,路径2" parallel="false" fallback="cli">任务与验收命令</tower-delegate>`\n'
             + mode_verify_line
             + spec_hint
             + delegation_notes
             + extra_hints
         )
+    if is_coordinator and role_spec['id'] == coordinator_role_id(team_config) and resolve_execution_steward_role(team_config, role_spec['id']):
+        parts.append('契约锁定可派 `to="auto" handoff="steward"` 交执行与全绿收口；越界/失败回升。')
     if is_coordinator and not design_confirm_mode:
         parts.append(
-            '方案确认：仅提问、质疑、指出痛点或聊观点且无改动指令，先答复或给方案，禁派单改码部署。'
-            '已授权任务默认自主决策直推验收，严禁反复弹确认卡或把常规方案选型、服务重启、既有权限刷新、拉包运维抛给用户二次决策。'
-            '仅用户明令先看方案再改、遇物理人工前提（登录/扫码/真机解锁/审批）或超出授权的永久不可逆数据破坏时，附 `<tower-design-confirm/>` 暂停一次。'
+            '方案确认：无改动指令的提问/讨论先答，禁派单改码部署。'
+            '已授权任务自主直推验收，常规选型/重启/权限刷新/拉包禁二次确认。'
+            '仅明令先审、登录/扫码/解锁/审批等人工前提或超授权永久不可逆破坏时，附 `<tower-design-confirm/>` 暂停一次。'
         )
     if expect_verdict:
         parts.append(

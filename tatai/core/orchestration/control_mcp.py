@@ -30,7 +30,7 @@ TASK_SCHEMA = _object({
     'session_mode': _string('auto|fresh|continue'),
     'effort': _string('low|medium|high'), 'effort_reason': _string(),
     'level': _string(), 'fallback_cli': {'type': 'boolean'},
-    'confirm_design': {'type': 'boolean'}, 'escalation_reason': _string(),
+    'handoff_steward': {'type': 'boolean'}, 'confirm_design': {'type': 'boolean'}, 'escalation_reason': _string(),
 }, 'task_kind side_effect_class brief')
 
 
@@ -128,6 +128,9 @@ def _dispatch_errors(tasks):
     parallel = sum(task['task_kind'] == 'code' for task in tasks) >= 2
     for index, task in enumerate(tasks):
         prefix = 'arguments.tasks[%s]' % index
+        if task.get('handoff_steward') is True and (len(tasks) != 1 or task.get('depends_on')):
+            errors.append({'path': prefix + '.handoff_steward',
+                           'message': 'Steward handoff requires a single task without dependencies'})
         tkind, seff = task['task_kind'], task['side_effect_class']
         if tkind in ('research', 'review') and seff != 'read_only_idempotent':
             errors.append({'path': prefix + '.side_effect_class',
