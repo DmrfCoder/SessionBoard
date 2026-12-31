@@ -4,7 +4,7 @@ Every board-submitted follow-up (Codex, Claude, Antigravity, TRAE) is recorded
 here until its user message lands in the host transcript, or it is retried or
 dismissed. Read-only queries never create session_hosts.DB.
 """
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -60,21 +60,56 @@ _write_gen = 0
 _stamp_cache = {'fp': None, 'by_session': {}, 'items_by_session': {}, 'raw_by_session': {}}
 
 
-def _writable_db():
-    db = session_hosts.database()
-    if not session_hosts._is_schema_initialized('followup_outbox', session_hosts.DB, conn=db):
+def _ensure_schema(db, *, include_workflow=False):
+    marker = 'followup_outbox_domains_v1'
+    if not session_hosts._is_schema_initialized(marker, session_hosts.DB, conn=db):
         db.executescript(_SCHEMA)
-        with db:
-            db.execute('BEGIN IMMEDIATE')
-            columns = {row[1] for row in db.execute('PRAGMA table_info(board_outbox)')}
-            if 'referenced_sessions_json' not in columns:
-                db.execute("ALTER TABLE board_outbox ADD COLUMN referenced_sessions_json TEXT NOT NULL DEFAULT '[]'")
-        session_hosts._mark_schema_initialized('followup_outbox', session_hosts.DB, conn=db)
-    return db
+        columns = {row[1] for row in db.execute('PRAGMA table_info(board_outbox)')}
+        if 'referenced_sessions_json' not in columns:
+            db.execute("ALTER TABLE board_outbox ADD COLUMN referenced_sessions_json TEXT NOT NULL DEFAULT '[]'")
+        db.execute('CREATE INDEX IF NOT EXISTS idx_board_outbox_unlanded '
+                   'ON board_outbox(session_id, created_at, request_id) WHERE landed = 0')
+        session_hosts.install_domain_triggers(
+            db, 'board_outbox', session_hosts.DOMAIN_BOARD_OUTBOX)
+        session_hosts._mark_schema_initialized(marker, session_hosts.DB, conn=db)
+    if include_workflow:
+        db.executescript(_WORKFLOW_SCHEMA)
+
+
+def _writable_db(*, include_workflow=False):
+    path = session_hosts.DB
+    session_hosts._check_safe_db_file(path)
+    db = session_hosts._acquire_connection(
+        path, mode_tag='session-hosts-fast',
+        open_fn=lambda: session_hosts._open_writable(path, timeout=0))
+    try:
+        _ensure_schema(db, include_workflow=include_workflow)
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+@contextmanager
+def _write_transaction(*, include_workflow=False, max_attempts=5, max_elapsed=1.5):
+    started = time.monotonic()
+    def retry(fn):
+        return session_hosts.run_with_busy_backoff(
+            fn, max_attempts=max_attempts,
+            max_elapsed=max(0, max_elapsed - (time.monotonic() - started)))
+    with closing(retry(lambda: _writable_db(include_workflow=include_workflow))) as db:
+        try:
+            retry(lambda: db.execute('BEGIN IMMEDIATE'))
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
 
 
 def _bump_cache():
     global _write_gen
+    session_hosts.note_local_domain_write(session_hosts.DOMAIN_BOARD_OUTBOX)
     with _cache_lock:
         _write_gen += 1
         _stamp_cache['fp'] = None
@@ -112,12 +147,13 @@ def _pooled_readonly(path):
         try:
             db.row_factory = sqlite3.Row
             db.execute('PRAGMA query_only=ON')
+            db.execute('SELECT 1 FROM sqlite_master LIMIT 1')
             session_hosts._ensure_wal_keeper(path, harden_permissions=True)
             return db
         except BaseException:
             db.close()
             raise
-    return acquire_connection(path, readonly=True, mode_tag='continuation_outbox_read', open_fn=open_connection)
+    return acquire_connection(path, readonly=True, mode_tag='domain-ro', open_fn=open_connection)
 
 
 def _readonly_rows(sql, params=()):
@@ -164,20 +200,27 @@ def _clone_public(item):
     return cloned
 
 
+def _snapshot_key(path):
+    fp, revs, ready = session_hosts.domain_revisions(path)
+    inode = fp[1][0][:2] if fp[1][0] is not None else None
+    version = revs[session_hosts.DOMAIN_BOARD_OUTBOX] if session_hosts.DOMAIN_BOARD_OUTBOX in ready else fp
+    with _cache_lock:
+        return str(path), inode, version, _write_gen
+
+
 def _unlanded_snapshot():
     path = session_hosts.DB
     if not path.is_file():
         with _cache_lock:
             _stamp_cache.update(fp=None, by_session={}, items_by_session={}, raw_by_session={})
         return {}, {}, {}
-    wal = Path(str(path) + '-wal')
+    fp = _snapshot_key(path)
     with _cache_lock:
-        fp = (str(path), _file_sig(path), _file_sig(wal), _write_gen)
         if _stamp_cache['fp'] == fp:
             return _stamp_cache['by_session'], _stamp_cache['items_by_session'], _stamp_cache['raw_by_session']
     with _snapshot_load_lock:
+        fp = _snapshot_key(path)
         with _cache_lock:
-            fp = (str(path), _file_sig(path), _file_sig(wal), _write_gen)
             if _stamp_cache['fp'] == fp:
                 return _stamp_cache['by_session'], _stamp_cache['items_by_session'], _stamp_cache['raw_by_session']
         rows = _readonly_rows(
@@ -207,16 +250,12 @@ def _unlanded_snapshot():
             ]
             digest = hashlib.sha1('\n'.join(parts).encode('utf-8')).hexdigest()[:8]
             by_session[sid] = (len(items), max_upd, digest)
+        after_key = _snapshot_key(path)
         with _cache_lock:
-            if _write_gen == fp[3]:
-                end_sig = (_file_sig(path), _file_sig(wal))
-                if end_sig == (fp[1], fp[2]):
-                    _stamp_cache.update(
-                        fp=fp,
-                        by_session=by_session,
-                        items_by_session=items_by_session,
-                        raw_by_session=raw_by_session,
-                    )
+            if after_key == fp and _write_gen == fp[3]:
+                _stamp_cache.update(fp=fp, by_session=by_session,
+                                    items_by_session=items_by_session,
+                                    raw_by_session=raw_by_session)
         return by_session, items_by_session, raw_by_session
 
 
@@ -390,10 +429,7 @@ def upsert(
     refs_json = json.dumps(public_referenced_sessions(referenced_sessions), ensure_ascii=False)
     stopped_int = 1 if stopped else 0
     err = str(error)[:800] if error else None
-    with closing(_writable_db()) as db:
-        if workflow is not None:
-            db.executescript(_WORKFLOW_SCHEMA)
-        db.execute('BEGIN IMMEDIATE')
+    with _write_transaction(include_workflow=workflow is not None) as db:
         if isinstance(retry_of, str) and retry_of and retry_of != request_id:
             db.execute(
                 'DELETE FROM board_outbox WHERE request_id=? AND session_id=?',
@@ -432,7 +468,7 @@ def upsert(
                 'INSERT OR IGNORE INTO workflow_outbox(request_id, session_id, display_text, read_only) VALUES(?,?,?,?)',
                 (request_id, session_id, workflow['display_text'], int(workflow['read_only'])),
             )
-        db.commit()
+
         saved = db.execute(
             'SELECT * FROM board_outbox WHERE request_id=?', (request_id,)
         ).fetchone()
@@ -450,7 +486,7 @@ def _row_references(row):
 def edit_queued(session_id, request_id, text, referenced_sessions):
     """Update the display content and references together while the receipt is queued."""
     encoded = json.dumps(public_referenced_sessions(referenced_sessions), ensure_ascii=False)
-    with closing(_writable_db()) as db, db:
+    with _write_transaction() as db:
         changed = db.execute(
             "UPDATE board_outbox SET text=?, referenced_sessions_json=?, updated_at=? "
             "WHERE session_id=? AND request_id=? AND state='queued' AND landed=0",
@@ -508,14 +544,13 @@ def update_state(request_id, session_id, *, state, stopped=False, error=None, no
         if (row['state'], int(row['stopped'] or 0), row['error']) == (state, stopped_int, err):
             return False
         ts = time.time() if now is None else float(now)
-        with closing(_writable_db()) as db:
-            db.execute('BEGIN IMMEDIATE')
+        with _write_transaction() as db:
             cur = db.execute(
                 'UPDATE board_outbox SET state=?, stopped=?, error=?, updated_at=? '
                 'WHERE request_id=? AND session_id=? AND (landed=0 OR ?)',
                 (state, stopped_int, err, ts, request_id, session_id, keep_terminal),
             )
-            db.commit()
+
             changed = cur.rowcount > 0
     except sqlite3.OperationalError as exc:
         if _is_sqlite_io_error(exc):
@@ -556,14 +591,13 @@ def dismiss(session_id, request_id, *, now=None):
     if row['state'] not in DISMISSABLE_STATES:
         return 'active'
     ts = time.time() if now is None else float(now)
-    with closing(_writable_db()) as db:
-        db.execute('BEGIN IMMEDIATE')
+    with _write_transaction() as db:
         cur = db.execute(
             'UPDATE board_outbox SET landed=1, updated_at=? '
             "WHERE request_id=? AND session_id=? AND landed=0 AND state IN ('failed','canceled')",
             (ts, request_id, session_id),
         )
-        db.commit()
+
         changed = cur.rowcount > 0
     if changed:
         _bump_cache()
@@ -629,8 +663,7 @@ def reconcile(session_id, messages, *, now=None):
         return 0
     ts = time.time() if now is None else float(now)
     try:
-        with closing(_writable_db()) as db:
-            db.execute('BEGIN IMMEDIATE')
+        with _write_transaction() as db:
             landed = 0
             for rid in to_land:
                 cur = db.execute(
@@ -639,7 +672,7 @@ def reconcile(session_id, messages, *, now=None):
                     (ts, rid, session_id),
                 )
                 landed += cur.rowcount
-            db.commit()
+
     except sqlite3.OperationalError as exc:
         if _is_sqlite_io_error(exc):
             return 0
