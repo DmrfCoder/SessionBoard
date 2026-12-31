@@ -1,7 +1,7 @@
 """SQLite truth source with atomic event/state updates and scoped credentials."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 import json
 import os
@@ -9,6 +9,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from pathlib import Path
 from typing import Optional
 
 from .contracts import (ControlIntent, OrchestrationEvent, RunRecord, TaskNode)
@@ -48,6 +49,18 @@ def _decode(row, cls, mapping):
 
 
 class OrchestrationStore:
+    @staticmethod
+    def completed_node_ids_readonly(db_path, run_id):
+        """Read same-run completed nodes without creating or initializing a database."""
+        db_path = Path(db_path)
+        if not run_id or not db_path.exists():
+            return set()
+        uri = db_path.resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            return {row[0] for row in db.execute(
+                "SELECT node_id FROM orch_nodes WHERE run_id=? AND status='completed'",
+                (run_id,))}
+
     def __init__(self, db_path):
         self.db_path = os.fspath(db_path)
         self._lock = threading.RLock()
@@ -206,12 +219,13 @@ class OrchestrationStore:
     @staticmethod
     def _validate_dag(graph):
         remaining = {key: set(deps) for key, deps in graph.items()}
-        if any(not deps.issubset(graph) for deps in remaining.values()):
-            raise ValueError("missing dependency")
+        missing = {key: sorted(deps - graph.keys()) for key, deps in remaining.items() if deps - graph.keys()}
+        if missing:
+            raise ValueError("missing dependency: " + repr(missing))
         while remaining:
             ready = {key for key, deps in remaining.items() if not deps}
             if not ready:
-                raise ValueError("dependency cycle")
+                raise ValueError("dependency cycle: " + ", ".join(remaining))
             remaining = {key: deps - ready for key, deps in remaining.items() if key not in ready}
 
     def get_node(self, node_id):

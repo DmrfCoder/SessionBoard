@@ -7,7 +7,7 @@ import inspect, json, tempfile, threading, time, uuid
 from pathlib import Path
 
 from tatai import paths
-from . import context_store, control_mcp, cow_worktree, dag_executor, desktop_auth, policy, state_machine
+from . import context_store, control_mcp, cow_worktree, dag_executor, delegation_runtime, desktop_auth, policy, state_machine
 from .contracts import (ControlIntent, DeliveryState, NodeStatus, RecoveryAction,
                         RunRecord, RunStatus, SideEffectClass, StepReceipt, TaskNode)
 from .store import OrchestrationStore
@@ -73,19 +73,10 @@ def _translate(name, arguments, context):
     kind = name.removeprefix('tower_') if hasattr(name, 'removeprefix') else name[6:]
     kind = {'dispatch_tasks': 'dispatch'}.get(kind, kind)
     if kind == 'dispatch':
-        tasks = arguments['tasks']
-        ids = {t.get('id', str(i)): uuid.uuid4().hex for i, t in enumerate(tasks)}
-        nodes = []
-        for i, task in enumerate(tasks):
-            node_id = ids[task.get('id', str(i))]
-            deps = [ids.get(d, d) for d in task.get('depends_on', [])]
-            nodes.append(TaskNode(node_id, deps=deps, task_kind=task['task_kind'],
-                role_id=task.get('target_role', ''), scope=task.get('scope_paths', []),
-                side_effect_class=task['side_effect_class'],
-                idempotency_key=task.get('idempotency_key', ''),
-                session_mode=task.get('session_mode') or 'auto').to_dict())
+        nodes, ids, keys = delegation_runtime.build_dispatch_payload(arguments['tasks'])
         payload['nodes'] = nodes
         payload['task_nodes'] = ids
+        payload['task_keys'] = keys
     elif kind == 'submit_result':
         status = {'ok': 'completed', 'failed': 'failed', 'blocked': 'failed',
                   'waiting': 'running'}[arguments['status']]
@@ -313,13 +304,15 @@ def project_control_intents(intents, cfg):
     out = dict(delegations=[], dag_nodes=[], has_dependencies=False, delegation_diagnostics=[],
                cancel_tasks=[], spec_text='', design_confirm_requested=False, design_confirm_summary='',
                step_status=None, step_progress='', verdict=None, verdict_reason='', async_handoff=None, probe_directive=None)
+    canceled = set()
     for intent in intents:
         kind, payload = intent.kind.value, intent.payload
         if kind == 'dispatch':
             with closing(_store()) as store:
                 ready = {n.node_id for n in state_machine.select_ready_nodes(store, intent.run_id)}
+            referenced = {dep for task in payload['tasks'] for dep in task.get('depends_on', [])}
             for i, task in enumerate(payload['tasks']):
-                tid = task.get('id', str(i))
+                tid = (payload.get('task_keys') or [t.get('id', str(j)) for j, t in enumerate(payload['tasks'])])[i]
                 nid = payload['task_nodes'][tid]
                 deps = [payload['task_nodes'].get(d, d) for d in task.get('depends_on', [])]
                 smode = task.get('session_mode') or 'auto'
@@ -330,16 +323,19 @@ def project_control_intents(intents, cfg):
                     target = teams.resolve_execution_steward_role(cfg, teams.coordinator_role_id(cfg)) or dict(id='__auto_steward__', mention='steward', name='执行领班')
                 if teams.is_manual_only_role(target):
                     out['delegation_diagnostics'].append({'reason': f'角色 @{target["mention"]} 仅限用户手动 @ 触发，禁止自动派单'})
-                    cancel_dispatch_nodes(intent.run_id, [nid], reason='manual_only')
+                    canceled.add(nid)
+                    canceled.update(cancel_dispatch_nodes(intent.run_id, [nid], reason='manual_only'))
                     continue
                 target = target or next((r for r in auto_roles if r.get('action_mode') == task['task_kind']), None)
                 if target is None:
                     out['delegation_diagnostics'].append({'reason': 'No capable role for structured task'})
-                    cancel_dispatch_nodes(intent.run_id, [nid], reason='no_capable_role')
+                    canceled.add(nid)
+                    canceled.update(cancel_dispatch_nodes(intent.run_id, [nid], reason='no_capable_role'))
                     continue
                 target = dict(target, _orch_node_id=nid, action_mode=task['task_kind'],
-                              side_effect_class=task['side_effect_class'], _orch_session_mode=smode)
-                pmeta = {'slice': tid, 'scope': task.get('scope_paths', []),
+                              side_effect_class=task['side_effect_class'], _orch_session_mode=smode,
+                              _orch_dependency_graph=bool(deps or tid in referenced))
+                pmeta = {'task_id': tid, 'slice': tid, 'scope': task.get('scope_paths', []),
                          **({'depends_on': deps} if deps else {}),
                          **({'session_mode': smode} if smode != 'auto' else {})}
                 rmeta = {'action_mode': task['task_kind'], **({'depends_on': deps} if deps else {}),
@@ -378,7 +374,11 @@ def project_control_intents(intents, cfg):
                     baseline=str(payload.get('baseline') or ''))
             elif payload.get('watch_id'):
                 out['async_handoff'] = {'watch_id': payload['watch_id'], 'summary': payload['summary']}
-    return out
+    return delegation_runtime.prune_canceled_projection(out, canceled)
+
+def completed_node_ids(run_id, *, data_dir=None):
+    return OrchestrationStore.completed_node_ids_readonly(_db_path(data_dir), run_id)
+
 def cancel_dispatch_nodes(run_id, node_ids, *, reason='', data_dir=None):
     if not run_id or not node_ids or not _db_path(data_dir).exists():
         return []

@@ -7373,6 +7373,60 @@ def normalize_verify_mode(value):
     return _VERIFY_MODE_ALIASES.get(value.strip().lower())
 
 
+def normalize_delegate_task_id(value):
+    """Task identity is exact, unlike the bounded display label."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value or len(value) > 128 or re.search(r'[\s,，;；]', value):
+        return None
+    return value
+
+
+def resolve_delegation_dependency_graph(delegations):
+    """Resolve one atomic batch without changing it or executing any work."""
+    items = list(delegations)
+    metadata = [[part for part in item[4:] if isinstance(part, dict)] for item in items]
+    metas = [parts[0] if parts else {} for parts in metadata]
+    routing = [parts[1] if len(parts) > 1 else {} for parts in metadata]
+    labels = [meta.get('task_id') or meta.get('slice') or str(i) for i, meta in enumerate(metas)]
+    ids, slices, diagnostics = {}, {}, []
+    for i, meta in enumerate(metas):
+        if meta.get('task_id'):
+            ids.setdefault(meta['task_id'], []).append(i)
+        if meta.get('slice'):
+            slices.setdefault(meta['slice'], []).append(i)
+    available = '、'.join(dict.fromkeys([*ids, *slices])) or '无'
+    def report(code, reason):
+        diagnostics.append({'code': code, 'reason': reason + f'；当前批次可用 id/slice：{available}'})
+    for key, indices in ids.items():
+        if len(indices) > 1:
+            report('duplicate_task_id', f'任务 id {key} 重复（节点 {indices}），请使用唯一 id')
+    deps = [[] for _ in items]
+    for i, meta in enumerate(metas):
+        for dep in normalize_delegate_depends_on(meta.get('depends_on') or routing[i].get('depends_on')):
+            matches = ids.get(dep) or slices.get(dep) or []
+            if not matches:
+                report('missing_dependency', f'任务 {labels[i]} 的前置依赖 {dep} 不存在')
+            elif len(matches) > 1:
+                report('ambiguous_dependency', f'任务 {labels[i]} 的前置依赖 {dep} 重名歧义，请改用唯一 id')
+            elif matches[0] == i:
+                report('self_dependency', f'任务 {labels[i]} 不能依赖自身 {dep}')
+            elif matches[0] not in deps[i]:
+                deps[i].append(matches[0])
+    remaining = {i: set(ds) for i, ds in enumerate(deps)}
+    order = []
+    while remaining:
+        ready = [i for i, ds in remaining.items() if not ds]
+        if not ready:
+            report('dependency_cycle', '循环依赖涉及任务：' + '、'.join(str(labels[i]) for i in remaining))
+            break
+        order.extend(ready)
+        remaining = {i: ds - set(ready) for i, ds in remaining.items() if i not in ready}
+    return {'ok': not diagnostics, 'deps_by_index': deps, 'order': order,
+            'task_ids': labels, 'diagnostics': diagnostics}
+
+
 def normalize_delegate_slice(value):
     """Clean whitespace and clamp `<tower-delegate slice="...">` label to 40 chars."""
     if not isinstance(value, str):
@@ -7613,12 +7667,19 @@ def parse_delegations_with_diagnostics(
         session_mode = normalize_session_mode(attrs.get('session_mode'))
         force_fresh = bool(raw_fresh or session_mode == 'fresh')
         verify_mode = normalize_verify_mode(attrs.get('verify'))
-        slice_label = normalize_delegate_slice(attrs.get('slice') or attrs.get('id'))
+        task_id = normalize_delegate_task_id(attrs.get('id'))
+        if attrs.get('id', '').strip() and task_id is None:
+            diagnostics.append({'code': 'invalid_task_id', 'line': line,
+                                'reason': '任务 id 非法：须不超过 128 字符且不含空白、逗号或分号'})
+            continue
+        slice_label = normalize_delegate_slice(attrs.get('slice')) or normalize_delegate_slice(task_id)
         scope_paths = normalize_delegate_scope(attrs.get('scope'))
         depends_on = normalize_delegate_depends_on(attrs.get('depends_on'))
         raw_parallel = attrs.get('parallel')
         parallel_disabled = isinstance(raw_parallel, str) and raw_parallel.strip().lower() in {'false', '0', 'no'}
         parallel_meta = {}
+        if task_id:
+            parallel_meta['task_id'] = task_id
         if slice_label:
             parallel_meta['slice'] = slice_label
         if scope_paths:
