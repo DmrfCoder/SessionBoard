@@ -628,7 +628,10 @@ class TeamHandlers:
                             )
                 followup_prompt = (payload.get('prompt') or '').strip()
                 if followup_prompt:
-                    team_orchestrator.start_team_turn(self.server, session_id, prompt=followup_prompt)
+                    team_orchestrator.start_team_turn(
+                        self.server, session_id, prompt=followup_prompt,
+                        output_carrier=payload.get('output_carrier'),
+                    )
                 self.server.bump_event_seq()
                 self.send_json(200, {'ok': True, 'team': info})
                 return
@@ -746,6 +749,7 @@ class TeamHandlers:
                     expected_checkpoint_id=cp.get('checkpoint_id'),
                     harness_override=harness_override or None,
                     bypass_stage_budget=bypass_stage_budget,
+                    output_carrier=payload.get('output_carrier'),
                 )
                 self.send_json(202, {'ok': True, 'client_request_id': req_id, 'team': teams.public_session_info(session_id)})
                 return
@@ -807,6 +811,7 @@ class TeamHandlers:
                     session_id,
                     prompt=retry_prompt,
                     record_user_entry=False,
+                    output_carrier=payload.get('output_carrier'),
                 )
                 self.send_json(202, {'ok': True, 'client_request_id': req_id, 'team': teams.public_session_info(session_id)})
                 return

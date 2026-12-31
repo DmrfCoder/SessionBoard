@@ -29,6 +29,7 @@ from tatai.web.handlers import antigravity as agy_handlers
 from tatai.web.handlers import codex as codex_handlers
 from tatai.web.handlers import followups as followup_handlers
 from tatai.web.handlers import teams as team_handlers
+from tatai.web.handlers import worktree
 
 
 SID_CODEX = '01955555-5555-7555-8555-555555555501'
@@ -36,6 +37,7 @@ SID_CLAUDE = '01955555-5555-7555-8555-555555555502'
 SID_AGY = '01955555-5555-7555-8555-555555555503'
 SID_TEAM = '01955555-5555-7555-8555-555555555504'
 PROJ_ID = '11111111-2222-4333-8444-555555555555'
+MERMAID_REPLY = '流程如下。\n\n```mermaid\ngraph TD\nA --> B\n```'
 
 
 class PromptCarrierContractTests(unittest.TestCase):
@@ -586,17 +588,19 @@ class OutputCarrierHttpAndOutboxTests(unittest.TestCase):
         self.assertNotIn(prompts.VISUAL_GUIDANCE_START, sent_spec['prompt'])
         self.assertNotIn(prompts.REPLY_STYLE_START, sent_spec['prompt'])
 
-    def test_team_queued_edit_and_dispatch_preserve_per_turn_carrier(self):
-        preset = teams.daily_dev_preset()
+    def add_team_root(self, status='completed'):
         now = time.time()
         with self.board.lock:
             self.board.sessions[SID_TEAM] = {
                 'session_id': SID_TEAM, 'provider': 'codex', 'is_team_root': True,
                 'title': 'Team', 'cwd': str(self.project), 'project_name': 'proj',
-                'status': 'running', 'created_at': now - 10, 'updated_at': now,
+                'status': status, 'created_at': now - 10, 'updated_at': now,
                 'last_activity_at': now, 'observed_by_board': True,
             }
-        teams.enable_team_session(SID_TEAM, preset, virtual_root=True)
+
+    def test_team_queued_edit_and_dispatch_preserve_per_turn_carrier(self):
+        self.add_team_root(status='running')
+        teams.enable_team_session(SID_TEAM, teams.daily_dev_preset(), virtual_root=True)
         teams.update_team_state(SID_TEAM, status='running')
 
         st_q, dq = self.call('POST', f'/api/sessions/{SID_TEAM}/followup', {
@@ -620,6 +624,233 @@ class OutputCarrierHttpAndOutboxTests(unittest.TestCase):
             core_dispatch.dispatch_ready_cli_followups(self.board, team_session_id=SID_TEAM)
         start_team.assert_called_once()
         self.assertEqual(start_team.call_args.kwargs['output_carrier'], 'feishu_group_reply')
+
+    def test_team_operations_forward_the_requested_carrier(self):
+        self.add_team_root()
+        path = f'/api/sessions/{SID_TEAM}/team'
+        with (
+            patch.object(claude_launch, 'is_trusted', return_value=True),
+            patch.object(team_orchestrator, 'start_team_turn', return_value='team_request') as start,
+        ):
+            status, result = self.call('POST', path, {
+                'action': 'enable', 'team': teams.daily_dev_preset(), 'prompt': '初始指令',
+                'output_carrier': 'feishu_group_reply',
+            })
+            self.assertEqual(status, 200, result)
+            self.assertEqual(start.call_args.kwargs['output_carrier'], 'feishu_group_reply')
+
+            teams.update_team_state(SID_TEAM, status='paused_checkpoint', checkpoint={'checkpoint_id': 'test-pause'})
+            status, result = self.call('POST', path, {
+                'action': 'continue_checkpoint', 'checkpoint_id': 'test-pause', 'output_carrier': 'admin_web',
+            })
+            self.assertEqual(status, 202, result)
+            self.assertTrue(start.call_args.kwargs['resume_checkpoint'])
+            self.assertEqual(start.call_args.kwargs['output_carrier'], 'admin_web')
+
+            status, result = self.call('POST', path, {
+                'action': 'retry', 'prompt': '重试指令', 'output_carrier': 'feishu_dm_card',
+            })
+            self.assertEqual(status, 202, result)
+            self.assertFalse(start.call_args.kwargs['record_user_entry'])
+            self.assertEqual(start.call_args.kwargs['output_carrier'], 'feishu_dm_card')
+            self.assertEqual(start.call_count, 3)
+
+    def test_cross_node_direct_http_followup_preserves_output_carrier(self):
+        config = self.data / 'direct-nodes.json'
+        config.write_text(json.dumps({'nodes': [{
+            'alias': 'direct-test', 'base_url': f'http://127.0.0.1:{self.port}', 'token': self.board.token,
+        }]}), encoding='utf-8')
+        config.chmod(0o600)
+        with patch.object(followup_handlers, 'launch_cli_followup_spec') as launch:
+            status, result = self.call('POST', f'/api/nodes/direct-test/sessions/{SID_CODEX}/followup', {
+                'prompt': '直连节点追问', 'output_carrier': 'feishu_dm_card', 'client_request_id': 'req_direct_carrier',
+            })
+        self.assertEqual(status, 202, result)
+        launch.assert_called_once()
+        spec = launch.call_args.args[2]
+        self.assertEqual(spec['output_carrier'], 'feishu_dm_card')
+        self.assertNotIn(prompts.VISUAL_GUIDANCE_START, spec['prompt'])
+        self.assertNotIn(prompts.REPLY_STYLE_START, spec['prompt'])
+
+    def test_team_mermaid_guard_depends_on_the_turn_carrier(self):
+        self.add_team_root()
+        request = '请解释流程'
+        for mode in ('pipeline', 'dynamic'):
+            for carrier in (' FEISHU_GROUP_REPLY ', 'feishu_dm_card', 'admin_web', None):
+                with self.subTest(mode=mode, carrier=carrier):
+                    config = teams.daily_dev_preset()
+                    config.update(mode=mode, final_gate={'enabled': False})
+                    teams.enable_team_session(SID_TEAM, config, virtual_root=True)
+                    config = teams.get_team_session(SID_TEAM)['config']
+                    role = next(role for role in config['roles'] if role['id'] == 'lead')
+                    seq = teams.append_ledger_entry(SID_TEAM, 'user', request)
+                    ctx = team_orchestrator._TeamRunContext(threading.Event(), mode, output_carrier=carrier)
+                    worker = MagicMock(return_value=(MERMAID_REPLY, 'mermaid-worker'))
+                    options = dict(user_goal=request, turn_user_text=request, turn_start_seq=seq, worker_executor=worker)
+                    with patch.dict(team_orchestrator._active_runs, {SID_TEAM: ctx}):
+                        if mode == 'pipeline':
+                            outcome = team_orchestrator._run_pipeline_flow(
+                                self.board, SID_TEAM, config, request, stage_plan=[{'role_id': role['id']}], **options,
+                            )
+                        else:
+                            outcome = team_orchestrator._run_dynamic_flow(
+                                self.board, SID_TEAM, config, role, request, **options,
+                            )
+                    self.assertEqual(outcome, 'completed')
+                    entries = teams.list_ledger_entries(SID_TEAM, after_seq=seq)
+                    replies = [entry['text'] for entry in entries if entry['entry_kind'] == 'role_reply']
+                    guards = [entry for entry in entries if entry['meta'].get('unsolicited_mermaid_guard')]
+                    if carrier in ('admin_web', None):
+                        self.assertEqual(worker.call_count, 2)
+                        self.assertIn('`html-visual`', worker.call_args.args[2])
+                        self.assertEqual(len(guards), 1)
+                        self.assertEqual(len(replies), 1)
+                        self.assertIn('流程如下。', replies[0])
+                        self.assertFalse(teams.contains_mermaid_fence(replies[0]))
+                    else:
+                        self.assertEqual(worker.call_count, 1)
+                        self.assertEqual(guards, [])
+                        self.assertEqual(replies, [MERMAID_REPLY])
+
+    def test_team_checkpoints_preserve_carrier_and_new_turns_use_their_own(self):
+        self.add_team_root()
+        config = teams.daily_dev_preset()
+        config['final_gate'] = {'enabled': False}
+        teams.enable_team_session(SID_TEAM, config, virtual_root=True)
+        config = teams.get_team_session(SID_TEAM)['config']
+        role = next(role for role in config['roles'] if role['id'] == 'lead')
+        ctx = team_orchestrator._TeamRunContext(threading.Event(), 'dynamic', output_carrier='feishu_group_reply')
+        pause = team_orchestrator._HarnessUnavailablePause(role=role, host='codex', reason='测试通道暂停')
+        with patch.dict(team_orchestrator._active_runs, {SID_TEAM: ctx}):
+            team_orchestrator._save_inflight_checkpoint(SID_TEAM, {'pending_instruction': '继续检查'})
+            state = teams.get_team_session(SID_TEAM)['state']
+            self.assertEqual(state['inflight_checkpoint']['output_carrier'], 'feishu_group_reply')
+            team_orchestrator._save_inflight_checkpoint(SID_TEAM, {'output_carrier': 'admin_web'})
+            state = teams.get_team_session(SID_TEAM)['state']
+            self.assertEqual(state['inflight_checkpoint']['output_carrier'], 'admin_web')
+            team_orchestrator._record_harness_pause_checkpoint(
+                self.board, SID_TEAM, pause, dynamic_resume_role_id=role['id'],
+                pending_instruction='继续检查', user_goal='解释流程',
+            )
+        checkpoint = teams.get_team_session(SID_TEAM)['state']['checkpoint']
+        self.assertEqual(checkpoint['output_carrier'], 'feishu_group_reply')
+
+        for resume, overrides, expected, board_guidance in (
+            (True, {}, 'feishu_group_reply', False),
+            (True, {'output_carrier': ' admin_web '}, 'admin_web', True),
+            (True, {'output_carrier': ''}, None, True),
+            (False, {}, None, True),
+            (False, {'output_carrier': 'admin_web'}, 'admin_web', True),
+        ):
+            with self.subTest(resume=resume, overrides=overrides):
+                teams.update_team_state(SID_TEAM, status='paused_checkpoint', checkpoint=checkpoint)
+                with (
+                    patch.object(team_orchestrator, '_dispatch_next_team_followup'),
+                    patch.object(worktree, 'dispatch_ready_worktree_auto_merges'),
+                    patch.object(team_orchestrator, '_save_inflight_checkpoint',
+                                 wraps=team_orchestrator._save_inflight_checkpoint) as save,
+                ):
+                    observed = []
+
+                    def worker(_role, prompt, _instruction):
+                        state = teams.get_team_session(SID_TEAM)['state']
+                        observed.append((state['inflight_checkpoint'].get('output_carrier'), prompt))
+                        return '检查完成。', 'checkpoint-worker'
+
+                    team_orchestrator.start_team_turn(
+                        self.board, SID_TEAM, prompt='请解释流程', resume_checkpoint=resume,
+                        worker_executor=worker, **overrides,
+                    )
+                    self.join_team_turn()
+                    save.assert_called()
+                    self.assertEqual(save.call_args_list[0].args[1].get('output_carrier'), expected)
+                state = teams.get_team_session(SID_TEAM)['state']
+                self.assertEqual(state['last_turn_outcome'], 'completed', state.get('last_error'))
+                self.assertEqual(len(observed), 1)
+                actual, prompt = observed[0]
+                self.assertEqual(actual, expected)
+                self.assertEqual(teams._worker_visual_guidance(role) in prompt, board_guidance)
+                self.assertEqual(teams._COORDINATOR_USER_REPLY_RULE in prompt, board_guidance)
+
+    def join_team_turn(self):
+        name = f'team-orch-{SID_TEAM[:8]}'
+        for thread in threading.enumerate():
+            if thread.name == name:
+                thread.join(5)
+                self.assertFalse(thread.is_alive(), '团队回合未在测试清理前结束')
+
+    def test_feishu_mid_turn_reply_keeps_mermaid_during_admin_web_turn(self):
+        prompt, replies = self._run_mid_turn_mermaid_reply('admin_web', 'feishu_dm_card', '请解释当前流程')
+        self.assertNotIn(prompts.compact_visual_guidance_text(), prompt)
+        self.assertNotIn(prompts.visual_guidance_text(), prompt)
+        self.assertNotIn(teams._COORDINATOR_USER_REPLY_RULE, prompt)
+        self.assertIn(MERMAID_REPLY, replies)
+
+    def test_admin_web_mid_turn_reply_filters_mermaid_during_feishu_turn(self):
+        prompt, replies = self._run_mid_turn_mermaid_reply('feishu_group_reply', 'admin_web', '请解释当前流程')
+        self.assertIn(prompts.visual_guidance_text(), prompt)
+        self.assertIn(teams._COORDINATOR_USER_REPLY_RULE, prompt)
+        self.assertTrue(any('流程如下。' in reply for reply in replies))
+        self.assertFalse(any(teams.contains_mermaid_fence(reply) for reply in replies))
+
+    def test_admin_web_mid_turn_reply_keeps_explicitly_requested_mermaid(self):
+        prompt, replies = self._run_mid_turn_mermaid_reply('admin_web', 'admin_web', '请用 Mermaid 画当前流程')
+        self.assertIn(prompts.visual_guidance_text(), prompt)
+        self.assertIn(MERMAID_REPLY, replies)
+
+    def _run_mid_turn_mermaid_reply(self, turn_carrier, followup_carrier, question):
+        self.add_team_root()
+        config = teams.daily_dev_preset()
+        config['final_gate'] = {'enabled': False}
+        teams.enable_team_session(SID_TEAM, config, virtual_root=True)
+        release_worker = threading.Event()
+        worker_started = threading.Event()
+        followup_committed = threading.Event()
+        followup_prompts = []
+        commit_reply = team_orchestrator._commit_role_reply
+
+        def worker(role, prompt, instruction, *, on_worker_bound=None):
+            if role['id'] == 'researcher':
+                on_worker_bound('research-worker')
+                worker_started.set()
+                if not release_worker.wait(5):
+                    raise RuntimeError('测试未释放在途子任务')
+                return '检查完成。', 'research-worker'
+            if instruction == '执行现有任务':
+                return '<tower-delegate to="researcher" slice="scan">检查现状</tower-delegate>', 'coordinator'
+            if '用户最新中途追问' in instruction:
+                followup_prompts.append(prompt)
+                return MERMAID_REPLY, 'coordinator'
+            return '整轮完成。', 'coordinator'
+
+        def observe_commit(*args, **kwargs):
+            commit_reply(*args, **kwargs)
+            if args[3]['clean_reply'] == MERMAID_REPLY:
+                followup_committed.set()
+
+        with (
+            patch.object(team_orchestrator, '_dispatch_next_team_followup'),
+            patch.object(worktree, 'dispatch_ready_worktree_auto_merges'),
+            patch.object(team_orchestrator, '_commit_role_reply', side_effect=observe_commit),
+        ):
+            try:
+                team_orchestrator.start_team_turn(
+                    self.board, SID_TEAM, prompt='执行现有任务', output_carrier=turn_carrier, worker_executor=worker,
+                )
+                self.assertTrue(worker_started.wait(5))
+                result = team_orchestrator.send_team_mid_turn_followup(self.board, SID_TEAM, {
+                    'request_id': 'req_mid_turn_carrier', 'prompt': question,
+                    'clean_prompt': question, 'output_carrier': followup_carrier,
+                })
+                self.assertEqual(result.get('mode'), 'wake_coordinator', result)
+                self.assertTrue(followup_committed.wait(5))
+            finally:
+                release_worker.set()
+                self.join_team_turn()
+        self.assertEqual(len(followup_prompts), 1)
+        entries = teams.list_ledger_entries(SID_TEAM)
+        self.assertFalse(any(entry['meta'].get('unsolicited_mermaid_guard') for entry in entries))
+        return followup_prompts[0], [entry['text'] for entry in entries if entry['entry_kind'] == 'role_reply']
 
 
 if __name__ == '__main__':

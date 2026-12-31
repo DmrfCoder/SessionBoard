@@ -809,6 +809,9 @@ def _save_inflight_checkpoint(root_sid, checkpoint_data, *, state_lock=None, pre
     cp['updated_at'] = time.time()
     lock = state_lock or _parallel_state_lock
     with lock:
+        active_ctx = _active_run(root_sid)
+        if active_ctx is not None and active_ctx.output_carrier is not None:
+            cp.setdefault('output_carrier', active_ctx.output_carrier)
         if preserve_attaches:
             cur = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('inflight_checkpoint')
             if isinstance(cur, dict) and isinstance(cur.get('worker_attaches'), dict):
@@ -9795,12 +9798,12 @@ def _apply_coordinator_deploy_callback_cancel(board, root_sid, cfg, turn_start_s
     return False
 
 
-def _mermaid_allowed_for_turn(user_goal, turn_user_text):
+def _mermaid_allowed_for_turn(user_goal, *turn_texts):
     # A short follow-up can recover an earlier goal without granting a new format request.
     current_goal = goal_anchor.strip_continue_goal_prefix(user_goal)
     if current_goal != (user_goal or '').strip():
         current_goal = ''
-    return teams.user_explicitly_requested_mermaid(current_goal, turn_user_text)
+    return teams.user_explicitly_requested_mermaid(current_goal, *turn_texts)
 
 
 def _mermaid_guard_bounce_count(root_sid, turn_start_seq):
@@ -9909,6 +9912,7 @@ def _record_harness_pause_checkpoint(
     paused_at = time.time()
     company_pause = pause.pause_kind == 'company_channel'
     p_meta = _normalize_parallel_meta(parallel_meta)
+    active_ctx = _active_run(root_sid)
     checkpoint = {
         'checkpoint_id': uuid.uuid4().hex[:12],
         'kind': pause.pause_kind,
@@ -9990,6 +9994,8 @@ def _record_harness_pause_checkpoint(
         **({'turn_accumulated_metrics': dict(turn_accumulated_metrics)} if turn_accumulated_metrics else {}),
         **({'preserve_in_turn_session': True} if preserve_in_turn_session else {}),
     }
+    if active_ctx is not None and active_ctx.output_carrier is not None:
+        checkpoint.setdefault('output_carrier', active_ctx.output_carrier)
     hint = (
         checkpoint['resume_hint'] if company_pause
         else '请打开对应桌面端后点击「重试桌面原生继续」，或点击「本轮改用命令行通道继续」降级执行。'
@@ -10361,7 +10367,9 @@ def _run_pipeline_flow(
 
     teams.update_team_state(root_sid, total_stages=len(plan), revision_count=revisions_used)
     pipeline_attaches = dict(resume_worker_attaches or {})
-    allow_mermaid = _mermaid_allowed_for_turn(
+    active_ctx = _active_run(root_sid)
+    turn_carrier = active_ctx.output_carrier if active_ctx is not None else None
+    allow_mermaid = not should_append_board_guidance(turn_carrier) or _mermaid_allowed_for_turn(
         user_goal, user_instruction if turn_user_text is None else turn_user_text,
     )
     mermaid_guard_bounces = _mermaid_guard_bounce_count(root_sid, turn_start_seq)
@@ -14418,6 +14426,7 @@ def _run_dynamic_flow(
 
     def checkpoint_progress():
         return {
+            **({'output_carrier': ctx.output_carrier} if ctx.output_carrier is not None else {}),
             'turn_accumulated_metrics': dict(turn_accumulated_metrics),
             'preserve_in_turn_session': preserve_in_turn_session,
             'dynamic_hops': total_hops,
@@ -14509,7 +14518,10 @@ def _run_dynamic_flow(
     async_review_launched_sig = None
     gate_cfg = teams.normalize_final_gate(team_cfg.get('final_gate'))
     gate_enabled = gate_cfg['enabled'] and not initial_state.get('turn_read_only')
-    allow_mermaid = _mermaid_allowed_for_turn(user_goal, turn_user_text)
+    allow_mermaid = (
+        not should_append_board_guidance(ctx.output_carrier)
+        or _mermaid_allowed_for_turn(user_goal, turn_user_text)
+    )
     mermaid_guard_bounces = _mermaid_guard_bounce_count(root_sid, turn_start_seq)
     initial_workspace = _snapshot_workspace_files(gate_cwd) if gate_enabled else {}
     unanswered_followups = []
@@ -14764,6 +14776,11 @@ def _run_dynamic_flow(
 
     def respond_mid_turn(spec, delegations, feedback_blocks):
         coordinator = current_role if current_role['id'] in {coord_id, entry_id} else roles_by_id[coord_id]
+        followup_carrier = spec.get('output_carrier', ctx.output_carrier)
+        allow_terminal_mermaid = (
+            not should_append_board_guidance(followup_carrier)
+            or _mermaid_allowed_for_turn(user_goal, turn_user_text, spec.get('clean_prompt') or spec.get('prompt'))
+        )
         with ctx.lock:
             active = [
                 f"- {handle.task_id}（槽位 {handle.slot_id}） @{handle.role['mention']} "
@@ -14786,7 +14803,8 @@ def _run_dynamic_flow(
                 image_paths=spec.get('image_paths'), allow_delegation=True, dynamic_controller=True,
                 allow_escalation=False, expect_verdict=False, step_index=total_hops + 1, user_goal=user_goal,
                 role_mandates=role_mandates, root_req_id=root_req_id, stop_event=stop_event,
-                worker_executor=worker_executor, defer_terminal_commit=False, allow_terminal_mermaid=allow_mermaid,
+                worker_executor=worker_executor, defer_terminal_commit=False,
+                allow_terminal_mermaid=allow_terminal_mermaid,
                 turn_start_seq=turn_start_seq, state_lock=state_lock, preserve_active_roles=True,
                 slot_id=f"mid-turn:{coordinator['id']}", human_dispatch=spec,
             )
@@ -18193,7 +18211,6 @@ def start_team_turn(
     if not roles:
         raise RuntimeError('当前编队没有可用角色')
 
-    turn_output_carrier = normalize_output_carrier(output_carrier)
     with board.lock:
         current = teams.get_team_session(root_session_id)
         state = (current or {}).get('state') or {}
@@ -18203,6 +18220,10 @@ def start_team_turn(
             raise TeamBusyError('上一轮已手动停止，请直接发送新消息继续')
         paused = state.get('status') == 'paused_checkpoint'
         checkpoint = dict(override_checkpoint) if isinstance(override_checkpoint, dict) else (state.get('checkpoint') if paused else None)
+        if output_carrier is None and resume_checkpoint and isinstance(checkpoint, dict):
+            turn_output_carrier = normalize_output_carrier(checkpoint.get('output_carrier'))
+        else:
+            turn_output_carrier = normalize_output_carrier(output_carrier)
         if expected_checkpoint_id is not None and (checkpoint or {}).get('checkpoint_id') != expected_checkpoint_id:
             raise TeamBusyError('该暂停检查点已变化，请刷新会话状态')
         if auto_resume_until is not None and (
@@ -18500,6 +18521,11 @@ def start_team_turn(
             }
             if entry_escalated:
                 initial_inflight.update(escalated_to_coordinator=True, pending_escalation_takeover=False)
+        if initial_inflight is not None:
+            if turn_output_carrier is None:
+                initial_inflight.pop('output_carrier', None)
+            else:
+                initial_inflight['output_carrier'] = turn_output_carrier
         state_updates = {'status': 'running', 'last_error': None, 'last_turn_outcome': None, 'turn_read_only': turn_read_only,
                          'last_turn_trigger_kind': trigger_kind, 'turn_internal_input': not allow_user_mention,
                          'turn_id': req_id, 'turn_start_seq': turn_start_seq,
