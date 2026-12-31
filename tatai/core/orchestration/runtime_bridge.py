@@ -1,17 +1,14 @@
 """Production boundary: translate legacy execution into structured kernel contracts."""
 from __future__ import annotations
-
 from contextlib import closing, suppress
 from functools import wraps
 import inspect, json, tempfile, threading, time, uuid
 from pathlib import Path
-
 from tatai import paths
 from . import context_store, control_mcp, cow_worktree, dag_executor, delegation_runtime, desktop_auth, policy, state_machine
 from .contracts import (ControlIntent, DeliveryState, NodeStatus, RecoveryAction,
                         RunRecord, RunStatus, SideEffectClass, StepReceipt, TaskNode)
 from .store import OrchestrationStore
-
 _local = threading.local()
 _lock = threading.RLock()
 def _db_path(data_dir=None): return Path(data_dir or paths.DATA_DIR) / 'orchestration.sqlite3'
@@ -136,11 +133,16 @@ def invoke_control(step_token, name, arguments, *, data_dir=None):
 def record_handoff_pack(root_sid, *, data_dir=None, **kwargs):
     with _lock, closing(_store(data_dir)) as store:
         return context_store.write_handoff_pack(store, root_sid, artifacts_root=Path(data_dir or paths.DATA_DIR) / 'orchestration_artifacts', **kwargs)
-def get_blackboard_context(root_sid, *, data_dir=None):
-    if not _db_path(data_dir).exists(): return {'version': 0, 'text': '', 'blackboard': None}
+def clear_blackboard_contract(root_sid, *, data_dir=None):
+    if not _db_path(data_dir).exists(): return None
+    with _lock, closing(_store(data_dir)) as store:
+        return context_store.clear_blackboard_contract(store, root_sid)
+def get_blackboard_context(root_sid, *, data_dir=None, min_spec_updated_at=0.0):
+    if not _db_path(data_dir).exists(): return {'version': 0, 'text': '', 'blackboard': None, 'published_spec': None}
     with closing(_store(data_dir)) as store:
         bb = context_store.get_blackboard(store, root_sid)
-    return {'version': int(bb.get('version') or 0), 'text': context_store.format_blackboard_prompt(bb), 'blackboard': bb}
+        spec = context_store.read_published_spec(store, root_sid, active_only=True, min_updated_at=min_spec_updated_at).get('spec') or None
+    return {'version': int(bb.get('version') or 0), 'text': context_store.format_blackboard_prompt(bb), 'blackboard': bb, 'published_spec': spec}
 def _first_int(mapping, *keys, default=0):
     if isinstance(mapping, dict):
         for key in keys:
@@ -333,6 +335,7 @@ def project_control_intents(intents, cfg):
                               side_effect_class=task['side_effect_class'], _orch_session_mode=smode,
                               _orch_dependency_graph=bool(deps or tid in referenced))
                 pmeta = {'task_id': tid, 'slice': tid, 'scope': task.get('scope_paths', []),
+                         **({'verify_commands': task['verify_commands']} if task.get('verify_commands') else {}),
                          **({'depends_on': deps} if deps else {}),
                          **({'session_mode': smode} if smode != 'auto' else {})}
                 rmeta = {'action_mode': task['task_kind'], **({'depends_on': deps} if deps else {}),
@@ -372,10 +375,8 @@ def project_control_intents(intents, cfg):
             elif payload.get('watch_id'):
                 out['async_handoff'] = {'watch_id': payload['watch_id'], 'summary': payload['summary']}
     return delegation_runtime.prune_canceled_projection(out, canceled)
-
 def completed_node_ids(run_id, *, data_dir=None):
     return OrchestrationStore.completed_node_ids_readonly(_db_path(data_dir), run_id)
-
 def cancel_dispatch_nodes(run_id, node_ids, *, reason='', data_dir=None):
     if not run_id or not node_ids or not _db_path(data_dir).exists():
         return []

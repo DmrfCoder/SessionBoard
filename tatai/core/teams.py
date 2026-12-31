@@ -7675,6 +7675,8 @@ def parse_delegations_with_diagnostics(
         slice_label = normalize_delegate_slice(attrs.get('slice')) or normalize_delegate_slice(task_id)
         scope_paths = normalize_delegate_scope(attrs.get('scope'))
         depends_on = normalize_delegate_depends_on(attrs.get('depends_on'))
+        raw_verify_cmd = (attrs.get('verify_cmd') or attrs.get('verify_command') or '').strip()
+        verify_commands = list(dict.fromkeys(cmd.strip() for cmd in raw_verify_cmd.split(';;') if cmd.strip()))
         raw_parallel = attrs.get('parallel')
         parallel_disabled = isinstance(raw_parallel, str) and raw_parallel.strip().lower() in {'false', '0', 'no'}
         parallel_meta = {}
@@ -7684,6 +7686,8 @@ def parse_delegations_with_diagnostics(
             parallel_meta['slice'] = slice_label
         if scope_paths:
             parallel_meta['scope'] = scope_paths
+        if verify_commands:
+            parallel_meta['verify_commands'] = verify_commands
         if depends_on:
             parallel_meta['depends_on'] = depends_on
         if session_mode:
@@ -9011,7 +9015,7 @@ def build_worker_prompt_with_delta(
         parts.append(
             delegation_heading
             + f'`<tower-delegate to="{coder_mention}" verify="targeted" mode="research|plan|code|ops|review" '
-            'level="1-2|2-1|2-2|3-1" effort="low|medium|high" id="step2" depends_on="step1" scope="路径1,路径2" parallel="false" fallback="cli">任务与验收命令</tower-delegate>`\n'
+            'level="1-2|2-1|2-2|3-1" effort="low|medium|high" id="step2" depends_on="step1" scope="路径1,路径2" parallel="false" fallback="cli">任务与验收命令</tower-delegate>`（可选 verify_cmd="验收命令"，多条用 ;; 分隔）\n'
             + mode_verify_line
             + spec_hint
             + delegation_notes
@@ -9064,7 +9068,7 @@ def build_worker_prompt_with_delta(
             f'架构总控协议：{handoff}复用证据禁重扫，缺证派 @{light_m} mode="research" 分片查证。'
             + entry_scope + ARCHITECT_ANTI_PATCH_REDLINES
             + _ARCHITECT_PROPOSAL_STEPS
-            + '多文件先写 <tower-spec>（边界/接口/红线/必测命令），首段写本质、不变量与根治机制或例外取舍。'
+            + '多文件先写 <tower-spec>（含文件边界、验收命令，优先用 JSON 或明确分段列出），首段写本质、不变量与根治机制或例外取舍。'
             '>12 文件或 ≥3 阶段先验 Milestone 1 再开下阶段。'
             f'均衡并发派 @{senior_m} 编码分片（标 slice/scope，单片 ≤2–3 大核源码，默认 medium、同批轻重一致）；'
             f'测试/UI微调/单模块小改与常规 ops 交 @{light_m}（mode="code"/"ops"，medium）。禁将常规 ops 派 @{senior_m}。'

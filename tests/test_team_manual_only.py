@@ -95,6 +95,24 @@ class ManualOnlyRoutingTests(TeamTurnSandbox, unittest.TestCase):
         self.assertTrue(parsed['stage_plan'])
         self.assertNotIn('deepseek', [s['role_id'] for s in parsed['stage_plan']])
 
+    def test_structured_verify_commands_do_not_bypass_manual_only_dispatch_guard(self):
+        for alias in ('deepseek', '@deepseek', '公司合规模型'):
+            with self.subTest(alias=alias):
+                accepted, diagnostics = teams.parse_delegations_with_diagnostics(
+                    f'<tower-delegate to="{alias}" verify_cmd="make test-py T=tests.test_team_levels '
+                    ';; git diff --check">实现并自测</tower-delegate>',
+                    self.cfg['roles'], include_parallel=True,
+                )
+                self.assertEqual(accepted, [])
+                self.assertEqual(diagnostics[0]['code'], 'manual_only_role')
+        accepted, diagnostics = teams.parse_delegations_with_diagnostics(
+            '<tower-delegate to="2-1" verify_cmd="make test-py T=tests.test_team_levels '
+            ';; git diff --check">实现并自测</tower-delegate>', self.cfg['roles'], include_parallel=True,
+        )
+        self.assertEqual(diagnostics, [])
+        self.assertEqual(accepted[0][-1]['verify_commands'],
+                         ['make test-py T=tests.test_team_levels', 'git diff --check'])
+
     def test_bare_manual_names_never_enter_prompt_plan_or_mandates(self):
         for prompt in (
                 '1. 先查下 deepseek 模型配置\n2. 让 2-1 修改参数',

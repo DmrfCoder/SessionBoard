@@ -797,6 +797,21 @@ class TeamLevelTests(unittest.TestCase):
         )
         self.assertEqual(p_arch.count('mode="research" 仅静态只读（待证问题/停止条件/锚点）'), 1)
 
+    def test_architect_spec_prompt_aligns_structured_contract_without_expanding_compact_rules(self):
+        role = self.roles['3-1']
+        prompt, _ = teams.build_worker_prompt_with_delta(
+            self.sid, self.cfg, role, '接管并行重构', allow_delegation=True, is_coordinator=True,
+        )
+        self.assertIn('多文件先写 <tower-spec>（含文件边界、验收命令，优先用 JSON 或明确分段列出）', prompt)
+        self.assertIn('可选 verify_cmd="验收命令"，多条用 ;; 分隔', prompt)
+        self.assertEqual(teams.OUTER_COMPACT_RULES_CHAR_BUDGET, 750)
+        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '8')
+        for injected in (True, False):
+            rules = teams.compact_static_rules_for_role(role, rules_injected=injected, is_coordinator=True)
+            self.assertLessEqual(sum(map(len, rules)), 750)
+            if not injected:
+                self.assertEqual(rules, [])
+
     def test_coordinator_prompt_compactness_and_auto_chain_contract(self):
         # Explicit Aiden model prefixes (+36) and cross-session dispatch hint (+91 on tatai-v1).
         for rid, max_len in (('2-2', 3736), ('3-1', 3636)):
@@ -941,6 +956,35 @@ class TeamLevelTests(unittest.TestCase):
             self.assertEqual(parse(text, self.cfg['roles']), [item[:size] for item in v4])
             self.assertEqual(orchestrator._normalize_delegation_tuple(v4[0][:size], include_routing=True)[7], {})
         self.assertEqual(orchestrator._serialize_delegation_item(v4[0])['routing_meta'], v4[0][7])
+
+    def test_delegate_verify_command_attributes_preserve_complete_commands(self):
+        for attribute in ('verify_cmd', 'verify_command'):
+            for raw, expected in (
+                ('  make test-py T=tests.test_team_levels  ', ['make test-py T=tests.test_team_levels']),
+                (' python -m unittest tests.test_a,tests.test_b ', ['python -m unittest tests.test_a,tests.test_b']),
+                (' echo ready; git diff --check ', ['echo ready; git diff --check']),
+                (' make test-py T=tests.test_team_levels ;; git diff --check ;; '
+                 'make test-py T=tests.test_team_levels ;;;; ',
+                 ['make test-py T=tests.test_team_levels', 'git diff --check']),
+                ('  ;;  ;; ', []),
+            ):
+                with self.subTest(attribute=attribute, raw=raw):
+                    text = f'<tower-delegate to="1-2" {attribute}="{raw}">实现并自测</tower-delegate>'
+                    parsed, diagnostics = teams.parse_delegations_with_diagnostics(
+                        text, self.cfg['roles'], include_fresh=True, include_verify=True, include_parallel=True,
+                    )
+                    self.assertEqual(diagnostics, [])
+                    item, = parsed
+                    self.assertEqual(item[6], {'verify_commands': expected} if expected else {})
+                    self.assertEqual(teams.parse_delegations_v3(text, self.cfg['roles']), parsed)
+                    self.assertEqual(teams.parse_delegations(text, self.cfg['roles']), [item[:4]])
+        command = 'make test-py T="tests.test_team_levels tests.test_team_manual_only"'
+        text = f"<tower-delegate to='1-2' verify_cmd='{command}'>实现并自测</tower-delegate>"
+        item, = teams.parse_delegations_v4(text, self.cfg['roles'])
+        self.assertEqual(item[6], {'verify_commands': [command]})
+        item, = teams.parse_delegations_v3('<tower-delegate to="1-2">实现并自测</tower-delegate>',
+                                         self.cfg['roles'])
+        self.assertEqual(item[6], {})
 
     def test_escalate_attribute_is_boolean_and_round_trips(self):
         for value in ('1', ' TRUE ', 'yes', '0', 'false', 'other'):

@@ -25,7 +25,7 @@ TASK_SCHEMA = _object({
     'task_kind': _string('research|plan|code|ops|review'),
     'side_effect_class': _string('read_only_idempotent|local_isolated_write|external_side_effect'),
     'brief': _string(), 'id': _string(), 'depends_on': _array(),
-    'scope_paths': _array(), 'verify_mode': _string(), 'risk_level': _string(),
+    'scope_paths': _array(), 'verify_commands': _array(), 'verify_mode': _string(), 'risk_level': _string(),
     'idempotency_key': _string(), 'target_role': _string(),
     'session_mode': _string('auto|fresh|continue'),
     'effort': _string('low|medium|high'), 'effort_reason': _string(),

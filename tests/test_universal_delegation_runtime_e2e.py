@@ -614,7 +614,7 @@ class MilestoneEngineE2ETests(RuntimeSandbox, unittest.TestCase):
 
     def test_objective_count_does_not_use_gate_or_generic_worker_error(self):
         self.assertEqual(engine._objective_verification_outcome(dict(clean_reply='网关无法连接', reply_meta={'worker_error': True})), '')
-        self.assertEqual(engine._objective_verification_outcome(dict(clean_reply='待验证', reply_meta={'step_status': 'failed'})), '')
+        self.assertEqual(engine._objective_verification_outcome(dict(clean_reply='待验证', reply_meta={'step_status': 'failed'})), 'failed')
         self.assertEqual(engine._objective_verification_outcome(dict(reply_meta={'structured_verification':
             dict(command='make test', exit_code=1, failed_count=1)})), 'failed')
         self.assertEqual(engine._objective_verification_outcome(dict(reply_meta={'structured_verification':
@@ -946,3 +946,378 @@ class ControlledScopeE2ETests(RuntimeSandbox, unittest.TestCase):
                 self.assertNotIn('invalid node scope', json.dumps(teams.list_ledger_entries(self.sid)))
                 for p in (self.workspace / 'tests').glob('test_*.py'):
                     p.unlink()
+
+
+class StageTwoRuntimeE2ETests(RuntimeSandbox, unittest.TestCase):
+    flat_runtime_config = MilestoneEngineE2ETests.flat_runtime_config
+
+    def test_structured_failures_and_blockers_have_distinct_repair_semantics(self):
+        for verification in (dict(exit_code=1), dict(failed_count=1)):
+            self.assertEqual(engine._objective_verification_outcome(dict(verification=verification)), 'failed')
+            self.assertEqual(engine._objective_verification_outcome(dict(verification=verification, reply_meta=dict(step_status='blocked'))), '')
+        self.assertEqual(engine._objective_verification_outcome(dict(status='failed')), 'failed')
+        self.assertEqual(engine._objective_verification_outcome(dict(verification=dict(exit_code=0))), '')
+        self.assertEqual(engine._objective_verification_outcome(dict(verification=dict(exit_code=0, passed_count=1))), 'passed')
+        for result in (dict(reply_meta=dict(step_status='blocked')), dict(worker_error=True), dict(reply_meta=dict(worker_error=True))):
+            self.assertTrue(engine._chunk_repair_excluded(result))
+        self.assertEqual(engine._objective_verification_outcome(dict(reply_meta=dict(step_status='failed', worker_error=True))), '')
+
+    def test_blocked_or_infrastructure_failure_never_spends_repair_budget(self):
+        for variant in ('blocked', 'blocked_exit', 'worker_error', 'failed', 'exit', 'failed_count'):
+            with self.subTest(variant=variant):
+                self.install_config(dict(self.flat_runtime_config(), auto_steward_handoff=False))
+                issued, attempts, results = False, [], []
+                def worker(role, prompt, instruction):
+                    nonlocal issued
+                    if role['id'] == 'lead':
+                        if issued: return '已处理回执。<tower-no-proposal/>', None
+                        issued = True
+                        return ('<tower-delegate to="builder" id="a" mode="code" scope="src/a.py">实现本块</tower-delegate>'
+                                '<tower-delegate to="sensor" id="check" mode="ops" depends_on="a">检查</tower-delegate>'), None
+                    if role['id'] == 'builder':
+                        attempts.append(prompt)
+                        return ('需继续处理本块' if len(attempts) == 1 else 'Ran 1 test in 0.01s OK'), None
+                    return '检查通过', None
+                original = engine._execute_role_step
+                def evidence(*args, **kwargs):
+                    result = original(*args, **kwargs)
+                    if args[3]['id'] == 'builder':
+                        if len(attempts) == 1:
+                            meta = result['reply_meta']
+                            if variant.startswith('blocked'): meta['step_status'] = 'blocked'
+                            elif variant == 'worker_error': meta.update(step_status='failed', worker_error=True)
+                            elif variant == 'failed': meta['step_status'] = 'failed'
+                            if variant in ('blocked_exit', 'exit'): meta['structured_verification'] = dict(exit_code=1)
+                            if variant == 'failed_count': meta['structured_verification'] = dict(failed_count=1)
+                        results.append(result)
+                    return result
+                with patch.object(engine, '_execute_role_step', side_effect=evidence):
+                    self.run_inline(worker, prompt='实现本块', request_id='structured-' + variant)
+                blocked = variant.startswith('blocked')
+                self.assertEqual(len(attempts), 1 if blocked or variant == 'worker_error' else 2)
+                self.assertFalse(any(r['reply_meta'].get('chunk_boundary_violation') for r in results))
+                if blocked:
+                    self.assertTrue(results[0]['reply_meta']['chunk_blocked'])
+                    self.assertEqual(results[0]['reply_meta']['step_status'], 'blocked')
+                    self.assertEqual(results[0]['reply_meta']['repair_round'], 0)
+                else:
+                    self.assertEqual(results[-1]['reply_meta']['repair_round'], 0 if variant == 'worker_error' else 1)
+
+    def test_shared_dag_excludes_unrelated_siblings_but_keeps_own_tool_writes(self):
+        for variant in ('sibling', 'temporary', 'self_outside'):
+            with self.subTest(variant=variant):
+                self.install_config(dict(self.flat_runtime_config(), auto_steward_handoff=False, orchestration_cow_enabled=False))
+                issued, calls, results = False, [], []
+                def worker(role, prompt, instruction):
+                    nonlocal issued
+                    calls.append((role['id'], role.get('action_mode')))
+                    if role['id'] == 'lead':
+                        if issued: return '核对完成。<tower-no-proposal/>', None
+                        issued = True
+                        return ('<tower-delegate to="builder" id="a" mode="code" scope="src/a.py">块一</tower-delegate>'
+                                '<tower-delegate to="sensor" id="b" mode="code" scope="src/b.py">块二</tower-delegate>'
+                                '<tower-delegate to="sensor" id="c" mode="ops" depends_on="a,b">下游验收</tower-delegate>'), None
+                    return 'Ran 1 test in 0.01s OK', None
+                original = engine._execute_role_step
+                def evidence(*args, **kwargs):
+                    # The engine receives no mock worker, emulating the live shared
+                    # workspace; only the host call is replaced with a fake executor.
+                    kwargs['worker_executor'] = worker
+                    result = original(*args, **kwargs)
+                    if args[3].get('action_mode') == 'code':
+                        own = 'src/a.py' if args[3]['id'] == 'builder' else 'src/b.py'
+                        other = 'src/b.py' if args[3]['id'] == 'builder' else 'src/a.py'
+                        result['changed_files'] = [own, other]
+                        result['reply_meta']['changed_files'] = [own, other]
+                        result['reply_meta']['scoped_changed_files'] = [own, other]
+                        result['reply_meta']['boundary_observed_files'] = [own] + (
+                            [other] if variant == 'self_outside' and args[3]['id'] == 'builder' else
+                            ['/tmp/check.log', '.ui-audit/result.json'] if variant == 'temporary' else [])
+                        results.append(result)
+                    return result
+                with patch.object(engine, '_execute_role_step', side_effect=evidence):
+                    self.run_inline(None, prompt='共享功能块', request_id='shared-' + variant)
+                bad = variant == 'self_outside'
+                self.assertEqual(any(r['reply_meta'].get('chunk_boundary_violation') for r in results), bad, results)
+                self.assertEqual(sum(mode == 'ops' for _, mode in calls), 0 if bad else 1, calls)
+                stats = [e['meta'] for e in teams.list_ledger_entries(self.sid) if e['meta'].get('kind') == 'dag_execution_summary'][-1]
+                self.assertEqual(stats['canceled_count'], 1 if bad else 0)
+
+    def test_multiple_waves_delay_handoff_and_persist_each_gate_on_existing_handoff(self):
+        self.install_config(self.flat_runtime_config())
+        lead_count, steward_count = 0, 0
+        spec = '<tower-spec>' + json.dumps(dict(file_boundaries=['src/a.py', 'src/b.py'], verify_commands=['run integration'])) + '</tower-spec>'
+        def worker(role, prompt, instruction):
+            nonlocal lead_count, steward_count
+            if role.get('_execution_steward_active'):
+                steward_count += 1
+                self.assertTrue(self.state()['last_auto_steward_gate']['allowed'])
+                return 'run integration: Ran 2 tests in 0.01s OK', None
+            if role['id'] == 'lead':
+                lead_count += 1
+                if lead_count == 2:
+                    diag = self.state()['last_auto_steward_gate']
+                    self.assertEqual(diag['reason'], 'incomplete_spec_boundaries')
+                    self.assertEqual(diag['uncovered_boundaries'], ['src/b.py'])
+                    self.assertFalse(self.state().get('execution_steward'))
+                name = 'a' if lead_count == 1 else 'b'
+                return ((spec if lead_count == 1 else '') + '<tower-delegate to="builder" mode="code" scope="src/' + name + '.py">实现本块</tower-delegate>'), None
+            return 'Ran 1 test in 0.01s OK', None
+        self.run_inline(worker, prompt='分两波完成')
+        self.assertEqual((lead_count, steward_count), (2, 1))
+        diagnostics = [e['meta']['auto_steward_gate'] for e in teams.list_ledger_entries(self.sid) if 'auto_steward_gate' in e['meta']]
+        self.assertEqual([d['allowed'] for d in diagnostics], [False, True])
+        self.assertIsNone(self.state().get('active_locked_spec'))
+
+    def test_structured_sources_and_previous_proposal_all_reach_steward(self):
+        from tatai.core.orchestration.contracts import RunRecord
+        for source in ('published', 'blackboard', 'wave', 'proposal'):
+            with self.subTest(source=source):
+                self.install_config(self.flat_runtime_config())
+                spec = dict(file_boundaries=['src/a.py'], verify_commands=['run integration'])
+                if source == 'published':
+                    with closing(engine.runtime_bridge._store()) as store:
+                        store.create_run(RunRecord('published-' + self.sid, self.sid, spec=spec))
+                if source == 'blackboard':
+                    with closing(engine.runtime_bridge._store()) as store:
+                        engine.runtime_bridge.context_store.update_blackboard(store, self.sid,
+                            dict(contracts=['boundary: src/a.py'], constraints=['verify: run integration']))
+                if source == 'proposal':
+                    first = Mock(return_value=('<tower-spec>' + json.dumps(spec) + '</tower-spec>等待开工。<tower-design-confirm/>', None))
+                    self.run_inline(first, prompt='先给方案', request_id='proposal-only')
+                    self.assertEqual(self.state()['active_locked_spec']['text'], json.dumps(spec))
+                issued, stewards = False, []
+                def worker(role, prompt, instruction):
+                    nonlocal issued
+                    if role.get('_execution_steward_active'):
+                        stewards.append(role['id'])
+                        self.assertIn('run integration', prompt)
+                        return 'run integration: Ran 1 test in 0.01s OK', None
+                    if role['id'] == 'lead':
+                        if issued: return '已核对。<tower-no-proposal/>', None
+                        issued = True
+                        return ('<tower-delegate to="builder" mode="code" scope="src/a.py"' +
+                                (' verify_cmd="run integration"' if source == 'wave' else '') + '>开发功能块</tower-delegate>'), None
+                    return 'Ran 1 test in 0.01s OK', None
+                self.run_inline(worker, prompt='按方案开工', request_id='open-' + source)
+                self.assertEqual(len(stewards), 1)
+                self.assertEqual(self.state()['last_auto_steward_gate']['spec_source'],
+                                 dict(published='published_spec', blackboard='blackboard', wave='wave_delegations', proposal='locked_spec')[source])
+                self.assertIsNone(self.state().get('active_locked_spec'))
+
+    def test_bridge_exposes_published_spec_and_preserves_dispatch_verify_commands(self):
+        from types import SimpleNamespace
+        from tatai.core.orchestration.contracts import RunRecord
+        self.install_config(self.flat_runtime_config())
+        spec = dict(file_boundaries=['src/a.py'], verify_commands=['run integration'])
+        with closing(engine.runtime_bridge._store()) as store:
+            store.create_run(RunRecord('bridge-' + self.sid, self.sid, spec=spec))
+        self.assertEqual(engine.runtime_bridge.get_blackboard_context(self.sid)['published_spec'], spec)
+        task = dict(task_kind='code', brief='实现本块', side_effect_class='local_isolated_write',
+                    scope_paths=['src/a.py'], verify_commands=['run integration'], target_role='builder')
+        intent = SimpleNamespace(kind=SimpleNamespace(value='dispatch'), run_id='bridge-' + self.sid,
+                                 payload=dict(tasks=[task], task_keys=['a'], task_nodes=dict(a='node-a')))
+        result = engine.runtime_bridge.project_control_intents([intent], self.cfg)
+        self.assertEqual(result['dag_nodes'][0]['delegation'][6]['verify_commands'], ['run integration'])
+
+    def test_mcp_published_contract_and_dispatch_commands_reach_auto_handoff(self):
+        self.install_config(dict(self.flat_runtime_config(), orchestration_control_enabled=True))
+        issued, stewards = False, []
+        def invoke(name, arguments):
+            env = engine.runtime_bridge.current_control_env()
+            response = engine.runtime_bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], name, arguments)
+            self.assertTrue(response['ok'], response)
+        def worker(role, prompt, instruction):
+            nonlocal issued
+            if role.get('_execution_steward_active'):
+                stewards.append(role['id'])
+                self.assertIn('run integration', prompt)
+                return 'run integration; run block: Ran 1 test in 0.01s OK', None
+            if role['id'] == 'lead' and not issued:
+                issued = True
+                invoke('tower_publish_spec', dict(essence='独立功能块', invariants=['限定源码范围'],
+                    root_cause_or_exception='结构化契约直通', file_boundaries=['src/a.py'], verify_commands=['run integration']))
+                invoke('tower_dispatch_tasks', dict(tasks=[dict(id='build', target_role='builder',
+                    task_kind='code', side_effect_class='local_isolated_write', brief='实现本块',
+                    scope_paths=['src/a.py'], verify_commands=['run block'])]))
+                return '契约已锁定，执行功能块。', None
+            if role['id'] == 'lead': return '已核对回执。<tower-no-proposal/>', None
+            invoke('tower_submit_result', dict(status='ok', summary='本块测试通过',
+                verification=dict(command='run block', exit_code=0, passed_count=1)))
+            return 'Ran 1 test in 0.01s OK', None
+        self.run_inline(worker, prompt='按契约完成')
+        self.assertEqual(len(stewards), 1)
+        diag = self.state()['last_auto_steward_gate']
+        self.assertTrue(diag['allowed'])
+        self.assertEqual(diag['spec_source'], 'published_spec')
+        self.assertEqual(diag['verify_cmd_count'], 1)
+
+    def test_completed_published_task_cannot_supply_contract_to_new_task(self):
+        self.test_mcp_published_contract_and_dispatch_commands_reach_auto_handoff()
+        epoch = self.state().get('spec_epoch_at')
+        self.assertGreater(epoch, 0)
+        self.assertIsNone(self.state().get('active_locked_spec'))
+        old_context = engine.runtime_bridge.get_blackboard_context(self.sid)
+        self.assertTrue(old_context['blackboard']['contracts'])
+        self.assertFalse(any(item.startswith('boundary:') for item in old_context['blackboard']['contracts']))
+        self.assertFalse(any(item.startswith('verify:') for item in old_context['blackboard']['constraints']))
+        self.assertIsNone(engine.runtime_bridge.get_blackboard_context(
+            self.sid, min_spec_updated_at=epoch)['published_spec'])
+        issued, stewards = False, []
+        def worker(role, prompt, instruction):
+            nonlocal issued
+            if role.get('_execution_steward_active'):
+                stewards.append(role['id'])
+                return '不应继承旧契约。', None
+            if role['id'] == 'lead' and not issued:
+                issued = True
+                env = engine.runtime_bridge.current_control_env()
+                response = engine.runtime_bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'],
+                    'tower_update_blackboard', dict(decisions=['task 2 decision']))
+                self.assertTrue(response['ok'], response)
+                self.assertGreater(response['blackboard']['updated_at'], epoch)
+                self.assertFalse(response['blackboard']['constraints'])
+                return '<tower-delegate to="builder" mode="code" scope="src/new.py">新的独立任务</tower-delegate>', None
+            return 'Ran 1 test in 0.01s OK <tower-no-proposal/>', None
+        self.run_inline(worker, prompt='开始不同的新任务', request_id='new-task')
+        self.assertEqual(stewards, [])
+        diag = self.state()['last_auto_steward_gate']
+        self.assertEqual(diag['spec_source'], 'wave_delegations')
+        self.assertEqual(diag['verify_cmd_count'], 0)
+        self.assertIn('missing_verify_commands', diag['blocking_reasons'])
+
+    def test_published_proposal_and_synced_board_remain_available_across_turns(self):
+        cfg = dict(self.flat_runtime_config(), orchestration_control_enabled=True)
+        cfg['roles'] = [dict(role, level='3-1') if role['id'] == 'lead' else role for role in cfg['roles']]
+        self.install_config(cfg)
+        def proposal(role, prompt, instruction):
+            env = engine.runtime_bridge.current_control_env()
+            response = engine.runtime_bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_publish_spec',
+                dict(essence='待确认功能块', invariants=['限定源码范围'], root_cause_or_exception='方案契约',
+                     file_boundaries=['src/a.py'], verify_commands=['run proposal integration']))
+            self.assertTrue(response['ok'], response)
+            return ('<tower-spec>' + json.dumps(dict(file_boundaries=['src/a.py'],
+                    verify_commands=['run proposal integration'])) + '</tower-spec><tower-design-confirm/>请确认方案。'), None
+        self.run_inline(proposal, prompt='先给方案', request_id='published-proposal')
+        self.assertTrue(self.state().get('last_turn_was_proposal'))
+        self.assertFalse(self.state().get('spec_epoch_at'))
+        context = engine.runtime_bridge.get_blackboard_context(self.sid)
+        self.assertTrue(self.state()['active_locked_spec']['text'])
+        self.assertTrue(context['blackboard']['constraints'])
+        issued, stewards = False, []
+        def worker(role, prompt, instruction):
+            nonlocal issued
+            if role.get('_execution_steward_active'):
+                stewards.append(role['id'])
+                self.assertIn('run proposal integration', prompt)
+                return 'Ran 1 test in 0.01s OK', None
+            if role['id'] == 'lead' and not issued:
+                issued = True
+                return '<tower-delegate to="builder" mode="code" scope="src/a.py">按确认方案开发</tower-delegate>', None
+            return 'Ran 1 test in 0.01s OK <tower-no-proposal/>', None
+        self.run_inline(worker, prompt='确认，按方案开工', request_id='confirm-published-proposal')
+        self.assertEqual(stewards, ['builder'])
+        self.assertEqual(self.state()['last_auto_steward_gate']['spec_source'], 'locked_spec')
+
+    def test_new_proposal_after_completed_task_retains_only_new_contract(self):
+        self.test_mcp_published_contract_and_dispatch_commands_reach_auto_handoff()
+        epoch = self.state()['spec_epoch_at']
+        cfg = deepcopy(self.cfg)
+        cfg['roles'] = [dict(role, level='3-1') if role['id'] == 'lead' else role for role in cfg['roles']]
+        teams.update_team_session_config(self.sid, cfg)
+        spec = dict(essence='task 2', invariants=['new invariant'], root_cause_or_exception='new task',
+                    file_boundaries=['src/new.py'], verify_commands=['run new integration'])
+        def proposal(role, prompt, instruction):
+            env = engine.runtime_bridge.current_control_env()
+            response = engine.runtime_bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_publish_spec', spec)
+            self.assertTrue(response['ok'], response)
+            return '新任务方案请确认。', None
+        self.run_inline(proposal, prompt='新任务先给方案', request_id='new-proposal')
+        self.assertTrue(self.state()['last_turn_was_proposal'])
+        self.assertEqual(self.state()['spec_epoch_at'], epoch)
+        board = engine.runtime_bridge.get_blackboard_context(self.sid)['blackboard']
+        self.assertEqual([item for item in board['contracts'] if item.startswith('boundary:')], ['boundary: src/new.py'])
+        self.assertEqual(board['constraints'], ['verify: run new integration'])
+        issued, stewards = False, []
+        def implement(role, prompt, instruction):
+            nonlocal issued
+            if role.get('_execution_steward_active'):
+                stewards.append(role['id'])
+                contract = self.state()['execution_steward']
+                self.assertEqual(contract['file_boundaries'], ['src/new.py'])
+                self.assertEqual(contract['verify_commands'], ['run new integration'])
+                self.assertTrue(self.state()['last_auto_steward_gate']['allowed'])
+                self.assertNotIn('incomplete_spec_boundaries', self.state()['last_auto_steward_gate']['blocking_reasons'])
+                return 'run new integration: Ran 1 test in 0.01s OK', None
+            if role['id'] == 'lead' and not issued:
+                issued = True
+                return '<tower-delegate to="builder" mode="code" scope="src/new.py">实现任务 2</tower-delegate>', None
+            if role['id'] == 'builder':
+                target = self.workspace / 'src/new.py'
+                target.parent.mkdir(exist_ok=True)
+                target.write_text('value = 2\n')
+            return 'Ran 1 test in 0.01s OK <tower-no-proposal/>', None
+        self.run_inline(implement, prompt='确认，按新方案开工', request_id='implement-new-proposal')
+        self.assertEqual(stewards, ['builder'])
+        self.assertIsNone(self.state().get('active_locked_spec'))
+        settled = engine.runtime_bridge.get_blackboard_context(self.sid)['blackboard']
+        self.assertFalse(settled['constraints'])
+        self.assertFalse(any(item.startswith('boundary:') for item in settled['contracts']))
+
+    def test_blocked_chunk_revokes_active_steward_without_repair(self):
+        self.install_config(dict(self.flat_runtime_config(), auto_steward_handoff=False))
+        teams.update_team_state(self.sid, execution_steward=dict(active=True, role_id='builder', granted_by='lead',
+            handoff_id='blocked-test', file_boundaries=['src/a.py'], spec_text='locked', rework_failures=0),
+            sticky_role_id='builder', sticky_role_source='steward_handoff')
+        calls, attempts = [], []
+        def worker(role, prompt, instruction):
+            calls.append(role['id'])
+            if role['id'] == 'builder':
+                return '<tower-delegate to="sensor" mode="code" scope="src/a.py">本块执行</tower-delegate>', None
+            if role['id'] == 'sensor':
+                attempts.append(prompt)
+                return '需等待上游范围外依赖', None
+            self.assertIsNone(self.state().get('execution_steward'))
+            return '原主控处理完成。<tower-no-proposal/>', None
+        original = engine._execute_role_step
+        def evidence(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if args[3]['id'] == 'sensor':
+                result['reply_meta'].update(step_status='blocked', structured_verification=dict(exit_code=1))
+            return result
+        with patch.object(engine, '_execute_role_step', side_effect=evidence):
+            self.run_inline(worker, prompt='继续执行', record_user_entry=False)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(calls[-1], 'lead')
+        reescalations = [e for e in teams.list_ledger_entries(self.sid) if e['meta'].get('kind') == 'steward_re_escalation']
+        self.assertTrue(reescalations)
+        self.assertIn('auto_steward_gate', reescalations[-1]['meta'])
+
+    def test_each_mock_repair_attempt_uses_its_own_snapshot_baseline(self):
+        self.install_config(dict(self.flat_runtime_config(), auto_steward_handoff=False))
+        issued, attempts, results = False, [], []
+        def worker(role, prompt, instruction):
+            nonlocal issued
+            if role['id'] == 'lead':
+                if issued: return '完成收口。<tower-no-proposal/>', None
+                issued = True
+                return '<tower-delegate to="builder" mode="code" scope="src/a.py">实现本块</tower-delegate>', None
+            attempts.append(prompt)
+            target = self.workspace / 'src/a.py'
+            target.parent.mkdir(exist_ok=True)
+            target.write_text('value = ' + str(len(attempts)))
+            return ('测试失败 FAILED (failures=1)' if len(attempts) == 1 else 'Ran 1 test in 0.01s OK'), None
+        original_commit, original_execute = engine._commit_role_reply, engine._execute_role_step
+        def commit(*args, **kwargs):
+            value = original_commit(*args, **kwargs)
+            if args[2]['id'] == 'builder' and args[3]['reply_meta'].get('step_status') == 'failed':
+                (self.workspace / 'historical.py').write_text('historical = True')
+            return value
+        def evidence(*args, **kwargs):
+            result = original_execute(*args, **kwargs)
+            if args[3]['id'] == 'builder': results.append(result)
+            return result
+        with patch.object(engine, '_commit_role_reply', side_effect=commit), patch.object(engine, '_execute_role_step', side_effect=evidence):
+            self.run_inline(worker, prompt='实现本块')
+        self.assertEqual(len(attempts), 2)
+        self.assertFalse(any(r['reply_meta'].get('chunk_boundary_violation') for r in results))

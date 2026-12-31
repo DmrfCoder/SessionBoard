@@ -978,56 +978,81 @@ class OrchestrationIntegrationTests(unittest.TestCase):
     def test_failed_dag_excludes_transitive_cancellations_from_live_checkpoint(self):
         self.init_git()
         cfg = dict(self.cfg, auto_chain=False, orchestration_control_enabled=True)
-        teams.enable_team_session(self.sid, cfg)
-        lead_calls, executed, saved, results = [], [], [], []
         original_save = team_orchestrator._save_inflight_checkpoint
         original_dag = bridge.execute_structured_dag
 
-        def save(root_sid, checkpoint, **kwargs):
-            saved.append(json.loads(json.dumps(checkpoint)))
-            return original_save(root_sid, checkpoint, **kwargs)
+        for status in ('failed', 'blocked'):
+            with self.subTest(status=status):
+                # Each terminal state owns its session, run and checkpoint history.
+                sid = self.sid[:-1] + ('2' if status == 'failed' else '3')
+                self.board.sessions[sid] = dict(self.board.sessions[self.sid], session_id=sid)
+                teams.enable_team_session(sid, cfg)
+                lead_calls, executed, saved, results = [], [], [], []
 
-        def execute_dag(*args, **kwargs):
-            outcome = original_dag(*args, **kwargs)
-            results.append(outcome)
-            return outcome
+                def save(root_sid, checkpoint, **kwargs):
+                    if root_sid == sid:
+                        saved.append(json.loads(json.dumps(checkpoint)))
+                    return original_save(root_sid, checkpoint, **kwargs)
 
-        def worker(role, full_prompt, instruction):
-            env = bridge.current_control_env()
-            if role['id'] == 'lead':
-                lead_calls.append(True)
-                if len(lead_calls) == 1:
-                    result = bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_dispatch_tasks', {'tasks': [
-                        dict(self.task(id='bad', scope_paths=['bad.py']), brief='bad'), dict(self.task(id='child', scope_paths=['child.py'], depends_on=['bad']), brief='child'),
-                        dict(self.task(id='grandchild', scope_paths=['grandchild.py'], depends_on=['child']), brief='grandchild')]})
-                    self.assertTrue(result['ok'], result)
-                return '前置失败，已取消下游', self.sid
-            executed.append(instruction)
-            self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_submit_result',
-                                                 dict(status='failed', summary='upstream failure'))['ok'])
-            return 'failed', 'worker-bad'
+                def execute_dag(*args, **kwargs):
+                    outcome = original_dag(*args, **kwargs)
+                    results.append(outcome)
+                    return outcome
 
-        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None), \
-             patch.object(team_orchestrator, '_save_inflight_checkpoint', side_effect=save), \
-             patch.object(bridge, 'execute_structured_dag', side_effect=execute_dag):
-            team_orchestrator.start_team_turn(self.board, self.sid, prompt='failure DAG', worker_executor=worker)
-            deadline = time.monotonic() + 8
-            while team_orchestrator.is_team_run_active(self.sid) and time.monotonic() < deadline:
-                time.sleep(0.02)
-        self.assertFalse(team_orchestrator.is_team_run_active(self.sid))
-        self.assertEqual(executed, ['bad'], dict(state=teams.get_team_session(self.sid)['state'], results=results, lead_calls=lead_calls))
-        self.assertEqual(len(results[0]['failed_node_ids']), 1)
-        active = next(i for i, cp in enumerate(saved) if cp.get('pending_instruction') == 'bad')
-        after = saved[active + 1:]
-        self.assertTrue(after)
-        self.assertTrue(any(cp.get('pending_coordinator_summary') for cp in after))
-        for cp in after:
-            self.assertNotIn(cp.get('pending_instruction'), ('child', 'grandchild'))
-            self.assertEqual(cp.get('dynamic_remaining_delegations', []), [])
-        with closing(self.store()) as store:
-            canceled = [node for node in store.list_nodes(results[0]['run_id'])
-                        if node.status == NodeStatus.CANCELED]
-            self.assertEqual(len(canceled), 2)
+                def worker(role, full_prompt, instruction):
+                    env = bridge.current_control_env()
+                    if role['id'] == 'lead':
+                        lead_calls.append(True)
+                        if len(lead_calls) == 1:
+                            result = bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'],
+                                'tower_dispatch_tasks', {'tasks': [
+                                    dict(self.task(id='bad', scope_paths=['bad.py']), brief='bad'),
+                                    dict(self.task(id='child', scope_paths=['child.py'],
+                                                   depends_on=['bad']), brief='child'),
+                                    dict(self.task(id='grandchild', scope_paths=['grandchild.py'],
+                                                   depends_on=['child']), brief='grandchild')]})
+                            self.assertTrue(result['ok'], result)
+                        return '前置失败，已取消下游', sid
+                    executed.append(instruction)
+                    self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'],
+                        'tower_submit_result', dict(status=status, summary='upstream ' + status))['ok'])
+                    return status, 'worker-bad-' + status
+
+                with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None), \
+                     patch.object(team_orchestrator, '_save_inflight_checkpoint', side_effect=save), \
+                     patch.object(bridge, 'execute_structured_dag', side_effect=execute_dag):
+                    team_orchestrator.start_team_turn(self.board, sid, prompt='failure DAG',
+                                                      worker_executor=worker)
+                    deadline = time.monotonic() + 8
+                    while team_orchestrator.is_team_run_active(sid) and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                self.assertFalse(team_orchestrator.is_team_run_active(sid))
+                diagnostics = dict(state=teams.get_team_session(sid)['state'],
+                                   results=results, lead_calls=lead_calls)
+                if status == 'failed':
+                    self.assertEqual(len(executed), 3, diagnostics)
+                    self.assertEqual(executed[0], 'bad', diagnostics)
+                    for instruction in executed[1:]:
+                        self.assertIn('块内有界自修', instruction)
+                else:
+                    self.assertEqual(executed, ['bad'], diagnostics)
+                self.assertNotIn('child', executed)
+                self.assertNotIn('grandchild', executed)
+                self.assertEqual(len(results), 1, diagnostics)
+                self.assertEqual(len(results[0]['failed_node_ids']), 1)
+                active = next(i for i, cp in enumerate(saved) if cp.get('pending_instruction') == 'bad')
+                after = saved[active + 1:]
+                self.assertTrue(after)
+                self.assertTrue(any(cp.get('pending_coordinator_summary') for cp in after))
+                for cp in after:
+                    self.assertNotIn(cp.get('pending_instruction'), ('child', 'grandchild'))
+                    self.assertEqual(cp.get('dynamic_remaining_delegations', []), [])
+                with closing(self.store()) as store:
+                    failed = store.get_node(results[0]['failed_node_ids'][0])
+                    self.assertEqual(failed.status, NodeStatus.FAILED)
+                    canceled = [node for node in store.list_nodes(results[0]['run_id'])
+                                if node.status == NodeStatus.CANCELED]
+                    self.assertEqual(len(canceled), 2)
 
     def test_real_step_prefers_mcp_without_text_parsers(self):
         cfg = dict(self.cfg, orchestration_control_enabled=True)

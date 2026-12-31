@@ -154,6 +154,46 @@ class ContextAndBlackboardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             context_store.update_blackboard(self.store, "sess-a", {"goals": [123]})
 
+    def test_sync_spec_replaces_declared_contract_fields_and_is_idempotent(self):
+        initial = context_store.update_blackboard(self.store, "sess-a", dict(
+            decisions=["keep decision"], contracts=["general invariant"], constraints=["general constraint"]))
+        first = context_store.sync_spec_to_blackboard(self.store, "sess-a", dict(
+            essence="task", invariants=["first invariant"], file_boundaries=["src/old.py"], verify_commands=["run old"]))
+        second_spec = dict(essence="task", invariants=["new invariant"],
+                           file_boundaries=["src/new.py"], verify_commands=["run new"])
+        second = context_store.sync_spec_to_blackboard(self.store, "sess-a", second_spec)
+        self.assertEqual(second["contracts"], ["general invariant", "first invariant", "new invariant", "boundary: src/new.py"])
+        self.assertEqual(second["constraints"], ["general constraint", "verify: run new"])
+        self.assertEqual(second["decisions"], initial["decisions"])
+        self.assertEqual(second["version"], first["version"] + 1)
+        self.assertEqual(context_store.sync_spec_to_blackboard(self.store, "sess-a", second_spec), second)
+        # Missing fields preserve the corresponding contract; explicit empties clear it.
+        self.assertEqual(context_store.sync_spec_to_blackboard(self.store, "sess-a", {"essence": "task"}), second)
+        partial = context_store.sync_spec_to_blackboard(self.store, "sess-a", {"file_boundaries": []})
+        self.assertEqual(partial["contracts"], second["contracts"][:-1])
+        self.assertEqual(partial["constraints"], second["constraints"])
+        cleared = context_store.sync_spec_to_blackboard(self.store, "sess-a", {"verify_commands": []})
+        self.assertEqual(cleared["constraints"], ["general constraint"])
+        self.assertEqual(cleared["contracts"], partial["contracts"])
+
+    def test_clear_blackboard_contract_preserves_context_and_noop_version(self):
+        before = context_store.update_blackboard(self.store, "sess-a", dict(
+            goals=["goal"], decisions=["decision"], excluded_paths=["excluded"], open_risks=["risk"],
+            contracts=["boundary: src/old.py", "invariant"], constraints=["verify: run old", "constraint"]))
+        after = context_store.clear_blackboard_contract(self.store, "sess-a", updated_by="finisher")
+        self.assertEqual(after["version"], before["version"] + 1)
+        self.assertEqual(after["updated_by"], "finisher")
+        self.assertEqual(after["contracts"], ["invariant"])
+        self.assertEqual(after["constraints"], ["constraint"])
+        for key in ("goals", "decisions", "excluded_paths", "open_risks"):
+            self.assertEqual(after[key], before[key])
+        self.assertEqual(context_store.clear_blackboard_contract(self.store, "sess-a", updated_by="ignored"), after)
+        self.assertEqual(context_store.clear_blackboard_contract(self.store, "empty")["version"], 0)
+        from tatai.core.orchestration import runtime_bridge
+        missing = Path(self.tmp.name) / "missing"
+        self.assertIsNone(runtime_bridge.clear_blackboard_contract("sess-a", data_dir=missing))
+        self.assertFalse(missing.exists())
+
     def test_policy_lifecycle_blackboard_zero_duplicate_injection(self):
         bb_text = "[共享白板 v2]\n- 目标: Ship P0-1"
         cold = policy.build_lifecycle_context(

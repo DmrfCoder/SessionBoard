@@ -148,14 +148,16 @@ def _merge_items(existing: List[str], additions: List[str]) -> List[str]:
 
 def sync_spec_to_blackboard(store, root_session_id: str, spec: Dict[str, Any], *,
                             updated_by: str = "") -> Dict[str, Any]:
-    """Project a published implementation spec into the session blackboard without dropping prior items."""
+    """Replace declared implementation fields while preserving general session context."""
     if not isinstance(spec, dict) or not spec:
         return get_blackboard(store, root_session_id)
     current = get_blackboard(store, root_session_id)
     patch: Dict[str, List[str]] = {}
     essence = str(spec.get("essence") or "").strip()
     if essence:
-        patch["goals"] = _merge_items(current.get("goals", []), [essence])
+        goals = _merge_items(current.get("goals", []), [essence])
+        if goals != current.get("goals", []):
+            patch["goals"] = goals
     contracts_add: List[str] = []
     for raw in spec.get("invariants") or ():
         if isinstance(raw, str) and raw.strip():
@@ -163,21 +165,42 @@ def sync_spec_to_blackboard(store, root_session_id: str, spec: Dict[str, Any], *
     for raw in spec.get("file_boundaries") or ():
         if isinstance(raw, str) and raw.strip():
             contracts_add.append("boundary: " + raw.strip())
-    if contracts_add:
-        patch["contracts"] = _merge_items(current.get("contracts", []), contracts_add)
+    old_contracts = current.get("contracts", [])
+    contracts = [item for item in old_contracts if not item.startswith("boundary:")] if "file_boundaries" in spec else old_contracts
+    contracts = _merge_items(contracts, contracts_add)
+    if contracts != old_contracts:
+        patch["contracts"] = contracts
     constraints_add = [
         "verify: " + raw.strip()
         for raw in (spec.get("verify_commands") or ())
         if isinstance(raw, str) and raw.strip()
     ]
-    if constraints_add:
-        patch["constraints"] = _merge_items(current.get("constraints", []), constraints_add)
+    old_constraints = current.get("constraints", [])
+    constraints = [item for item in old_constraints if not item.startswith("verify:")] if "verify_commands" in spec else old_constraints
+    constraints = _merge_items(constraints, constraints_add)
+    if constraints != old_constraints:
+        patch["constraints"] = constraints
     if not patch:
         return current
     return update_blackboard(store, root_session_id, patch, updated_by=updated_by)
 
 
-def _read_published_spec(store, sid: str, run_id: str = "") -> Dict[str, Any]:
+def clear_blackboard_contract(store, root_session_id: str, *, updated_by: str = "") -> Dict[str, Any]:
+    """Discard completed implementation fields without removing session context."""
+    current = get_blackboard(store, root_session_id)
+    patch = {}
+    for key, prefix in (("contracts", "boundary:"), ("constraints", "verify:")):
+        original = current.get(key, [])
+        retained = [item for item in original if not item.startswith(prefix)]
+        if retained != original:
+            patch[key] = retained
+    if not patch:
+        return current
+    return update_blackboard(store, root_session_id, patch, updated_by=updated_by)
+
+
+def _read_published_spec(store, sid: str, run_id: str = "", *,
+                         active_only: bool = False, min_updated_at: float = 0.0) -> Dict[str, Any]:
     if run_id:
         run = store.get_run(run_id)
         if run is None:
@@ -185,11 +208,16 @@ def _read_published_spec(store, sid: str, run_id: str = "") -> Dict[str, Any]:
         if run.root_session_id != sid:
             raise PermissionError("run belongs to another session")
         return {"kind": "spec", "run_id": run.run_id, "spec": dict(run.spec or {})}
+    query = "SELECT run_id, spec_json FROM orch_runs WHERE root_session_id=? "
+    parameters = [sid]
+    if active_only:
+        query += "AND status NOT IN ('completed', 'canceled', 'failed') "
+    if min_updated_at > 0:
+        query += "AND updated_at >= ? "
+        parameters.append(min_updated_at)
     with store._lock:
         rows = store._db.execute(
-            "SELECT run_id, spec_json FROM orch_runs WHERE root_session_id=? "
-            "ORDER BY updated_at DESC, created_at DESC LIMIT 20",
-            (sid,),
+            query + "ORDER BY updated_at DESC, created_at DESC LIMIT 20", parameters,
         ).fetchall()
     for row in rows:
         try:
@@ -199,6 +227,30 @@ def _read_published_spec(store, sid: str, run_id: str = "") -> Dict[str, Any]:
         if isinstance(parsed, dict) and parsed:
             return {"kind": "spec", "run_id": row["run_id"], "spec": parsed}
     return {"kind": "spec", "run_id": "", "spec": {}}
+
+
+def read_published_spec(store, root_session_id: str, run_id: str = "", *,
+                        active_only: bool = False, min_updated_at: float = 0.0) -> Dict[str, Any]:
+    """Read the published spec using the same session isolation as context lookup."""
+    return _read_published_spec(store, _require_session_id(root_session_id), str(run_id or ""),
+                                active_only=active_only, min_updated_at=min_updated_at)
+
+
+def extract_blackboard_contract(blackboard: Dict[str, Any] | None) -> Dict[str, List[str]]:
+    contract: Dict[str, List[str]] = {"file_boundaries": [], "verify_commands": []}
+    if not isinstance(blackboard, dict):
+        return contract
+    for source, prefix, target in (("contracts", "boundary:", "file_boundaries"),
+                                    ("constraints", "verify:", "verify_commands")):
+        items = blackboard.get(source)
+        if not isinstance(items, (list, tuple)):
+            continue
+        for item in items:
+            if isinstance(item, str) and item.strip().startswith(prefix):
+                value = item.strip()[len(prefix):].strip()
+                if value and value not in contract[target]:
+                    contract[target].append(value)
+    return contract
 
 
 def format_blackboard_prompt(blackboard: Dict[str, Any]) -> str:

@@ -34,12 +34,11 @@ class UniversalDelegationTests(unittest.TestCase):
                 '`' + str(alias / 'src/target.py') + '`', str(slice_root / 'src/target.py')]
             self.assertEqual(check(allowed, ['src/target.py'], cwd=str(alias),
                                    workspace_roots=(str(slice_root), str(root))), [])
-            denied = [str(root / 'src/other.py'), str(Path(tmp) / 'tests/test_outside.py'),
+            denied = [str(root / 'src/other.py'), '/Users/foo/other_repo/tests/test_outside.py',
                 str(root / '../tests/test_escape.py'), '../tests/test_escape.py',
                 str(root / 'src/target.py') + '\0', 'src/target.py\0']
             self.assertEqual(check(denied, ['src/target.py'], cwd=str(root)), denied)
-            self.assertEqual(check([str(root / 'src/target.py')], ['src/target.py']),
-                             [str(root / 'src/target.py')])
+            self.assertEqual(check([str(root / 'src/target.py')], ['src/target.py']), [])
             (root / 'linked').symlink_to(Path(tmp), target_is_directory=True)
             escaped = str(root / 'linked/tests/test_outside.py')
             self.assertEqual(check([escaped], ['src'], cwd=str(root)), [escaped])
@@ -394,6 +393,255 @@ class MilestonePolicyPrimitivesTests(unittest.TestCase):
             store.set_repo_post_deploy_verify(repo, False, [])
             self.assertFalse(store.get_repo_post_deploy_verify(repo)['enabled'])
             self.assertEqual(store.get_repo_post_deploy_verify(repo)['steps'], [])
+
+
+class StructuredStewardContractTests(unittest.TestCase):
+    handoff_args = MilestonePolicyPrimitivesTests.handoff_args
+
+    def test_ephemeral_paths_preserve_production_boundaries_in_temp_worktrees(self):
+        from tatai.core.orchestration.delegation_runtime import detect_steward_boundary_violation as check
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'repo'
+            root.mkdir()
+            artifacts = ['.ui-audit/output.json', 'doc-fetch-resources/page.html',
+                         '.pytest_cache/state', '__pycache__/module.pyc', '.mypy_cache/state',
+                         '.ruff_cache/state', '.cache/log', '.tmp/run.log', 'src/cache.pyc',
+                         'nested/.ui-audit/log.json']
+            self.assertEqual(check(artifacts + [str(root / p) for p in artifacts],
+                                   ['src/owned.py'], cwd=str(root)), [])
+            self.assertEqual(check(['  `'+ str(root / '.cache/log') +' (已删除/还原)`  '],
+                                   ['src/owned.py'], cwd=str(root)), [])
+            production = ['src/not_owned.py', str(root / 'src/not_owned.py'),
+                          '/Users/foo/other_repo/app.py', '/Users/foo/other_repo/.cache/app.py',
+                          '../.cache/escape.py', str(root / '../.cache/escape.py')]
+            self.assertEqual(check(production, ['src/owned.py'], cwd=str(root)), production)
+            self.assertEqual(check([str(root / 'src/owned.py')], [str(root / 'src/owned.py')],
+                                   cwd=str(root)), [])
+            (root / 'escape').symlink_to(Path(tmp), target_is_directory=True)
+            escaped = str(root / 'escape/.cache/log')
+            self.assertEqual(check([escaped], ['src'], cwd=str(root)), [escaped])
+
+    def test_system_temporary_roots_are_filtered_before_normalization(self):
+        from tatai.core.orchestration.delegation_runtime import detect_steward_boundary_violation as check
+        temporary = ['/tmp/run.log', '/private/tmp/run.log', '/var/tmp/run.log',
+                     '/private/var/tmp/run.log', '/var/folders/a/run.log',
+                     '/private/var/folders/a/run.log', '/dev/shm/run.log',
+                     str(Path(tempfile.gettempdir()) / 'run.log')]
+        self.assertEqual(check(temporary, ['src/owned.py']), [])
+        self.assertEqual(check(['/tmp-not-temporary/app.py'], ['src']), ['/tmp-not-temporary/app.py'])
+        with patch('tatai.core.orchestration.delegation_runtime.os.path.realpath',
+                   side_effect=lambda p: '/Users/foo/app.py' if p == '/tmp/link/app.py' else p):
+            self.assertEqual(check(['/tmp/link/app.py'], ['src']), ['/tmp/link/app.py'])
+
+    def test_json_and_fenced_json_contracts_are_normalized(self):
+        from tatai.core.orchestration.delegation_runtime import extract_spec_contract as extract
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = dict(file_boundaries=[str(Path(tmp) / 'src/a.py'), 'src/a.py', '../escape.py', 2],
+                           verify_commands=['  run tests  ', '', 'run tests', None])
+            expected = dict(file_boundaries=['src/a.py'], verify_commands=['run tests'])
+            for text in (json.dumps(payload), '说明\n```json\n' + json.dumps(payload) + '\n```\n尾注',
+                         '```json\n{bad}\n```\n```json\n' + json.dumps(payload) + '\n```'):
+                self.assertEqual(extract(text, workspace_roots=(tmp,)), expected)
+        for invalid in (None, {}, '调研 src/a.py', '普通说明包含文件边界 src/a.py', '```json\n{bad}\n```'):
+            self.assertEqual(extract(invalid), dict(file_boundaries=[], verify_commands=[]))
+
+    def test_named_markdown_sections_align_with_dispatch_contract(self):
+        from tatai.core.orchestration.delegation_runtime import extract_spec_contract as extract
+        boundaries = ('文件边界', '改动边界', '修改边界', '边界', 'file_boundaries', 'File boundaries')
+        commands = ('验收命令', '验证命令', '必测命令', '测试命令', 'verify_commands')
+        for title, verify in itertools.product(boundaries, commands):
+            text = ('## **' + title + ' (Wave 1)**\n- `src/a.py`，`src/b.py`\n'
+                    '### **' + verify + '（阶段验收）**\n- `python3 -B -m unittest`\n'
+                    '1. `make test-py`\n- ``\n## 其他说明\n调研 src/unowned.py')
+            with self.subTest(title=title, verify=verify):
+                self.assertEqual(extract(text), dict(file_boundaries=['src/a.py', 'src/b.py'],
+                                                    verify_commands=['python3 -B -m unittest', 'make test-py']))
+        self.assertEqual(extract('**边界**：src/a.py\n**必测命令（阶段验收）**：`run tests`'),
+                         dict(file_boundaries=['src/a.py'], verify_commands=['run tests']))
+        self.assertEqual(extract('文件边界：src/a.py\n必测命令：\n```sh\nrun tests\n```'),
+                         dict(file_boundaries=['src/a.py'], verify_commands=['run tests']))
+        self.assertEqual(extract('**文件边界**\n- src/a.py\n**其他要求**\nsrc/no.py'),
+                         dict(file_boundaries=['src/a.py'], verify_commands=[]))
+        self.assertEqual(extract('边界：src/a.py\n必测命令：run test --'),
+                         dict(file_boundaries=['src/a.py'], verify_commands=['run test --']))
+        self.assertEqual(extract('**边界** (Wave 1)：src/a.py\n**必测命令**（阶段验收）：`run tests`'),
+                         dict(file_boundaries=['src/a.py'], verify_commands=['run tests']))
+
+    def test_multistage_named_sections_keep_paths_and_complete_commands(self):
+        from tatai.core.orchestration.delegation_runtime import extract_spec_contract as extract
+        text = """文件边界：
+- 阶段 1（并发分片 A）：`a.py`, `b.py`
+- Slice A: `src/a.py`、`src/b.py`（说明）
+- `tatai/core/teams.py`：说明
+- 阶段 2：
+  - `src/c.py`，`src/d.py`
+接口契约与红线：
+- tuple[dict, str]
+必测命令：
+- 阶段 1 必测：
+  - 最终验收：`python3 -B -m unittest`（阶段验收）
+- `env FOO=a:b pytest`
+- env FOO=a:b pytest -q
+**其他说明**
+- 不可混入
+"""
+        self.assertEqual(extract(text), dict(
+            file_boundaries=['a.py', 'b.py', 'src/a.py', 'src/b.py', 'tatai/core/teams.py', 'src/c.py', 'src/d.py'],
+            verify_commands=['python3 -B -m unittest', 'env FOO=a:b pytest', 'env FOO=a:b pytest -q']))
+
+    def test_contract_priority_fills_only_missing_fields(self):
+        from tatai.core.orchestration.delegation_runtime import resolve_steward_contract as resolve
+        inputs = dict(published_spec=dict(file_boundaries=['src/a.py']),
+                      wave_file_boundaries=['src/block.py'], wave_verify_commands=['run block'])
+        self.assertEqual(resolve(**inputs),
+                         (dict(file_boundaries=['src/a.py'], verify_commands=['run block']),
+                          'published_spec+wave_delegations'))
+        inputs['locked_spec'] = '边界：src/old.py\n必测命令：run integration'
+        self.assertEqual(resolve(**inputs),
+                         (dict(file_boundaries=['src/a.py'], verify_commands=['run integration']),
+                          'published_spec+locked_spec'))
+        inputs['published_spec']['verify_commands'] = ['run global']
+        self.assertEqual(resolve(**inputs)[0]['verify_commands'], ['run global'])
+        inputs.pop('locked_spec')
+        inputs['published_spec'].pop('verify_commands')
+        inputs['blackboard'] = dict(constraints=['verify: run board'])
+        self.assertEqual(resolve(**inputs)[1], 'published_spec+blackboard')
+
+    def test_blackboard_extraction_is_explicit_ordered_and_nonmutating(self):
+        from tatai.core.orchestration.context_store import extract_blackboard_contract as extract
+        board = dict(contracts=[' boundary: src/a.py ', 'boundary: src/a.py', 'boundary:',
+                                '普通 src/no.py', 4, 'boundary: src/b.py'],
+                     constraints=['verify: run tests', 'verify: run tests', 'verify:', '别跑 tests'])
+        before = json.dumps(board)
+        self.assertEqual(extract(board), dict(file_boundaries=['src/a.py', 'src/b.py'],
+                                             verify_commands=['run tests']))
+        self.assertEqual(json.dumps(board), before)
+        for value in (None, [], dict(contracts='boundary: src/a.py', constraints=None)):
+            self.assertEqual(extract(value), dict(file_boundaries=[], verify_commands=[]))
+
+    def test_resolve_contract_uses_field_priority_in_stable_order(self):
+        from tatai.core.orchestration.delegation_runtime import resolve_steward_contract as resolve
+        with tempfile.TemporaryDirectory() as tmp:
+            contract, source = resolve(
+                published_spec=dict(spec=dict(file_boundaries=[str(Path(tmp) / 'src/a.py')],
+                                               verify_commands=['run a'])),
+                locked_spec=json.dumps(dict(file_boundaries=['src/a.py', 'src/b.py'], verify_commands=['run b'])),
+                blackboard=dict(contracts=['boundary: src/c.py'], constraints=['verify: run c'],
+                                spec_text='文件边界：src/d.py\n验收命令：run d',
+                                contract='文件边界：src/e.py\n验收命令：run e'),
+                wave_file_boundaries=['src/f.py', 'src/a.py'], wave_verify_commands=['run f', 'run a'], cwd=tmp)
+            self.assertEqual(contract['file_boundaries'], ['src/a.py'])
+            self.assertEqual(contract['verify_commands'], ['run a'])
+            self.assertEqual(source, 'published_spec')
+        self.assertEqual(resolve(), (dict(file_boundaries=[], verify_commands=[]), 'none'))
+        for key, extra, expected in (
+                ('published', dict(published_spec=dict(file_boundaries=['src/a.py'], verify_commands=['run'])), 'published_spec'),
+                ('locked', dict(locked_spec='边界：src/a.py\n必测命令：run'), 'locked_spec'),
+                ('board', dict(blackboard=dict(contracts=['boundary: src/a.py'], constraints=['verify: run'])), 'blackboard'),
+                ('wave', dict(wave_file_boundaries=['src/a.py'], wave_verify_commands=['run']), 'wave_delegations')):
+            with self.subTest(source=key):
+                self.assertEqual(resolve(**extra)[1], expected)
+
+    def test_full_gate_diagnostics_and_backward_compatible_wrapper(self):
+        from tatai.core.orchestration.delegation_runtime import evaluate_auto_handoff_steward as evaluate
+        from tatai.core.orchestration.delegation_runtime import can_auto_handoff_steward as can_handoff
+        args = self.handoff_args()
+        result = evaluate(**args)
+        self.assertTrue(result['allowed'])
+        self.assertEqual(result['blocking_reasons'], [])
+        self.assertEqual(result['spec_source'], 'locked_spec')
+        self.assertEqual(can_handoff(**args), (result['allowed'], result['reason'], result['contract']))
+        failed = dict(args, team_cfg=dict(mode='pipeline', auto_steward_handoff=False, execution_steward_enabled=False),
+                      current_role_id='builder', steward_active=True, steward_handoffs=1, locked_spec='',
+                      wave_code_count=0, wave_failed=True, merge_failed=True, unanswered_followups=['q'],
+                      cancel_tasks=['n'], design_confirm_requested=True, turn_read_only=True, has_blocking_review=True)
+        result = evaluate(**failed)
+        self.assertFalse(result['allowed'])
+        self.assertEqual(result['reason'], 'not_dynamic')
+        self.assertEqual(result['blocking_reasons'], ['not_dynamic', 'auto_handoff_disabled', 'steward_disabled',
+                         'not_senior_controller', 'steward_active', 'already_handed_off', 'missing_file_boundaries',
+                         'missing_verify_commands', 'no_code_wave', 'wave_failed', 'merge_failed',
+                         'unanswered_followups', 'canceled_tasks', 'design_confirmation_pending', 'read_only_turn',
+                         'blocking_review'])
+        wave = dict(args, locked_spec='', wave_file_boundaries=['src/feature.py'], wave_verify_commands=['run'])
+        self.assertTrue(can_handoff(**wave)[0])
+
+    def test_uncovered_production_boundary_prevents_halfway_handoff(self):
+        from tatai.core.orchestration.delegation_runtime import evaluate_auto_handoff_steward as evaluate
+        args = dict(self.handoff_args(), locked_spec=json.dumps(dict(
+                    file_boundaries=['src/a.py', 'src/b.py', 'tests/test_feature.py', 'tests'], verify_commands=['run'])))
+        self.assertTrue(evaluate(**args)['allowed'])  # Old callers have no coverage gate.
+        result = evaluate(**args, covered_paths=['src/a.py'])
+        self.assertEqual(result['reason'], 'incomplete_spec_boundaries')
+        self.assertEqual(result['uncovered_boundaries'], ['src/b.py'])
+        self.assertEqual(evaluate(**args, covered_paths=[])['uncovered_boundaries'], ['src/a.py', 'src/b.py'])
+        for paths in (['src'], ['src/a.py', 'src/b.py'], ['src/a.py/child', 'src/b.py']):
+            self.assertTrue(evaluate(**args, covered_paths=paths)['allowed'])
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertTrue(evaluate(**args, covered_paths=[str(Path(tmp) / 'src/a.py'), 'src/b.py'], cwd=tmp)['allowed'])
+        result = evaluate(**dict(args, wave_failed=True), covered_paths=['src/a.py'])
+        self.assertEqual(result['blocking_reasons'], ['wave_failed', 'incomplete_spec_boundaries'])
+        self.assertEqual(result['reason'], 'wave_failed')
+
+    def test_read_published_spec_uses_session_scoping_and_run_envelope(self):
+        from tatai.core.orchestration.context_store import read_published_spec
+        from tatai.core.orchestration.contracts import RunRecord
+        from tatai.core.orchestration.store import OrchestrationStore
+        with tempfile.TemporaryDirectory() as tmp:
+            store = OrchestrationStore(str(Path(tmp) / 'state.db'))
+            try:
+                spec = dict(file_boundaries=['src/a.py'], verify_commands=['run'])
+                store.create_run(RunRecord('run', 'session', spec=spec))
+                store.create_run(RunRecord('other', 'foreign', spec=spec))
+                for run_id in ('', 'run'):
+                    self.assertEqual(read_published_spec(store, 'session', run_id),
+                                     dict(kind='spec', run_id='run', spec=spec))
+                self.assertEqual(read_published_spec(store, 'empty')['spec'], {})
+                with self.assertRaises(PermissionError):
+                    read_published_spec(store, 'session', 'other')
+                with self.assertRaises(KeyError):
+                    read_published_spec(store, 'session', 'missing')
+                with self.assertRaises(ValueError):
+                    read_published_spec(store, '../invalid')
+            finally:
+                store.close()
+
+    def test_published_spec_filters_active_records_and_epoch_without_changing_envelope(self):
+        from tatai.core.orchestration.context_store import read_published_spec
+        from tatai.core.orchestration.contracts import RunRecord, RunStatus
+        from tatai.core.orchestration.store import OrchestrationStore
+        with tempfile.TemporaryDirectory() as tmp:
+            store = OrchestrationStore(str(Path(tmp) / 'state.db'))
+            try:
+                spec = dict(file_boundaries=['src/a.py'])
+                for status in (RunStatus.COMPLETED, RunStatus.CANCELED, RunStatus.FAILED, RunStatus.RUNNING):
+                    run_id = status.value
+                    store.create_run(RunRecord(run_id, 'session', status=status, spec=spec))
+                    store._db.execute('UPDATE orch_runs SET updated_at=? WHERE run_id=?',
+                                      (10 if status == RunStatus.RUNNING else 20, run_id))
+                store._db.commit()
+                expected = dict(kind='spec', run_id='running', spec=spec)
+                self.assertEqual(read_published_spec(store, 'session', active_only=True), expected)
+                self.assertEqual(read_published_spec(store, 'session', active_only=True, min_updated_at=10), expected)
+                self.assertEqual(read_published_spec(store, 'session', active_only=True, min_updated_at=11),
+                                 dict(kind='spec', run_id='', spec={}))
+                self.assertEqual(read_published_spec(store, 'session', 'completed', active_only=True, min_updated_at=30),
+                                 dict(kind='spec', run_id='completed', spec=spec))
+                self.assertTrue(read_published_spec(store, 'session')['spec'])
+            finally:
+                store.close()
+
+    def test_dispatch_optional_verify_commands_validation(self):
+        task = dict(task_kind='code', side_effect_class='local_isolated_write', brief='implement')
+        def validate(value):
+            return control_mcp.validate_tool_call('tower_dispatch_tasks', dict(tasks=[value]),
+                                                  is_team_session=True, is_coordinator=True)[0]
+        self.assertNotIn('verify_commands', control_mcp.TASK_SCHEMA['required'])
+        self.assertTrue(validate(task))
+        self.assertTrue(validate(dict(task, verify_commands=['run tests'])))
+        self.assertTrue(validate(dict(task, verify_commands=[])))
+        self.assertFalse(validate(dict(task, verify_commands='run tests')))
+        self.assertFalse(validate(dict(task, verify_commands=[1])))
 
 
 if __name__ == '__main__':

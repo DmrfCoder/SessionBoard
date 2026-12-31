@@ -2,8 +2,10 @@
 import json
 import os
 import posixpath
+import tempfile
 import uuid
 from .contracts import TaskNode
+from .context_store import extract_blackboard_contract
 from tatai.core import turn_triggers, worktree_guard
 
 _CONTROL = '<' + 'tower-'
@@ -153,43 +155,199 @@ def _path(value, *, workspace_roots=()):
     return '' if normalized in ('.', '..') or normalized.startswith('../') else normalized
 
 
-def extract_spec_contract(spec_text):
+def _is_ephemeral_boundary_path(raw, workspace_roots=()):
+    value = str(raw).strip().strip('`"\'').removesuffix(' (已删除/还原)').strip().strip('`"\'')
+    if not value or '\0' in value or '\\' in value or '..' in value.split('/'):
+        return False
+    artifacts = {'.ui-audit', 'doc-fetch-resources', '.pytest_cache', '__pycache__',
+                 '.mypy_cache', '.ruff_cache', '.cache', '.tmp'}
+    if os.path.isabs(value):
+        # A repository in a temporary worktree is still production source. Resolve
+        # its identity before granting any system-temp exemption; symlink escapes
+        # from a declared workspace must not acquire an exemption either.
+        target = os.path.realpath(value)
+        for root in workspace_roots:
+            if not root:
+                continue
+            base = os.path.realpath(root)
+            lexical_base = os.path.abspath(root)
+            in_root = os.path.commonpath((base, target)) == base
+            lexical_root = os.path.commonpath((lexical_base, os.path.abspath(value))) == lexical_base
+            if in_root:
+                value = os.path.relpath(target, base).replace(os.sep, '/')
+                break
+            if lexical_root:
+                return False
+        else:
+            temporary = ('/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp',
+                         '/var/folders', '/private/var/folders', '/dev/shm', tempfile.gettempdir())
+            bases = {os.path.normpath(r) for r in temporary} | {os.path.realpath(r) for r in temporary}
+            return (any(os.path.commonpath((r, os.path.abspath(value))) == r for r in bases)
+                    and any(os.path.commonpath((r, target)) == r for r in bases))
+    return bool(artifacts.intersection(value.split('/')) or value.endswith('.pyc'))
+
+
+def _normalize_contract(payload, *, workspace_roots=()):
     contract = dict(file_boundaries=[], verify_commands=[])
-    if not isinstance(spec_text, str):
+    if not isinstance(payload, dict):
         return contract
+    for key in contract:
+        values = payload.get(key)
+        if not isinstance(values, (list, tuple)):
+            continue
+        for value in values:
+            if not isinstance(value, str):
+                continue
+            cleaned = _path(value, workspace_roots=workspace_roots) if key == 'file_boundaries' else value.strip().strip('`').strip()
+            if cleaned and cleaned not in contract[key]:
+                contract[key].append(cleaned)
+    return contract
+
+
+def _json_spec_payload(spec_text):
     try:
         payload = json.loads(spec_text)
     except (TypeError, ValueError):
         payload = None
     if isinstance(payload, dict):
-        boundaries, commands = payload.get('file_boundaries'), payload.get('verify_commands')
-        contract['file_boundaries'] = [_path(v) for v in boundaries if isinstance(v, str) and _path(v)] if isinstance(boundaries, list) else []
-        contract['verify_commands'] = [v for v in commands if isinstance(v, str)] if isinstance(commands, list) else []
+        return payload
+    # Scan fenced blocks, ignoring malformed blocks instead of guessing prose.
+    offset = 0
+    while (start := spec_text.find('```', offset)) >= 0:
+        newline = spec_text.find('\n', start + 3)
+        if newline < 0:
+            break
+        end = spec_text.find('```', newline + 1)
+        if end < 0:
+            break
+        if spec_text[start + 3:newline].strip().lower() == 'json':
+            try:
+                payload = json.loads(spec_text[newline + 1:end])
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict):
+                return payload
+        offset = end + 3
+    return None
+
+
+def _contract_heading(line):
+    cleaned = line.strip().lstrip('#*_ -').strip()
+    title, separator, rest = cleaned.replace('：', ':', 1).partition(':')
+    title = title.strip().strip('*_ ').strip()
+    title = title.partition('（')[0].partition('(')[0].strip().strip('*_ ').strip().lower()
+    names = {'file_boundaries': ('文件边界', '改动边界', '修改边界', '边界', 'file_boundaries', 'file boundaries'),
+             'verify_commands': ('验收命令', '验证命令', '必测命令', '测试命令', 'verify_commands')}
+    for key, aliases in names.items():
+        if title in aliases:
+            inline = rest.strip() if separator else ''
+            for marker in ('**', '__'):
+                if inline.startswith(marker):
+                    inline = inline[len(marker):].strip()
+                if inline.endswith(marker):
+                    inline = inline[:-len(marker)].strip()
+            return key, inline
+    return '', ''
+
+
+def _contract_list_text(text, *, paths=False):
+    """Remove list labels without interpreting colons inside paths or commands."""
+    text = text.lstrip('-*• ').strip()
+    if text[:1].isdigit() and '. ' in text:
+        number, _, remainder = text.partition('. ')
+        text = remainder if number.isdigit() else text
+    before, colon, after = text.replace('：', ':', 1).partition(':')
+    if colon:
+        if paths:
+            text = before if any(mark in before for mark in ('`', '/', '.')) else after
+        elif ('`' not in before and before.strip() and not before.strip()[:1].isascii()) or before.lower().startswith(('slice ', 'stage ', 'final ')):
+            text = after
+    return text.strip()
+
+
+def _quoted_contract_value(text):
+    text = text.strip()
+    if text.startswith('`'):
+        end = text.find('`', 1)
+        if end >= 0:
+            return text[1:end].strip()
+    return text
+
+
+def extract_spec_contract(spec_text, *, workspace_roots=()):
+    contract = dict(file_boundaries=[], verify_commands=[])
+    if not isinstance(spec_text, str):
         return contract
-    section = ''
+    payload = _json_spec_payload(spec_text)
+    if payload is not None:
+        return _normalize_contract(payload, workspace_roots=workspace_roots)
+    section, fenced = '', False
     for line in spec_text.splitlines():
-        stripped = line.strip().lstrip('#').strip()
-        if any(title in stripped for title in ('文件边界', 'file_boundaries', 'File boundaries')):
-            section = 'file_boundaries'
-            stripped = stripped.partition('：')[2] or stripped.partition(':')[2]
-        elif any(title in stripped for title in ('验收命令', '验证命令', 'verify_commands')):
-            section = 'verify_commands'
-            stripped = stripped.partition('：')[2] or stripped.partition(':')[2]
-        elif line.lstrip().startswith('#') or stripped.startswith(_CONTROL) or stripped.startswith('</tower-'):
+        stripped = line.strip()
+        heading, inline = _contract_heading(line)
+        if heading:
+            section, stripped = heading, inline
+        elif stripped.startswith('```'):
+            fenced = not fenced
+            continue
+        elif (stripped.startswith(('#', _CONTROL, '</tower-'))
+              or (not fenced and not line[:1].isspace() and not stripped.startswith(('-', '*', '•'))
+                  and stripped.endswith(('：', ':')))
+              or (not fenced and not line[:1].isspace() and stripped.startswith(('**', '__'))
+                  and stripped.endswith(('**', '__')))):
             section = ''
-        if section and stripped:
-            text = stripped.lstrip('-* ').strip()
-            if section == 'verify_commands':
-                contract[section].append(text.strip('`'))
-            else:
-                # Only explicit path lists inside the named boundary section, never prose guesses.
-                for part in text.replace('，', ',').split(','):
-                    candidate = part.strip().strip('`')
-                    if not any(ch.isspace() for ch in candidate) and ('/' in candidate or '.' in candidate or (candidate.isascii() and candidate.replace('-', '_').isidentifier())):
-                        path = _path(candidate)
-                        if path:
-                            contract[section].append(path)
+        if not section or not stripped:
+            continue
+        if stripped.endswith(('：', ':')):
+            continue  # A list subheading keeps the named section open.
+        text = _contract_list_text(stripped, paths=section == 'file_boundaries')
+        if section == 'verify_commands':
+            command = _quoted_contract_value(text)
+            if command:
+                contract[section].append(command)
+        else:
+            # Only explicit path lists in named sections, never prose guesses.
+            for part in text.replace('，', ',').replace('、', ',').split(','):
+                candidate = _quoted_contract_value(part)
+                if not any(ch.isspace() for ch in candidate) and ('/' in candidate or '.' in candidate or (candidate.isascii() and candidate.replace('-', '_').isidentifier())):
+                    path = _path(candidate, workspace_roots=workspace_roots)
+                    if path:
+                        contract[section].append(path)
     return {key: list(dict.fromkeys(values)) for key, values in contract.items()}
+
+
+def resolve_steward_contract(*, locked_spec='', published_spec=None, blackboard=None,
+                             wave_file_boundaries=(), wave_verify_commands=(), cwd=None,
+                             workspace_roots=()) -> tuple[dict, str]:
+    roots = tuple(dict.fromkeys(r for r in (cwd, *workspace_roots) if r))
+    contract, sources = dict(file_boundaries=[], verify_commands=[]), []
+    published = published_spec if isinstance(published_spec, dict) else {}
+    if isinstance(published.get('spec'), dict):
+        published = published['spec']
+    board = blackboard if isinstance(blackboard, dict) else {}
+    candidates = [('published_spec', _normalize_contract(published, workspace_roots=roots)),
+                  ('locked_spec', extract_spec_contract(locked_spec, workspace_roots=roots)),
+                  ('blackboard', _normalize_contract(extract_blackboard_contract(board), workspace_roots=roots))]
+    for key in ('spec_text', 'contract'):
+        candidates.append(('blackboard', extract_spec_contract(board.get(key), workspace_roots=roots)))
+    candidates.append(('wave_delegations', _normalize_contract(
+        dict(file_boundaries=wave_file_boundaries, verify_commands=wave_verify_commands), workspace_roots=roots)))
+    for source, candidate in candidates:
+        contributed = False
+        for key, values in candidate.items():
+            if values and not contract[key]:
+                contract[key] = list(values)
+                contributed = True
+        if contributed and source not in sources:
+            sources.append(source)
+    return contract, '+'.join(sources) if sources else 'none'
+
+
+def _is_test_boundary(path):
+    name = posixpath.basename(path)
+    return (path in ('tests', 'test') or path.endswith('/tests')
+            or path.startswith(('tests/', 'test/')) or '/tests/' in path or name.startswith('test_')
+            or '_test.' in name or '.test.' in name or '.spec.' in name)
 
 
 def detect_steward_boundary_violation(changed_files, file_boundaries, *, cwd=None, workspace_roots=()):
@@ -199,9 +357,10 @@ def detect_steward_boundary_violation(changed_files, file_boundaries, *, cwd=Non
     boundaries = [_path(p, workspace_roots=roots) for p in file_boundaries if _path(p, workspace_roots=roots)]
     violations = []
     for raw in changed_files:
+        if _is_ephemeral_boundary_path(raw, workspace_roots=roots):
+            continue
         path = _path(raw, workspace_roots=roots)
-        name = posixpath.basename(path)
-        if path.startswith('.ui-audit/') or path.startswith(('tests/', 'test/')) or '/tests/' in path or name.startswith('test_') or '_test.' in name or '.test.' in name or '.spec.' in name:
+        if _is_test_boundary(path):
             continue
         if not path or not any(path == b or path.startswith(b + '/') for b in boundaries):
             violations.append(raw)
@@ -219,11 +378,26 @@ def build_steward_re_escalation_prompt(reason, steward_role, detail, handoff_id=
             f'请原高级主控裁决；原因：{reason}\n原始证据：{detail}')
 
 
-def can_auto_handoff_steward(*, team_cfg, current_role_id, coord_id, steward_active,
-                             steward_handoffs, locked_spec, wave_code_count, wave_failed,
-                             merge_failed, unanswered_followups, cancel_tasks,
-                             design_confirm_requested, turn_read_only, has_blocking_review) -> tuple[bool, str, dict]:
-    contract = extract_spec_contract(locked_spec)
+def evaluate_auto_handoff_steward(*, team_cfg, current_role_id, coord_id, steward_active,
+                                  steward_handoffs, locked_spec, wave_code_count, wave_failed,
+                                  merge_failed, unanswered_followups, cancel_tasks,
+                                  design_confirm_requested, turn_read_only, has_blocking_review,
+                                  published_spec=None, blackboard=None, wave_file_boundaries=(),
+                                  wave_verify_commands=(), covered_paths=None, cwd=None,
+                                  workspace_roots=()) -> dict:
+    contract, spec_source = resolve_steward_contract(
+        locked_spec=locked_spec, published_spec=published_spec, blackboard=blackboard,
+        wave_file_boundaries=wave_file_boundaries, wave_verify_commands=wave_verify_commands,
+        cwd=cwd, workspace_roots=workspace_roots)
+    roots = tuple(dict.fromkeys(r for r in (cwd, *workspace_roots) if r))
+    uncovered = []
+    if covered_paths is not None:
+        covered = [_path(p, workspace_roots=roots) for p in covered_paths]
+        for boundary in contract['file_boundaries']:
+            if not _is_test_boundary(boundary) and not any(
+                    p and (p == boundary or p.startswith(boundary + '/') or boundary.startswith(p + '/'))
+                    for p in covered):
+                uncovered.append(boundary)
     gates = (
         (team_cfg.get('mode') != 'dynamic', 'not_dynamic'),
         (team_cfg.get('auto_steward_handoff', True) is False, 'auto_handoff_disabled'),
@@ -242,8 +416,32 @@ def can_auto_handoff_steward(*, team_cfg, current_role_id, coord_id, steward_act
         (bool(turn_read_only), 'read_only_turn'),
         (bool(has_blocking_review), 'blocking_review'),
     )
-    return next(((False, reason, contract) for blocked, reason in gates if blocked),
-                (True, '', contract))
+    blocking = [reason for blocked, reason in gates if blocked]
+    if uncovered:
+        blocking.append('incomplete_spec_boundaries')
+    return dict(allowed=not blocking, reason=blocking[0] if blocking else '',
+                blocking_reasons=blocking, contract=contract, spec_source=spec_source,
+                uncovered_boundaries=uncovered)
+
+
+def can_auto_handoff_steward(*, team_cfg, current_role_id, coord_id, steward_active,
+                             steward_handoffs, locked_spec, wave_code_count, wave_failed,
+                             merge_failed, unanswered_followups, cancel_tasks,
+                             design_confirm_requested, turn_read_only, has_blocking_review,
+                             published_spec=None, blackboard=None, wave_file_boundaries=(),
+                             wave_verify_commands=(), covered_paths=None, cwd=None,
+                             workspace_roots=()) -> tuple[bool, str, dict]:
+    result = evaluate_auto_handoff_steward(
+        team_cfg=team_cfg, current_role_id=current_role_id, coord_id=coord_id,
+        steward_active=steward_active, steward_handoffs=steward_handoffs,
+        locked_spec=locked_spec, wave_code_count=wave_code_count, wave_failed=wave_failed,
+        merge_failed=merge_failed, unanswered_followups=unanswered_followups,
+        cancel_tasks=cancel_tasks, design_confirm_requested=design_confirm_requested,
+        turn_read_only=turn_read_only, has_blocking_review=has_blocking_review,
+        published_spec=published_spec, blackboard=blackboard, wave_file_boundaries=wave_file_boundaries,
+        wave_verify_commands=wave_verify_commands, covered_paths=covered_paths, cwd=cwd,
+        workspace_roots=workspace_roots)
+    return result['allowed'], result['reason'], result['contract']
 
 
 def build_chunk_self_repair_prompt(brief, failure_detail, *, repair_round, max_rounds,
