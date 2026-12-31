@@ -623,18 +623,27 @@ class HookLockDecouplingTests(unittest.TestCase):
                 sid = session_hosts.register('antigravity', '33333333-3333-4333-8333-333333333333', '/tmp/repo')
                 session_hosts._bump_read_cache()
 
-                opens = 0
+                domain_opens = 0
+                owner_opens = 0
                 opens_lock = threading.Lock()
                 orig_read_conn = session_hosts._read_connection
-                entered = threading.Event()
-                release = threading.Event()
+                domain_entered = threading.Event()
+                domain_release = threading.Event()
+                owner_entered = threading.Event()
+                owner_release = threading.Event()
 
                 def slow_read_conn(*args, **kwargs):
-                    nonlocal opens
+                    nonlocal domain_opens, owner_opens
+                    is_domain = kwargs.get('mode') in {'domain-ro', 'domain-rw'}
                     with opens_lock:
-                        opens += 1
+                        if is_domain:
+                            domain_opens += 1
+                        else:
+                            owner_opens += 1
+                    entered = domain_entered if is_domain else owner_entered
+                    release = domain_release if is_domain else owner_release
                     entered.set()
-                    release.wait(timeout=2.0)
+                    release.wait(timeout=5.0)
                     return orig_read_conn(*args, **kwargs)
 
                 results = []
@@ -651,16 +660,31 @@ class HookLockDecouplingTests(unittest.TestCase):
                         t = threading.Thread(target=worker)
                         t.start()
                         threads.append(t)
-                    self.assertTrue(entered.wait(timeout=2.0))
-                    # Give other threads time to queue on the single-flight lock.
-                    time.sleep(0.05)
-                    release.set()
-                    for t in threads:
-                        t.join(timeout=5.0)
+                    try:
+                        self.assertTrue(domain_entered.wait(timeout=2.0))
+                        # Queue peers behind the domain probe before allowing owner reads.
+                        time.sleep(0.05)
+                        with opens_lock:
+                            self.assertEqual(domain_opens, 1)
+                            self.assertEqual(owner_opens, 0)
+                        domain_release.set()
+                        self.assertTrue(owner_entered.wait(timeout=2.0))
+                        # Independently queue peers behind the owner point lookup.
+                        time.sleep(0.05)
+                        with opens_lock:
+                            self.assertEqual(domain_opens, 1)
+                            self.assertEqual(owner_opens, 1)
+                    finally:
+                        domain_release.set()
+                        owner_release.set()
+                        for t in threads:
+                            t.join(timeout=5.0)
+                    self.assertTrue(all(not t.is_alive() for t in threads))
 
                 self.assertEqual(errors, [])
                 self.assertEqual(len(results), 12)
-                self.assertEqual(opens, 1, f'expected 1 single-flight reload, got {opens}')
+                self.assertEqual(domain_opens, 1, f'expected 1 domain probe, got {domain_opens}')
+                self.assertEqual(owner_opens, 1, f'expected 1 owner lookup, got {owner_opens}')
                 self.assertTrue(all(r['provider'] == 'antigravity' for r in results))
             finally:
                 session_hosts.DB = orig_db

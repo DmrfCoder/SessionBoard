@@ -33,6 +33,7 @@ from tatai.core import outbox as core_outbox
 from tatai.core import transcripts
 from tatai import paths
 import session_hosts
+from tatai.storage.conn_pool import close_pooled_connections
 
 PNG_BYTES = (
     b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01'
@@ -962,6 +963,7 @@ class CrossDeviceSyncTests(unittest.TestCase):
         # Checkpoint WAL into the main SQLite file so immutable mode sees committed rows.
         with sqlite3.connect(str(session_hosts.DB)) as db:
             db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        close_pooled_connections(session_hosts.DB)
 
         real_connect = sqlite3.connect
         uri_calls = []

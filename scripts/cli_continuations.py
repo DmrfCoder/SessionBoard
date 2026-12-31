@@ -55,27 +55,57 @@ CREATE INDEX IF NOT EXISTS idx_cli_child_root ON cli_child_map(root_session_id);
 CREATE INDEX IF NOT EXISTS idx_cli_child_native ON cli_child_map(provider, child_native_id);
 '''
 
+_ACTIVE_WHERE = "active_cli_id IS NOT NULL OR cli_chain_json <> '[]' OR unsynced_cli_turns_json <> '[]'"
 _cache_lock = threading.Lock()
+_child_load_lock = threading.Lock()
+_cont_load_lock = threading.Lock()
 _write_gen = 0
-_cache = {'fp': None, 'by_root': {}, 'child_to_root': {}, 'native_to_root': {}}
+_domain_gens = {'cont': 0, 'child': 0}
+_cache = {'fp': None, 'cont_key': None, 'child_key': None,
+          'by_root': {}, 'child_to_root': {}, 'native_to_root': {}}
+
+
+def _ensure_schema(db):
+    tag = 'cli_continuations_domains_v1'
+    if session_hosts._is_schema_initialized(tag, session_hosts.DB, conn=db):
+        return
+    db.executescript(_SCHEMA)
+    db.execute('CREATE INDEX IF NOT EXISTS idx_cli_continuations_active '
+               'ON cli_continuations(root_session_id) WHERE ' + _ACTIVE_WHERE)
+    session_hosts.install_domain_triggers(db, 'cli_continuations', session_hosts.DOMAIN_CLI_CONTINUATIONS)
+    session_hosts.install_domain_triggers(db, 'cli_child_map', session_hosts.DOMAIN_CLI_CHILD_MAP)
+    session_hosts._mark_schema_initialized(tag, session_hosts.DB, conn=db)
 
 
 def _writable_db():
+    # Retained for older integrations; write paths use the bounded transaction API.
     db = session_hosts.database()
-    if not session_hosts._is_schema_initialized('cli_continuations', session_hosts.DB, conn=db):
-        db.executescript(_SCHEMA)
-        session_hosts._mark_schema_initialized('cli_continuations', session_hosts.DB, conn=db)
-    return db
+    try:
+        _ensure_schema(db)
+        return db
+    except BaseException:
+        db.close()
+        raise
 
 
-def _invalidate_cache():
+def _invalidate_cache(domain=None):
     global _write_gen
+    domains = ('cont', 'child') if domain is None else (domain,)
     with _cache_lock:
-        _write_gen += 1
-        _cache['fp'] = None
-        _cache['by_root'] = {}
-        _cache['child_to_root'] = {}
-        _cache['native_to_root'] = {}
+        if domain is None:
+            _write_gen += 1
+        _cache['fp'] = None if domain is None else False
+        for name in domains:
+            _domain_gens[name] += 1
+            _cache[name + '_key'] = None
+            if name == 'cont':
+                _cache['by_root'] = {}
+            else:
+                _cache['child_to_root'] = {}
+                _cache['native_to_root'] = {}
+    for name in domains:
+        session_hosts.note_local_domain_write(
+            session_hosts.DOMAIN_CLI_CONTINUATIONS if name == 'cont' else session_hosts.DOMAIN_CLI_CHILD_MAP)
 
 
 _SQLITE_IO_ERRORS = (
@@ -99,12 +129,13 @@ def _pooled_readonly(path):
         try:
             db.row_factory = sqlite3.Row
             db.execute('PRAGMA query_only=ON')
+            db.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchall()
             session_hosts._ensure_wal_keeper(path, harden_permissions=True)
             return db
         except BaseException:
             db.close()
             raise
-    return acquire_connection(path, readonly=True, mode_tag='continuation_outbox_read', open_fn=open_connection)
+    return acquire_connection(path, readonly=True, mode_tag='domain-ro', open_fn=open_connection)
 
 
 def _readonly_rows(sql, params=()):
@@ -113,13 +144,14 @@ def _readonly_rows(sql, params=()):
         return []
     try:
         with closing(_pooled_readonly(path)) as db:
-            rows = [dict(r) for r in db.execute(sql, params).fetchall()]
+            rows = session_hosts.run_with_busy_backoff(
+                lambda: [dict(r) for r in db.execute(sql, params).fetchall()])
         return rows
     except sqlite3.OperationalError as exc:
         msg = str(exc).lower()
         if 'no such table' in msg:
             return []
-        if _is_sqlite_io_error(exc):
+        if _is_sqlite_io_error(exc) or 'readonly' in msg or 'read-only' in msg:
             try:
                 uri = f'{path.resolve().as_uri()}?mode=ro&immutable=1'
                 with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
@@ -144,94 +176,120 @@ def _clone_formatted(info):
     }
 
 
-def _load_snapshot():
+def _domain_keys():
     path = session_hosts.DB
-    if not path.is_file():
+    fp, revs, ready = session_hosts.domain_revisions(path)
+    with _cache_lock:
+        return tuple((str(path), session_hosts._db_inode(fp),
+                      revs[domain] if domain in ready else fp,
+                      _write_gen, _domain_gens[name])
+                     for name, domain in (
+                         ('cont', session_hosts.DOMAIN_CLI_CONTINUATIONS),
+                         ('child', session_hosts.DOMAIN_CLI_CHILD_MAP)))
+
+
+def continuations_revision():
+    """Lightweight revision only: no row scans or snapshot serialization."""
+    if not session_hosts.DB.is_file():
+        return ('cli-continuations-missing',)
+    return _domain_keys()
+
+
+def _load_domain(name):
+    if not session_hosts.DB.is_file():
         with _cache_lock:
-            _cache.update(fp=None, by_root={}, child_to_root={}, native_to_root={})
+            _cache[name + '_key'] = None
+            if name == 'cont':
+                _cache['by_root'] = {}
+            else:
+                _cache['child_to_root'] = {}
+                _cache['native_to_root'] = {}
+        return ({},) if name == 'cont' else ({}, {})
+    index = 0 if name == 'cont' else 1
+    def cached(key):
+        with _cache_lock:
+            if _cache[name + '_key'] == key:
+                return (_cache['by_root'],) if name == 'cont' else (
+                    _cache['child_to_root'], _cache['native_to_root'])
+        return None
+    key = _domain_keys()[index]
+    hit = cached(key)
+    if hit is not None:
+        return hit
+    lock = _cont_load_lock if name == 'cont' else _child_load_lock
+    with lock:
+        key = _domain_keys()[index]
+        hit = cached(key)
+        if hit is not None:
+            return hit
+        if name == 'cont':
+            rows = _readonly_rows('SELECT * FROM cli_continuations WHERE ' + _ACTIVE_WHERE)
+            by_root = {}
+            for row in rows:
+                info = _format_row(row)
+                if info and info['root_session_id']:
+                    by_root[info['root_session_id']] = info
+            updates = {'by_root': by_root}
+            result = (by_root,)
+        else:
+            rows = _readonly_rows('SELECT child_session_id, provider, child_native_id, root_session_id FROM cli_child_map')
+            by_sid, by_native = {}, {}
+            for row in rows:
+                csid, rsid = row['child_session_id'], row['root_session_id']
+                if csid and rsid and csid != rsid:
+                    by_sid[csid] = rsid
+                    by_native[(row['provider'], row['child_native_id'])] = rsid
+                    by_native[(None, row['child_native_id'])] = rsid
+            updates = {'child_to_root': by_sid, 'native_to_root': by_native}
+            result = (by_sid, by_native)
+        after_key = _domain_keys()[index]
+        if after_key == key:
+            with _cache_lock:
+                # A local write may invalidate between the probe and this lock.
+                if key[-2:] == (_write_gen, _domain_gens[name]):
+                    _cache.update(updates)
+                    _cache[name + '_key'] = key
+        return result
+
+
+def _load_snapshot():
+    if not session_hosts.DB.is_file():
+        with _cache_lock:
+            _cache.update(fp=None, cont_key=None, child_key=None,
+                          by_root={}, child_to_root={}, native_to_root={})
         return {}, {}, {}
     with _cache_lock:
-        fp = (str(path), session_hosts._db_and_wal_signature(path), _write_gen)
-        if _cache['fp'] == fp:
-            return _cache['by_root'], _cache['child_to_root'], _cache['native_to_root']
-    child_rows = []
-    cont_rows = []
-
-    def _query_both(db):
-        nonlocal child_rows, cont_rows
-        for tbl_sql, target in (
-            ('SELECT child_session_id, provider, child_native_id, root_session_id FROM cli_child_map', 'child'),
-            ('SELECT * FROM cli_continuations', 'cont'),
-        ):
-            try:
-                fetched = [dict(r) for r in db.execute(tbl_sql).fetchall()]
-            except sqlite3.OperationalError as exc:
-                if 'no such table' in str(exc).lower():
-                    fetched = []
-                else:
-                    raise
-            if target == 'child':
-                child_rows = fetched
-            else:
-                cont_rows = fetched
-
-    try:
-        with closing(_pooled_readonly(path)) as db:
-            _query_both(db)
-    except sqlite3.OperationalError as exc:
-        if _is_sqlite_io_error(exc):
-            try:
-                uri = f'{path.resolve().as_uri()}?mode=ro&immutable=1'
-                with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
-                    db.row_factory = sqlite3.Row
-                    _query_both(db)
-            except (sqlite3.Error, OSError):
-                return {}, {}, {}
-        else:
-            raise
-
-    by_sid, by_native = {}, {}
-    for row in child_rows:
-        csid = row['child_session_id']
-        rsid = row['root_session_id']
-        if csid and rsid and csid != rsid:
-            by_sid[csid] = rsid
-            by_native[(row['provider'], row['child_native_id'])] = rsid
-            by_native[(None, row['child_native_id'])] = rsid
-    by_root = {}
-    for row in cont_rows:
-        formatted = _format_row(row)
-        if formatted and formatted.get('root_session_id'):
-            by_root[formatted['root_session_id']] = formatted
-    with _cache_lock:
-        if _write_gen == fp[2]:
-            final_fp = (str(path), session_hosts._db_and_wal_signature(path), fp[2])
-            _cache.update(fp=final_fp, by_root=by_root, child_to_root=by_sid, native_to_root=by_native)
+        if _cache['fp'] is None:
+            _cache['cont_key'] = _cache['child_key'] = None
+    before = _domain_keys()
+    by_root, = _load_domain('cont')
+    by_sid, by_native = _load_domain('child')
+    after = _domain_keys()
+    if before == after:
+        with _cache_lock:
+            _cache['fp'] = after
     return by_root, by_sid, by_native
 
 
 def _refresh_child_cache():
-    _, by_sid, by_native = _load_snapshot()
+    by_sid, by_native = _load_domain('child')
     return dict(by_sid), dict(by_native)
 
 
 def all_child_ids():
-    """Set of canonical session IDs that are child CLI continuations (hidden from sidebar)."""
-    _, by_sid, _ = _load_snapshot()
-    return set(by_sid.keys())
+    by_sid, _ = _load_domain('child')
+    return set(by_sid)
 
 
 def all_continuations():
-    """Return a shallow snapshot mapping ``root_session_id -> continuation dict`` (read-only cache)."""
-    by_root, _, _ = _load_snapshot()
-    return dict(by_root)
+    by_root, = _load_domain('cont')
+    return {sid: _clone_formatted(info) for sid, info in by_root.items()}
 
 
 def root_for_child(identifier, provider=None):
-    """Return `root_session_id` if `identifier` (canonical or native ID) is a child CLI session."""
     if not isinstance(identifier, str) or not identifier:
         return None
-    _, by_sid, by_native = _load_snapshot()
+    by_sid, by_native = _load_domain('child')
     if identifier in by_sid:
         return by_sid[identifier]
     if provider:
@@ -275,7 +333,7 @@ def get(root_session_id):
     """Read continuation state for `root_session_id` without creating the database."""
     if not root_session_id:
         return None
-    by_root, _, _ = _load_snapshot()
+    by_root, = _load_domain('cont')
     return _clone_formatted(by_root.get(root_session_id))
 
 
@@ -294,8 +352,7 @@ def bind_child(root_session_id, provider, child_native_id, *, fork_msg_count=0,
         raise ValueError('missing session id for continuation binding')
     child_sid = session_hosts.register(provider, child_native_id, cwd)
     now = time.time()
-    with closing(_writable_db()) as db:
-        db.execute('BEGIN IMMEDIATE')
+    with session_hosts.write_database(ensure_schema=_ensure_schema) as db:
         prior = db.execute('SELECT * FROM cli_continuations WHERE root_session_id=?',
                            (root_session_id,)).fetchone()
         chain = _parse_json_list(prior['cli_chain_json']) if prior else []
@@ -346,10 +403,11 @@ def bind_child(root_session_id, provider, child_native_id, *, fork_msg_count=0,
                 'VALUES(?,?,?,?,?) ON CONFLICT(child_session_id) DO UPDATE SET root_session_id=excluded.root_session_id',
                 (child_sid, provider, child_native_id, root_session_id, now),
             )
-        db.commit()
         saved = db.execute('SELECT * FROM cli_continuations WHERE root_session_id=?',
                            (root_session_id,)).fetchone()
-    _invalidate_cache()
+    _invalidate_cache('cont')
+    if child_sid != root_session_id:
+        _invalidate_cache('child')
     return _format_row(saved)
 
 
@@ -358,8 +416,7 @@ def record_delta_segment(root_session_id, provider, child_native_id, *,
     """Advance an existing CLI continuation across newly added Desktop App messages."""
     now = time.time()
     child_sid = session_hosts.canonical(provider, child_native_id)
-    with closing(_writable_db()) as db:
-        db.execute('BEGIN IMMEDIATE')
+    with session_hosts.write_database(ensure_schema=_ensure_schema) as db:
         prior = db.execute('SELECT * FROM cli_continuations WHERE root_session_id=?',
                            (root_session_id,)).fetchone()
         chain = _parse_json_list(prior['cli_chain_json']) if prior else []
@@ -386,32 +443,25 @@ def record_delta_segment(root_session_id, provider, child_native_id, *,
             (root_session_id, provider, child_native_id, json.dumps(chain, ensure_ascii=False),
              anchor, unsynced, now),
         )
-        db.commit()
         saved = db.execute('SELECT * FROM cli_continuations WHERE root_session_id=?',
                            (root_session_id,)).fetchone()
-    _invalidate_cache()
+    _invalidate_cache('cont')
     return _format_row(saved)
 
 
 def advance_synced_app_count(root_session_id, provider, app_count):
-    """Update `synced_app_count` when a turn executes directly on `root_session_id`."""
-    now = time.time()
+    """Never create placeholders or write unchanged counts."""
     count = max(0, int(app_count))
-    with closing(_writable_db()) as db:
-        db.execute('BEGIN IMMEDIATE')
-        prior = db.execute('SELECT * FROM cli_continuations WHERE root_session_id=?',
-                           (root_session_id,)).fetchone()
-        if prior:
-            db.execute('UPDATE cli_continuations SET synced_app_count=?, updated_at=? WHERE root_session_id=?',
-                       (max(int(prior['synced_app_count'] or 0), count), now, root_session_id))
-        else:
-            db.execute(
-                'INSERT INTO cli_continuations(root_session_id, provider, active_cli_id, cli_chain_json, '
-                'synced_app_count, unsynced_cli_turns_json, updated_at) VALUES(?,?,NULL,?,?,?,?)',
-                (root_session_id, provider, '[]', count, '[]', now),
-            )
-        db.commit()
-    _invalidate_cache()
+    prior = get(root_session_id)
+    if prior is None or count <= prior['synced_app_count']:
+        return
+    with session_hosts.write_database(ensure_schema=_ensure_schema) as db:
+        changed = db.execute(
+            'UPDATE cli_continuations SET synced_app_count=?, updated_at=? '
+            'WHERE root_session_id=? AND synced_app_count<? AND (' + _ACTIVE_WHERE + ')',
+            (count, time.time(), root_session_id, count)).rowcount
+    if changed:
+        _invalidate_cache('cont')
 
 
 def record_completed_cli_turn(root_session_id, provider, *, prompt, summary='', files=None, cli_id=None):
@@ -425,8 +475,7 @@ def record_completed_cli_turn(root_session_id, provider, *, prompt, summary='', 
     entry = {'at': now, 'prompt': clean_p, 'summary': clean_s, 'files': clean_files}
     if cli_id:
         entry['cli_id'] = str(cli_id)
-    with closing(_writable_db()) as db:
-        db.execute('BEGIN IMMEDIATE')
+    with session_hosts.write_database(ensure_schema=_ensure_schema) as db:
         prior = db.execute('SELECT * FROM cli_continuations WHERE root_session_id=?',
                            (root_session_id,)).fetchone()
         turns = _parse_json_list(prior['unsynced_cli_turns_json']) if prior else []
@@ -444,8 +493,7 @@ def record_completed_cli_turn(root_session_id, provider, *, prompt, summary='', 
                 'synced_app_count, unsynced_cli_turns_json, updated_at) VALUES(?,?,?,?,0,?,?)',
                 (root_session_id, provider, cli_id, '[]', json.dumps(turns, ensure_ascii=False), now),
             )
-        db.commit()
-    _invalidate_cache()
+    _invalidate_cache('cont')
 
 
 def _format_unsynced_turns(turns):
@@ -491,22 +539,20 @@ def consume_unsynced_for_app(root_session_id):
     """Atomically pop and format unsynced board CLI turns for injection into Desktop App."""
     if not session_hosts.DB.is_file():
         return None
-    with closing(_writable_db()) as db:
-        db.execute('BEGIN IMMEDIATE')
+    with session_hosts.write_database(ensure_schema=_ensure_schema) as db:
         try:
             prior = db.execute('SELECT * FROM cli_continuations WHERE root_session_id=?',
                                (root_session_id,)).fetchone()
-        except sqlite3.OperationalError:
-            db.commit()
-            return None
+        except sqlite3.OperationalError as exc:
+            if 'no such table' in str(exc).lower():
+                return None
+            raise
         turns = _parse_json_list(prior['unsynced_cli_turns_json']) if prior else []
         if not turns:
-            db.commit()
             return None
         db.execute("UPDATE cli_continuations SET unsynced_cli_turns_json='[]', updated_at=? WHERE root_session_id=?",
                    (time.time(), root_session_id))
-        db.commit()
-    _invalidate_cache()
+    _invalidate_cache('cont')
     return _format_unsynced_turns(turns)
 
 

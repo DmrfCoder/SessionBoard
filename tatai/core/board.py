@@ -935,7 +935,7 @@ class Board(ThreadingHTTPServer):
                 pruned_restored = True
         except Exception:
             pass
-        for row in session_hosts.observed_sessions():
+        for row in session_hosts.observed_sessions(provider='trae'):
             if row['provider'] != 'trae':
                 continue
             sid = row['session_id']
