@@ -1,6 +1,8 @@
 """Bounded, host-neutral evidence handoffs and fail-closed delegation decisions."""
 import json
 import posixpath
+import uuid
+from .contracts import TaskNode
 from tatai.core import turn_triggers, worktree_guard
 
 _CONTROL = '<' + 'tower-'
@@ -199,3 +201,43 @@ def build_steward_handoff_prompt(brief, senior_role, locked_spec, contract, hand
 def build_steward_re_escalation_prompt(reason, steward_role, detail, handoff_id=''):
     return (f'执行领班 {_role_label(steward_role)} 授权已撤销，handoff_id={handoff_id}。'
             f'请原高级主控裁决；原因：{reason}\n原始证据：{detail}')
+
+
+def build_dispatch_payload(tasks):
+    """Build stable task keys and collision-free node identities for one dispatch."""
+    explicit = {t['id'] for t in tasks if 'id' in t}
+    keys, used = [], set(explicit)
+    for i, task in enumerate(tasks):
+        key = task.get('id')
+        if key is None:
+            key = str(i)
+            while key in used:
+                key = '_' + key
+            used.add(key)
+        keys.append(key)
+    ids = {key: uuid.uuid4().hex for key in keys}
+    nodes = []
+    for i, task in enumerate(tasks):
+        node_id = ids[keys[i]]
+        deps = [ids.get(d, d) for d in task.get('depends_on', [])]
+        nodes.append(TaskNode(node_id, deps=deps, task_kind=task['task_kind'],
+            role_id=task.get('target_role', ''), scope=task.get('scope_paths', []),
+            side_effect_class=task['side_effect_class'],
+            idempotency_key=task.get('idempotency_key', ''),
+            session_mode=task.get('session_mode') or 'auto').to_dict())
+    return nodes, ids, keys
+
+
+def prune_canceled_projection(out, canceled):
+    """Keep only dispatch nodes whose entire upstream chain remains available."""
+    while additions := {n['node_id'] for n in out['dag_nodes']
+                        if set(n['depends_on']) & canceled} - canceled:
+        canceled.update(additions)
+    for node in out['dag_nodes']:
+        if node['node_id'] in canceled:
+            out['delegation_diagnostics'].append({'code': 'canceled_dependency',
+                'reason': f"任务 {node['task_id']} 的前置已取消，未启动下游"})
+    out['dag_nodes'] = [n for n in out['dag_nodes'] if n['node_id'] not in canceled]
+    out['delegations'] = [d for d in out['delegations'] if d[0]['_orch_node_id'] not in canceled]
+    out['has_dependencies'] = any(n['depends_on'] for n in out['dag_nodes'])
+    return out

@@ -91,12 +91,100 @@ class UniversalDelegationTests(unittest.TestCase):
         self.assertIsNone(teams.active_execution_steward(dict(cfg, roles=[dict(role('builder'), manual_only=True)]), state))
         self.assertEqual(teams.normalize_sticky_role_source('steward_handoff'), 'steward_handoff')
 
+    def test_task_identity_and_dependency_graph(self):
+        def parse(text):
+            return teams.parse_delegations_with_diagnostics(text, [role('builder')],
+                include_fresh=True, include_verify=True, include_parallel=True, include_routing=True)
+        def tag(attrs):
+            return f'<tower-delegate to="builder" {attrs}>work</tower-delegate>'
+        long_id = 'node_' + 'x' * 70
+        items, errors = parse(tag(f'id="{long_id}" slice="display"') + tag(f'id="next" depends_on="{long_id}"'))
+        self.assertFalse(errors)
+        self.assertEqual(items[0][6], {'task_id': long_id, 'slice': 'display'})
+        graph = teams.resolve_delegation_dependency_graph(items)
+        self.assertTrue(graph['ok'])
+        self.assertEqual(graph['deps_by_index'], [[], [0]])
+        self.assertEqual(graph['order'], [0, 1])
+        for invalid in ('a b', 'a,b', 'a;b', 'a，b', 'a；b', 'x' * 129):
+            items, errors = parse(tag(f'id="{invalid}"'))
+            self.assertFalse(items)
+            self.assertEqual(errors[0]['code'], 'invalid_task_id')
+        self.assertEqual(teams.normalize_delegate_task_id('  exact  '), 'exact')
+        self.assertIsNone(teams.normalize_delegate_task_id(None))
+        items, _ = parse(tag('slice="legacy"'))
+        self.assertNotIn('task_id', items[0][6])
+        cases = [
+            ('duplicate_task_id', tag('id="a"') + tag('id="a"')),
+            ('missing_dependency', tag('id="a" depends_on="gone"')),
+            ('ambiguous_dependency', tag('slice="same"') * 2 + tag('id="c" depends_on="same"')),
+            ('self_dependency', tag('id="a" depends_on="a"')),
+            ('dependency_cycle', tag('id="a" depends_on="b"') + tag('id="b" depends_on="a"')),
+        ]
+        for code, text in cases:
+            with self.subTest(code=code):
+                items, _ = parse(text)
+                graph = teams.resolve_delegation_dependency_graph(items)
+                self.assertFalse(graph['ok'])
+                self.assertIn(code, [d['code'] for d in graph['diagnostics']])
+                self.assertTrue(all(d['reason'] for d in graph['diagnostics']))
+        items, _ = parse(tag('id="a" slice="shared"') + tag('slice="a"') + tag('id="c" depends_on="a"'))
+        self.assertEqual(teams.resolve_delegation_dependency_graph(items)['deps_by_index'], [[], [], [0]])
+        items, _ = parse(tag('slice="shared"') * 2)
+        self.assertTrue(teams.resolve_delegation_dependency_graph(items)['ok'])
+
+    def test_numeric_task_keys_and_checkpoint_identity(self):
+        from tatai.core import team_orchestrator as engine
+        task = dict(task_kind='code', side_effect_class='local_isolated_write', brief='work')
+        context = dict(run_id='run', node_id='', role_id='chief', token='token')
+        intent = bridge._translate('tower_dispatch_tasks', {'tasks': [task, dict(task, id='0'),
+            dict(task, id='end', depends_on=['0'])]}, context)
+        nodes = intent.payload['nodes']
+        self.assertEqual(len({n['node_id'] for n in nodes}), 3)
+        self.assertEqual(nodes[2]['deps'], [nodes[1]['node_id']])
+        meta = dict(task_id='exact', slice='display', depends_on=['upstream'])
+        item = (role('builder'), 'work', False, None, False, None, meta, {})
+        saved = engine._serialize_delegation_item(item)
+        self.assertEqual(engine._normalize_parallel_meta(saved), meta)
+        self.assertIn('具体图错误', engine._delegation_failure_summary([{'reason': '具体图错误'}]))
+        consumer = (role('builder'), 'verify', False, None, False, None,
+                    dict(task_id='consumer', depends_on=['exact']), dict(action_mode='review'))
+        self.assertEqual(engine._dependency_protected_delegations([item, consumer]), {id(item), id(consumer)})
+
+    def test_projection_cascades_canceled_upstream(self):
+        cfg = dict(mode='dynamic', coordinator_role='chief',
+                   roles=[role('chief'), role('builder'), role('manual', manual_only=True)])
+        task = dict(task_kind='code', side_effect_class='local_isolated_write', brief='work')
+        tasks = [dict(task, id='down', depends_on=['bad'], target_role='builder'),
+                 dict(task, id='bad', target_role='manual'),
+                 dict(task, id='good', target_role='builder')]
+        intent = SimpleNamespace(kind=SimpleNamespace(value='dispatch'), run_id='run',
+                                 payload=dict(tasks=tasks, task_nodes=dict(down='n2', bad='n1', good='n3')))
+        with patch.object(bridge, '_store', return_value=MagicMock()), \
+                patch.object(bridge.state_machine, 'select_ready_nodes', return_value=[SimpleNamespace(node_id='n3')]), \
+                patch.object(bridge, 'cancel_dispatch_nodes', return_value=['n1', 'n2']):
+            result = bridge.project_control_intents([intent], cfg)
+        self.assertEqual([n['task_id'] for n in result['dag_nodes']], ['good'])
+        self.assertEqual(result['delegations'][0][6]['task_id'], 'good')
+        self.assertIn('canceled_dependency', [d.get('code') for d in result['delegation_diagnostics']])
+
+    def test_completed_ids_only_read_same_run(self):
+        from tatai.core.orchestration.contracts import RunRecord, TaskNode, NodeStatus
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(bridge.completed_node_ids('a', data_dir=tmp), set())
+            self.assertFalse((Path(tmp) / 'orchestration.sqlite3').exists())
+            with bridge.closing(bridge._store(tmp)) as store:
+                store.create_run(RunRecord('a', 'root'))
+                store.create_run(RunRecord('b', 'root'))
+                store.add_nodes('a', [TaskNode('done', status=NodeStatus.COMPLETED), TaskNode('pending')])
+                store.add_nodes('b', [TaskNode('other', status=NodeStatus.COMPLETED)])
+            self.assertEqual(bridge.completed_node_ids('a', data_dir=tmp), {'done'})
+
     def test_legacy_id_dependencies_and_steward_handoff(self):
         roles = [role('builder')]
         text = '<tower-delegate to="builder" id="step2" depends_on="step1">verify</tower-delegate>'
         items, errors = teams.parse_delegations_with_diagnostics(text, roles, include_parallel=True, include_routing=True)
         self.assertFalse(errors)
-        self.assertEqual(items[0][-2], {'slice': 'step2', 'depends_on': ['step1']})
+        self.assertEqual(items[0][-2], {'task_id': 'step2', 'slice': 'step2', 'depends_on': ['step1']})
         for target in ('', 'auto', 'steward', 'builder'):
             text = '<tower-delegate to="%s" handoff="steward">execute</tower-delegate>' % target
             items, errors = teams.parse_delegations_with_diagnostics(text, roles, include_routing=True)
