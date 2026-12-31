@@ -1,4 +1,6 @@
 """Cold gate routing, isolation, and structured verdict contract."""
+from collections import OrderedDict
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import subprocess
@@ -19,6 +21,153 @@ def passing_verdict():
 class FinalGateTests(unittest.TestCase):
     def setUp(self):
         self.cfg = teams.daily_dev_preset()
+
+    def test_app_probe_envelope_identification_and_bounded_memory(self):
+        with (patch.object(final_gate, '_known_app_probes', OrderedDict()),
+              patch.object(final_gate, '_KNOWN_APP_PROBE_LIMIT', 2)):
+            for title in ('tower-final-gate-probe', 'tower-async-review-probe',
+                          'tower-proposal-review-probe', 'tower-goal-distill-probe', 'tower-watch-judge-probe'):
+                self.assertTrue(final_gate.is_app_probe_prompt(f' \n<{title}>\nbody'))
+                self.assertTrue(final_gate.is_app_probe_title(title))
+            for prompt in ('User mentions <tower-final-gate-probe>', '<tower-final-gate-probe> discussion',
+                           '<user-probe>\nbody'):
+                self.assertFalse(final_gate.is_app_probe_prompt(prompt))
+            self.assertTrue(final_gate.is_app_probe_conversation(' A ', title='tower-async-review-probe',
+                                                                 remember=True))
+            final_gate.register_app_probe_conversation('b')
+            self.assertTrue(final_gate.is_app_probe_conversation('a'))  # Refresh LRU.
+            final_gate.register_app_probe_conversation('c')
+            self.assertFalse(final_gate.is_app_probe_conversation('b'))
+            self.assertTrue(final_gate.is_app_probe_conversation('a'))
+            self.assertFalse(final_gate.is_app_gate_conversation('a'))
+
+    def test_app_probe_prompt_accepts_request_wrapper_only_at_start(self):
+        self.assertTrue(final_gate.is_app_probe_prompt(
+            '<USER_REQUEST>\n<tower-async-review-probe>\nRead only'))
+        self.assertFalse(final_gate.is_app_probe_prompt(
+            '<USER_REQUEST>\n请解释 <tower-async-review-probe>'))
+
+    def test_probe_hooks_are_isolated_before_create_returns(self):
+        import antigravity_sessions
+        from types import SimpleNamespace
+        from tatai.core import hook_bridge
+        from tatai.hosts.antigravity import app as agy_app
+
+        board = SimpleNamespace(lock=threading.RLock(), sessions={}, followups={})
+
+        def create(job):
+            event = dict(provider='antigravity', session_id='creating-probe',
+                         native_session_id='creating-probe', hook_event_name='PreInvocation',
+                         protocol_prompt=job['prompt'], session_title=job['title'])
+            self.assertFalse(final_gate.is_app_gate_conversation('creating-probe'))
+            self.assertEqual(hook_bridge.request_policy(board, event), {})
+            event = dict(event, hook_event_name='Stop')
+            event.pop('protocol_prompt')
+            event.pop('session_title')
+            self.assertEqual(hook_bridge.request_policy(board, event), {})
+            return {'ok': True, 'conversation_id': 'creating-probe'}
+
+        with (patch.object(final_gate, '_known_app_probes', OrderedDict()),
+              patch.object(agy_app, 'run_direct_agentapi_job', side_effect=create),
+              patch.object(agy_app, 'schedule_hide_background_conversation'),
+              patch.object(hook_bridge.archive_bridge, 'hook_extensions') as external,
+              patch.object(hook_bridge.human_inputs, 'board_human_inputs') as human,
+              patch.object(antigravity_sessions, 'find_transcript', return_value='unused'),
+              patch.object(antigravity_sessions, 'probe_conversation_status', return_value={'known': True, 'idle': True}),
+              patch.object(antigravity_sessions, 'latest_final_answer_step', return_value=(1, '{"ok": true}'))):
+            self.assertEqual(final_gate._evaluate_via_antigravity_app(
+                {}, '', 'p', timeout=1, stop_event=None, app_title='tower-async-review-probe'), {'ok': True})
+            external.assert_not_called()
+            human.assert_not_called()
+        self.assertFalse(final_gate.is_app_gate_conversation('creating-probe'))
+
+    def test_readonly_slot_and_execution_share_deadline(self):
+        for host in ('antigravity', 'codex'):
+            with self.subTest(host=host):
+                clock = Mock()
+                clock.monotonic.return_value = 100
+
+                @contextmanager
+                def slot(*args, **kwargs):
+                    self.assertEqual(kwargs['timeout'], 10)
+                    clock.monotonic.return_value = 104
+                    yield
+
+                with (patch.object(final_gate, 'time', clock),
+                      patch.object(final_gate.concurrency, 'slot', side_effect=slot),
+                      patch.object(final_gate, '_evaluate_via_antigravity_app', return_value={'ok': True}) as app,
+                      patch.object(final_gate, '_gate_command', return_value=(['cli'], None, None)),
+                      patch.object(final_gate, '_run_process', return_value='{"ok": true}') as cli):
+                    self.assertEqual(final_gate.run_readonly_structured_call(
+                        {'host': host}, '', 'probe', output_schema={}, timeout=10,
+                        app_title='tower-async-review-probe'), {'ok': True})
+                execute = app if host == 'antigravity' else cli
+                self.assertEqual(execute.call_args.kwargs['timeout'], 6)
+                if host == 'antigravity':
+                    self.assertEqual(app.call_args.kwargs['app_title'], 'tower-async-review-probe')
+
+    def test_readonly_slot_timeout_phase_and_no_execution_after_deadline(self):
+        for host, label in (('antigravity', 'gemini-app-slot-wait:tower-async-review-probe'),
+                            ('codex', 'cli:slot-wait')):
+            for expired_after_slot in (False, True):
+                with self.subTest(host=host, expired=expired_after_slot):
+                    clock = Mock()
+                    clock.monotonic.return_value = 100
+
+                    @contextmanager
+                    def slot(*args, **kwargs):
+                        if not expired_after_slot:
+                            raise final_gate.concurrency.SlotTimeoutError('queued')
+                        clock.monotonic.return_value = 111
+                        yield
+
+                    with (patch.object(final_gate, 'time', clock),
+                          patch.object(final_gate.concurrency, 'slot', side_effect=slot),
+                          patch.object(final_gate, '_gate_command', return_value=(['cli'], None, None)),
+                          patch.object(final_gate, '_evaluate_via_antigravity_app') as app,
+                          patch.object(final_gate, '_run_process') as cli):
+                        with self.assertRaises(final_gate.GateTimeoutError) as raised:
+                            final_gate.run_readonly_structured_call(
+                                {'host': host}, '', 'probe', output_schema={}, timeout=10,
+                                app_title='tower-async-review-probe')
+                        self.assertEqual(raised.exception.cmd, label)
+                        self.assertEqual(raised.exception.timeout, 10)
+                        app.assert_not_called()
+                        cli.assert_not_called()
+
+    def test_app_execution_timeout_names_business_probe(self):
+        import antigravity_sessions
+        from tatai.hosts.antigravity import app as agy_app
+
+        clock = Mock()
+        clock.monotonic.side_effect = [100, 101, 101]
+        with (patch.object(final_gate, 'time', clock),
+              patch.object(agy_app, 'run_direct_agentapi_job', return_value={'ok': True, 'conversation_id': 'timeout-probe'}),
+              patch.object(agy_app, 'cancel_antigravity_invocation') as cancel,
+              patch.object(agy_app, 'schedule_hide_background_conversation'),
+              patch.object(antigravity_sessions, 'probe_conversation_status') as status):
+            with self.assertRaises(final_gate.GateTimeoutError) as raised:
+                final_gate._evaluate_via_antigravity_app(
+                    {}, '', 'p', timeout=1, stop_event=None, app_title='tower-async-review-probe')
+            self.assertEqual(raised.exception.cmd, 'gemini-app:tower-async-review-probe')
+            self.assertEqual(raised.exception.elapsed_ms, 1000)
+            status.assert_not_called()
+            cancel.assert_called_once_with('timeout-probe')
+        self.assertFalse(final_gate.is_app_gate_conversation('timeout-probe'))
+        self.assertTrue(final_gate.is_app_probe_conversation('timeout-probe'))
+
+    def test_evaluate_cross_host_fallback_updates_telemetry(self):
+        target = {'host': 'codex', 'model': 'gpt-test', 'harness': 'cli'}
+        fallback = {'host': 'antigravity', 'model': 'gemini-test'}
+        diagnostics = {}
+        with (patch.object(final_gate, 'run_readonly_structured_call', side_effect=[
+                subprocess.TimeoutExpired('cli', 60), passing_verdict()]),
+              patch.object(final_gate, '_resolve_timeout_fallback', return_value=fallback)):
+            result = final_gate.evaluate(target, '', user_goal='', items=[], receipts=[],
+                                         workspace_status=[], draft='done', diagnostics=diagnostics)
+        self.assertEqual(result['verdict'], 'PASS')
+        self.assertEqual(diagnostics['host'], 'antigravity')
+        self.assertEqual(diagnostics['harness'], 'app')
 
     def test_empty_closing_draft_cannot_bypass_consultation_review(self):
         for context in ({'pure_query': True}, {'discussion_or_planning': True},
@@ -672,7 +821,10 @@ class FinalGateTests(unittest.TestCase):
                 self.assertTrue(fallback['compact_fallback'])
                 prompts = [call.kwargs['prompt'] for call in execute.call_args_list]
                 self.assertEqual(prompts[1], prompts[0])
-                self.assertEqual([call.kwargs['timeout'] for call in execute.call_args_list], [60, 60])
+                self.assertEqual(len(execute.call_args_list), 2)
+                for invocation in execute.call_args_list:
+                    self.assertGreater(invocation.kwargs['timeout'], 59)
+                    self.assertLessEqual(invocation.kwargs['timeout'], 60)
                 self.assertEqual(diagnostics['prompt_chars'], len(prompts[0]))
                 self.assertEqual(diagnostics['gate_tier'], 'light')
                 self.assertEqual(diagnostics['attempt_count'], 2)
@@ -706,7 +858,10 @@ class FinalGateTests(unittest.TestCase):
             self.assertEqual(final_gate.evaluate(target, tmp, coordinator_host='antigravity', **args),
                              {**passing_verdict(), 'advisory_only': False})
             self.assertEqual([call.args[0]['host'] for call in command.call_args_list], ['codex', 'claude'])
-            self.assertEqual([call.kwargs['timeout'] for call in execute.call_args_list], [60, 60])
+            self.assertEqual(len(execute.call_args_list), 2)
+            for invocation in execute.call_args_list:
+                self.assertGreater(invocation.kwargs['timeout'], 59)
+                self.assertLessEqual(invocation.kwargs['timeout'], 60)
             for trusted_dir, coordinator, allow_fallback in (
                 (True, 'claude', True), (False, 'antigravity', True), (True, 'antigravity', False),
             ):
@@ -1005,7 +1160,7 @@ class FinalGateTests(unittest.TestCase):
             self.assertEqual(result['verdict'], 'ERROR')
             self.assertIn('超过', result['error'])
             probe.assert_not_called()
-            cancel.assert_called_once_with('c1')
+            cancel.assert_not_called()  # Expired before acquiring a slot: no App conversation created.
             cancel.reset_mock()
 
             stop = Mock()

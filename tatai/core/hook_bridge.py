@@ -239,8 +239,16 @@ def _team_role_read_only(event, config, role_id, role_key, slot):
 
 def _is_app_final_gate(event, sid, host_root):
     from tatai.core import final_gate
-    return any(final_gate.is_app_gate_conversation(value)
-               for value in (event.get('native_session_id'), sid, host_root))
+    if event.get('launch_id'):
+        return False
+    native_ids = (event.get('native_session_id'), sid, host_root)
+    return (any(final_gate.is_app_gate_conversation(value) for value in native_ids)
+            or ((event.get('provider') or 'codex') == 'antigravity'
+                and final_gate.is_app_probe_conversation(
+                    *native_ids,
+                    prompt=event.get('protocol_prompt') or event.get('prompt') or event.get('raw_last_user_input'),
+                    title=event.get('annotation_title') or event.get('session_title') or event.get('title'), remember=True,
+                )))
 
 
 def _session_key(event):
@@ -632,6 +640,7 @@ class _PolicyGuard:
     stop_blocked_after_tool_deny: bool = False
     had_tool_progress: bool = False
     context_injected_since_block: bool = False
+    last_injected_context_fp: str | None = None
 
     def reset_stop_blocks(self):
         self.consecutive_stop_blocks = 0
@@ -684,6 +693,7 @@ class _PolicyGuard:
         return None
 
     def finish_turn(self):
+        self.last_injected_context_fp = None
         self.reset_blocks()
         self.pretool_fused = False
         self.had_tool_progress = False
@@ -698,6 +708,7 @@ class _PolicyGuard:
         self.entry_retry_prompt = None
 
     def start_turn(self):
+        self.last_injected_context_fp = None
         self.clear_entry_recovery()
         self.entry_degraded = False
         self.unsettled_entry_prompt = None
@@ -733,10 +744,17 @@ class _PolicyGuard:
         self.unsettled_entry_prompt = None
         self.unsettled_entry_turn = None
         self.initial_prompt_entry_settled = True
-        if context or recovered:
-            self.context_injected_since_block = bool(context)
+        parts = context if isinstance(context, (list, tuple)) else (context,)
+        normalized = '\n'.join(' '.join(value.split()) for value in parts
+                               if isinstance(value, str) and value.strip())
+        fingerprint = _fingerprint(normalized) if normalized else None
+        if recovered or (fingerprint and fingerprint != self.last_injected_context_fp):
+            self.last_injected_context_fp = fingerprint
+            self.context_injected_since_block = bool(fingerprint)
             self.had_tool_progress = False
             self.reset_blocks()
+        elif fingerprint:
+            self.context_injected_since_block = False
 
     def stop_block_warning(self, reason, *, tightened):
         fingerprint = _fingerprint(' '.join(reason.split()))
@@ -1431,6 +1449,23 @@ def request_policy(board, event, *, require_response=False):
             event = dict(event, hook_event_name='Interrupt')
             name = 'Interrupt'
     key = _session_key(event)
+    # Classify before extension discovery, payload side effects, or human-input accounting.
+    if _is_app_final_gate(event, event['session_id'], key[1]):
+        if name != 'PreToolUse':
+            return {}
+        tool_name = event.get('tool_name') or ''
+        tool_input = event.get('tool_input')
+        tool = re.sub(r'[^a-z0-9]', '', re.split(r'__|\.', str(tool_name))[-1].lower())
+        if (tool in _FILE_MUTATING_TOOLS
+                or _is_browser_tool(tool_name, tool_input)
+                or _subagent_type(tool_name, tool_input)
+                or tool in ('invokesubagent', 'task', 'agent')
+                or (tool in _SHELL_TOOLS and (
+                    tool in _NON_COMMAND_SHELL_TOOLS
+                    or _is_mutating_shell_command(tool_input, cwd=event.get('cwd'))))):
+            return {'block': _WORKER_SHELL_REASON if tool in _SHELL_TOOLS else _WORKER_FILE_REASON,
+                    'enforced': True}
+        return {}
     disabled = _hook_bridge_disabled()
     extensions = [extension for extension in archive_bridge.hook_extensions()
                   if 'hook_policy' in extension.capabilities] if not disabled else []

@@ -11521,6 +11521,7 @@ def _audit_closing_reply(
     audit_meta = {
         'round': round_number, 'max_rejections': rejection_limit,
         'model': target['model'], 'effort': target['effort'], 'host': target['host'],
+        'harness': target.get('harness') or ('app' if target.get('host') == 'antigravity' else 'cli'),
         'gate_tier': 'light', 'tier_reason': tier_reason,
         'same_family_fallback': target.get('same_family_fallback', False),
         **{key: target[key] for key in (
@@ -11601,6 +11602,12 @@ def _audit_closing_reply(
     })
     if gate_diagnostics.get('model'):
         audit_meta['model'] = gate_diagnostics['model']
+    fallback_target = gate_diagnostics.get('fallback_target')
+    fallback_target = fallback_target if isinstance(fallback_target, dict) else {}
+    for key in ('host', 'harness'):
+        actual = gate_diagnostics.get(key) or fallback_target.get(key)
+        if actual:
+            audit_meta[key] = actual
     for key in ('model_provider', 'aiden_route_tier', 'aiden_fallback_from', 'aiden_unavailable_reason'):
         if key in gate_diagnostics:
             if gate_diagnostics[key] is not None:

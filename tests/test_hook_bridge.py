@@ -854,6 +854,98 @@ class HookBridgeTests(unittest.TestCase):
             self.assertEqual(decision(research_sid, 'exec_command', provider='codex',
                                       tool_input={'command': 'python3 build.py'}), 'allow')
 
+    def test_hidden_probe_is_isolated_from_first_hook_and_remembers_identity(self):
+        from collections import OrderedDict
+        from tatai.core import final_gate
+
+        with (patch.object(final_gate, '_known_app_probes', OrderedDict()),
+              patch.object(hook_bridge.archive_bridge, 'hook_extensions') as extensions,
+              patch.object(hook_bridge.human_inputs, 'board_human_inputs') as human,
+              patch.object(hook_bridge, '_payload', side_effect=AssertionError('payload side effects'))):
+            first = self.event('PreInvocation', provider='antigravity', session_id='probe-zero',
+                               native_session_id='native-zero', source='desktop_native',
+                               protocol_prompt='  <tower-async-review-probe>\nRead only',
+                               raw_last_user_input='human-looking text')
+            self.assertEqual(hook_bridge.request_policy(self.board, first), {})
+            for name in ('SessionStart', 'PreInvocation', 'PostToolUse', 'Stop', 'Interrupt'):
+                self.assertEqual(self.request(name, provider='antigravity', session_id='probe-zero'), {})
+            for tool, args in (
+                ('write_to_file', {}), ('run_command', {'CommandLine': 'git add .'}),
+                ('browser_navigate', {'url': 'https://example.com'}),
+                ('invoke_subagent', {'TypeName': 'coder'}), ('task', {}), ('agent', {}),
+            ):
+                with self.subTest(tool=tool):
+                    result = self.request('PreToolUse', provider='antigravity', session_id='probe-zero',
+                                          tool_name=tool, tool_input=args)
+                    self.assertTrue(result['enforced'])
+                    self.assertTrue(result['block'])
+            for tool, args in (('view_file', {}), ('run_command', {'CommandLine': 'git diff --stat'})):
+                self.assertEqual(self.request('PreToolUse', provider='antigravity', session_id='probe-zero',
+                                              tool_name=tool, tool_input=args), {})
+            extensions.assert_not_called()
+            human.assert_not_called()
+            self.assertTrue(final_gate.is_app_probe_conversation('native-zero'))
+            self.assertFalse(final_gate.is_app_gate_conversation('native-zero'))
+
+    def test_hidden_probe_session_start_annotation_title_remembers_stop(self):
+        from collections import OrderedDict
+        from tatai.core import final_gate
+
+        with (patch.object(final_gate, '_known_app_probes', OrderedDict()),
+              patch.object(hook_bridge.archive_bridge, 'hook_extensions') as extensions,
+              patch.object(hook_bridge.human_inputs, 'board_human_inputs') as human,
+              patch.object(hook_bridge, '_payload', side_effect=AssertionError('payload side effects'))):
+            self.assertEqual(self.request(
+                'SessionStart', provider='antigravity', session_id='annotation-probe',
+                native_session_id='annotation-native',
+                annotation_title='tower-async-review-probe'), {})
+            self.assertTrue(final_gate.is_app_probe_conversation('annotation-native'))
+            self.assertEqual(self.request(
+                'Stop', provider='antigravity', session_id='annotation-probe'), {})
+            extensions.assert_not_called()
+            human.assert_not_called()
+
+    def test_probe_mentions_are_not_hidden_and_launches_are_exempt(self):
+        from collections import OrderedDict
+        from tatai.core import final_gate
+
+        with patch.object(final_gate, '_known_app_probes', OrderedDict()):
+            for prompt in ('Discuss <tower-final-gate-probe>\nplease',
+                           '<tower-final-gate-probe> is a tag', '<unrelated>\ntext'):
+                self.assertFalse(hook_bridge._is_app_final_gate(
+                    self.event('PreInvocation', provider='antigravity', prompt=prompt), ROOT, ROOT))
+            event = self.event('PreInvocation', provider='antigravity',
+                               session_title='tower-watch-judge-probe')
+            self.assertTrue(hook_bridge._is_app_final_gate(event, 'title-id', 'title-id'))
+            self.assertFalse(hook_bridge._is_app_final_gate(dict(event, launch_id='user-launch'),
+                                                          'title-id', 'title-id'))
+            self.assertFalse(hook_bridge._is_app_final_gate(dict(event, provider='codex'), ROOT, ROOT))
+
+    def test_repeated_entry_context_does_not_reset_stop_fuse(self):
+        guard = hook_bridge._PolicyGuard()
+        guard.start_turn()
+        guard.settle_entry(['same context'])
+        self.assertTrue(guard.context_injected_since_block)
+        self.assertIsNone(guard.stop_block_warning('register entry', tightened=False))
+        guard.settle_entry(('  same   context ',))
+        self.assertFalse(guard.context_injected_since_block)
+        self.assertEqual(guard.consecutive_stop_blocks, 1)
+        self.assertIsNone(guard.stop_block_warning('register entry', tightened=False))
+        guard.settle_entry('same context')
+        self.assertIsNotNone(guard.stop_block_warning('register entry', tightened=False))
+        guard.settle_entry('new context')
+        self.assertEqual(guard.consecutive_stop_blocks, 0)
+        self.assertTrue(guard.context_injected_since_block)
+        guard.entry_degraded = True
+        guard.stop_block_warning('register entry', tightened=False)
+        guard.settle_entry('new context')
+        self.assertEqual(guard.consecutive_stop_blocks, 0)
+        guard.finish_turn()
+        self.assertIsNone(guard.last_injected_context_fp)
+        guard.settle_entry('new context')
+        guard.start_turn()
+        self.assertIsNone(guard.last_injected_context_fp)
+
     def test_gemini_app_final_gate_conversation_is_read_only(self):
         from tatai.core import final_gate
 
@@ -1041,10 +1133,14 @@ class HookBridgeTests(unittest.TestCase):
                     fields = {'session_id': sid, 'root_board_sid': sid, **event_fields}
                     if name == 'cold-delegated':
                         fields.pop('root_board_sid')
+                    post.reset_mock()
                     self.assertEqual(self.request(
                         'PreToolUse', provider='antigravity', is_coordinator=name not in {'delegated-1-2', 'delegated-2-1'},
                         tool_name='run_command', tool_input={'CommandLine': 'git add report.txt'}, **fields,
                     ), {'block': hook_bridge._WORKER_SHELL_REASON, 'enforced': True})
+                    if name == 'app-final-gate':
+                        post.assert_not_called()
+                        continue
                     payload = post.call_args.args[1]
                     self.assertIs(payload['is_coordinator'], coordinator)
                     self.assertIs(payload['team_worker_read_only'], True)

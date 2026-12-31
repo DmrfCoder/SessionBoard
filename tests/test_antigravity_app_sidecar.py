@@ -1175,9 +1175,10 @@ sys.exit(1)
             last_user_input_step_index INT)''')
         con.execute('DELETE FROM conversation_summaries')
         con.execute('INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (
-            self.native, '测试误报停止修复', '', 6, '2026-11-22 02:00:00+00:00',
+            self.native, '测试误报停止修复', '', 6,
+            time.strftime('%Y-%m-%d %H:%M:%S+00:00', time.gmtime(time.time() + 10)),
             json.dumps([self.workspace.as_uri()]), 'CASCADE_RUN_STATUS_IDLE', '', '', 0, 0, 0,
-            '2026-11-22 01:59:00+00:00', 4,
+            time.strftime('%Y-%m-%d %H:%M:%S+00:00', time.gmtime(time.time() - 50)), 4,
         ))
         con.commit()
         con.close()

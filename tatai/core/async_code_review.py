@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import logging
 import os
 import subprocess
 import threading
@@ -14,6 +15,8 @@ import claude_launch
 
 from tatai.core import concurrency, final_gate, team_policy, teams
 
+_LOG = logging.getLogger(__name__)
+ASYNC_REVIEW_APP_TITLE = 'tower-async-review-probe'
 ASYNC_REVIEW_TIMEOUT = 120
 _GIT_TIMEOUT = 5
 _MAX_UNTRACKED_FILE_BYTES = 16384
@@ -212,6 +215,21 @@ def _claude_target_available(cwd: str) -> bool:
     return bool(claude_launch.is_trusted(cwd) or claude_launch.auto_trust_folder(cwd))
 
 
+def _target_harness(target: dict[str, Any]) -> str:
+    return target.get('harness') or ('app' if target.get('host') == 'antigravity' else 'cli')
+
+
+def _redact_error(err: Any) -> str:
+    return app_server_bridge.redact_codex_error(str(err))[:300]
+
+
+def _is_personal_host_candidate(candidate: dict[str, Any]) -> bool:
+    host = candidate.get('host')
+    return host in ('claude', 'antigravity') or (
+        host == 'codex' and candidate.get('model_provider') != app_server_bridge.AIDEN_GW_PROVIDER
+    )
+
+
 def select_reviewer_target(
     cwd: str = '',
     *,
@@ -319,6 +337,11 @@ def select_reviewer_target(
 
     if not candidates:
         return None
+
+    from tatai.core.team_orchestrator import host_quota_exhausted
+    candidates.sort(key=lambda candidate: bool(
+        _is_personal_host_candidate(candidate) and host_quota_exhausted(candidate.get('host'))
+    ))
 
     primary = dict(candidates[0])
     primary['writer_families'] = writer_families
@@ -468,7 +491,7 @@ def cancel_async_review(root_session_id: str, *, reason: str = 'superseded') -> 
                 teams.update_team_state(
                     root_session_id,
                     async_review_state={
-                        **({k: persisted[k] for k in ('job_id', 'turn_seq') if persisted.get(k) is not None}),
+                        **persisted,
                         'status': 'cancelled',
                         'cancel_reason': reason,
                         'updated_at': time.time(),
@@ -557,12 +580,38 @@ def schedule_async_code_review(
     changed_lines = int((snapshot or {}).get('changed_lines') or 0)
     started_at = time.time()
 
+    initial_target = target
+    attempts: list[dict[str, Any]] = []
+
+    def _observations(current: dict[str, Any], fallback_used: bool) -> dict[str, Any]:
+        return {
+            'reviewer_harness': _target_harness(current),
+            'initial_reviewer_host': initial_target.get('host'),
+            'initial_reviewer_model': initial_target.get('model'),
+            'initial_reviewer_harness': _target_harness(initial_target),
+            'initial_reviewer_family': initial_target.get('reviewer_family'),
+            'fallback_used': fallback_used,
+            'attempts': list(attempts),
+            'started_at': started_at,
+        }
+
+    def _log_result(current: dict[str, Any], fallback_used: bool, status: str, duration_ms: int) -> None:
+        log = _LOG.warning if status == 'error' else _LOG.info
+        log('async review job_id=%s status=%s initial=%s/%s/%s actual=%s/%s/%s '
+            'fallback_used=%s attempts=%s duration_ms=%s error=%s',
+            job_id, status, _redact_error(initial_target.get('host')),
+            _redact_error(initial_target.get('model')), _redact_error(_target_harness(initial_target)),
+            _redact_error(current.get('host')), _redact_error(current.get('model')),
+            _redact_error(_target_harness(current)), fallback_used, len(attempts), duration_ms,
+            attempts[-1].get('error', '') if status == 'error' and attempts else '')
+
     try:
         teams.update_team_state(
             root_session_id,
             async_review_state={
                 'job_id': job_id,
                 'status': 'running',
+                **_observations(target, False),
                 'trigger_reason': trigger_reason,
                 'turn_seq': turn_seq,
                 'reviewer_host': target.get('host'),
@@ -589,16 +638,55 @@ def schedule_async_code_review(
         normalized: dict[str, Any] | None = None
         used_target = target
         last_error = ''
+        fallback_used = False
+
+        def _record_attempt(status: str, attempt_start: float, error: str = '') -> None:
+            record = {
+                'host': candidate.get('host'), 'harness': _target_harness(candidate),
+                'model': candidate.get('model'), 'family': candidate.get('reviewer_family'),
+                'status': status, 'duration_ms': round((time.monotonic() - attempt_start) * 1000),
+            }
+            if error:
+                record['error'] = error
+            attempts.append(record)
+            if status != 'ok':
+                _LOG.warning('async review candidate failed job_id=%s host=%s model=%s harness=%s '
+                             'status=%s fallback_used=%s attempts=%s duration_ms=%s error=%s',
+                             job_id, _redact_error(record['host']), _redact_error(record['model']),
+                             _redact_error(record['harness']), status, fallback_used, len(attempts),
+                             record['duration_ms'], error)
 
         try:
-            for candidate in candidates:
+            for idx, candidate in enumerate(candidates):
                 if not _is_job_current(root_session_id, job_id, stop_event):
                     return
+                used_target = candidate
+                fallback_used = idx > 0
+                attempt_start = time.monotonic()
+                if fallback_used:
+                    _LOG.warning('async review fallback job_id=%s host=%s model=%s harness=%s attempts=%s',
+                                 job_id, _redact_error(candidate.get('host')),
+                                 _redact_error(candidate.get('model')), _redact_error(_target_harness(candidate)),
+                                 len(attempts))
+                    with emit_lock:
+                        if not _is_job_current(root_session_id, job_id, stop_event):
+                            return
+                        teams.update_team_state(root_session_id, async_review_state={
+                            'job_id': job_id, 'status': 'running', 'trigger_reason': trigger_reason,
+                            'turn_seq': turn_seq, 'reviewer_host': candidate.get('host'),
+                            'reviewer_model': candidate.get('model'),
+                            'reviewer_family': candidate.get('reviewer_family'),
+                            **({'heterogeneous': candidate.get('heterogeneous', False)} if company_only else {}),
+                            'writer_families': list(candidate.get('writer_families') or ()),
+                            'checked_files': checked_files, 'changed_lines': changed_lines,
+                            **_observations(candidate, True), 'updated_at': time.time(),
+                        })
                 if company_only:
                     try:
                         final_gate._validate_company_review_target(candidate, team_cfg)
                     except (RuntimeError, app_server_bridge.BridgeError, OSError, ValueError) as exc:
-                        last_error = str(exc)[:300]
+                        last_error = _redact_error(exc)
+                        _record_attempt('skipped', attempt_start, last_error)
                         continue
                 try:
                     if callable(runner):
@@ -616,7 +704,7 @@ def schedule_async_code_review(
                             cwd,
                             prompt,
                             output_schema=ASYNC_REVIEW_OUTPUT_SCHEMA,
-                            app_title=final_gate.APP_GATE_TITLE,
+                            app_title=ASYNC_REVIEW_APP_TITLE,
                             app_preamble=ASYNC_REVIEW_APP_PREAMBLE,
                             timeout=ASYNC_REVIEW_TIMEOUT,
                             stop_event=stop_event,
@@ -624,7 +712,7 @@ def schedule_async_code_review(
                             **({'team_cfg': team_cfg} if company_only else {}),
                         )
                     normalized = normalize_async_review_result(raw)
-                    used_target = candidate
+                    _record_attempt('ok', attempt_start)
                     if used_target.get('model_provider') == app_server_bridge.AIDEN_GW_PROVIDER:
                         app_server_bridge.record_aiden_recovery(
                             channel='aiden_codex', model=used_target.get('model'), reason='success',
@@ -633,8 +721,16 @@ def schedule_async_code_review(
                 except InterruptedError:
                     return
                 except Exception as exc:
-                    last_error = str(exc)[:300]
+                    detail = '\n'.join(str(value) for value in (
+                        exc, getattr(exc, 'stderr_tail', ''), getattr(exc, 'stdout_tail', ''),
+                    ) if value)
+                    if not company_only and _is_personal_host_candidate(candidate):
+                        from tatai.core.team_orchestrator import is_quota_exhausted_error, mark_host_quota_exhausted
+                        if is_quota_exhausted_error(detail):
+                            mark_host_quota_exhausted(candidate.get('host'), detail)
+                    last_error = _redact_error(detail)
                     is_timeout = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
+                    _record_attempt('timeout' if is_timeout else 'error', attempt_start, last_error)
                     final_gate._mark_aiden_company_exhausted(
                         candidate,
                         last_error,
@@ -653,6 +749,8 @@ def schedule_async_code_review(
                     current['completed'] = True
                     _active_jobs.pop(root_session_id, None)
 
+                _log_result(used_target, fallback_used,
+                            'error' if normalized is None else normalized['verdict'].lower(), duration_ms)
                 if normalized is None:
                     teams.update_team_state(
                         root_session_id,
@@ -661,6 +759,7 @@ def schedule_async_code_review(
                             'status': 'error',
                             'trigger_reason': trigger_reason,
                             'turn_seq': turn_seq,
+                            **_observations(used_target, fallback_used),
                             'reviewer_host': used_target.get('host'),
                             'reviewer_model': used_target.get('model'),
                             'reviewer_family': used_target.get('reviewer_family'),
@@ -685,6 +784,7 @@ def schedule_async_code_review(
                             'summary': normalized['summary'],
                             'trigger_reason': trigger_reason,
                             'turn_seq': turn_seq,
+                            **_observations(used_target, fallback_used),
                             'reviewer_host': used_target.get('host'),
                             'reviewer_model': used_target.get('model'),
                             'reviewer_family': used_target.get('reviewer_family'),
@@ -704,6 +804,7 @@ def schedule_async_code_review(
                     else 'P1'
                 )
                 alert_meta = {
+                    **_observations(used_target, fallback_used),
                     'kind': 'async_review_alert',
                     'alert_id': job_id,
                     'status': 'open',

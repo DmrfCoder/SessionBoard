@@ -11,7 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from tatai import paths
-from tatai.core import async_code_review, team_policy, teams
+from tatai.core import async_code_review, team_orchestrator, team_policy, teams
 
 
 class _DummyBoard:
@@ -419,6 +419,8 @@ class AsyncReviewPromptAndNormalizationTests(unittest.TestCase):
 
 class AsyncReviewLifecycleTests(unittest.TestCase):
     def setUp(self):
+        self.quota_patch = patch.object(team_orchestrator, '_quota_exhausted_until', {})
+        self.quota_patch.start()
         self.tmp = tempfile.TemporaryDirectory()
         self.data_dir = Path(self.tmp.name)
         self.patch_data = patch.object(paths, 'DATA_DIR', self.data_dir)
@@ -440,6 +442,7 @@ class AsyncReviewLifecycleTests(unittest.TestCase):
         teams._invalidate_cache()
         self.patch_data.stop()
         self.tmp.cleanup()
+        self.quota_patch.stop()
 
     def test_clean_review_updates_state_silently_without_ledger_or_bump(self):
         with patch.object(async_code_review.claude_launch, 'resolve_claude', return_value='/bin/claude'), \
@@ -465,6 +468,8 @@ class AsyncReviewLifecycleTests(unittest.TestCase):
         state = teams.get_team_session(self.root_sid, data_dir=self.data_dir)['state']
         self.assertEqual(state['async_review_state']['status'], 'clean')
         self.assertEqual(state['async_review_state']['job_id'], job_id)
+        self.assertFalse(state['async_review_state']['fallback_used'])
+        self.assertEqual([a['status'] for a in state['async_review_state']['attempts']], ['ok'])
         self.assertEqual(teams.list_ledger_entries(self.root_sid, data_dir=self.data_dir), [])
         self.assertEqual(self.board.bumps, 0)
 
@@ -525,6 +530,127 @@ class AsyncReviewLifecycleTests(unittest.TestCase):
         self.assertEqual(meta['trigger_reason'], 'large_file_count')
         self.assertEqual(meta['checked_files'], ['a.py', 'b.py', 'c.py', 'd.py'])
         self.assertEqual(meta['changed_lines'], 80)
+        self.assertTrue(meta['fallback_used'])
+        self.assertEqual(meta['reviewer_harness'], 'app')
+        self.assertEqual(meta['initial_reviewer_host'], 'claude')
+        self.assertEqual([a['status'] for a in meta['attempts']], ['error', 'ok'])
+
+    def _run_candidates(self, targets, call):
+        target = dict(targets[0], fallback_targets=targets[1:], writer_families=['codex'])
+        with patch.object(async_code_review, 'resolve_async_review_target', return_value=target), \
+             patch.object(async_code_review.final_gate, 'run_readonly_structured_call', side_effect=call) as mock_call:
+            job = async_code_review.schedule_async_code_review(
+                self.board, self.root_sid, team_cfg=self.cfg, cwd='/test/repo',
+                snapshot=self.snapshot, user_goal='修复', writer_models=[('gpt-6.2-sol', 'codex')],
+                trigger_reason='large_file_count', turn_seq=7,
+            )
+            self.assertTrue(_wait_until(lambda: not async_code_review.is_async_review_active(self.root_sid)))
+        state = teams.get_team_session(self.root_sid, data_dir=self.data_dir)['state']['async_review_state']
+        self.assertEqual(state['job_id'], job)
+        self.assertEqual(state['turn_seq'], 7)
+        self.assertEqual(state['checked_files'], self.snapshot['real_code_files'])
+        self.assertIn('started_at', state)
+        for kwargs in (call.kwargs for call in mock_call.call_args_list):
+            self.assertEqual(kwargs['app_title'], 'tower-async-review-probe')
+        return state
+
+    def test_all_failed_candidates_record_last_actual_target_and_redacted_attempts(self):
+        targets = [
+            {'host': 'claude', 'model': 'sonnet', 'reviewer_family': 'claude'},
+            {'host': 'antigravity', 'model': 'gemini-4-neon-medium', 'reviewer_family': 'gemini'},
+        ]
+        timeout = subprocess.TimeoutExpired('gemini-app-final-gate', 120)
+        with self.assertLogs(async_code_review.__name__, level='WARNING') as logs:
+            state = self._run_candidates(targets, [RuntimeError('api_key=sk-secret-value'), timeout])
+        self.assertEqual(state['status'], 'error')
+        for key, value in {
+            'reviewer_host': 'antigravity', 'reviewer_model': 'gemini-4-neon-medium',
+            'reviewer_harness': 'app', 'reviewer_family': 'gemini',
+            'initial_reviewer_host': 'claude', 'initial_reviewer_model': 'sonnet',
+            'initial_reviewer_harness': 'cli', 'initial_reviewer_family': 'claude',
+            'fallback_used': True,
+        }.items():
+            self.assertEqual(state[key], value)
+        self.assertEqual([a['status'] for a in state['attempts']], ['error', 'timeout'])
+        self.assertEqual([a['harness'] for a in state['attempts']], ['cli', 'app'])
+        self.assertNotIn('sk-secret-value', str(state) + str(logs.output))
+        self.assertTrue(all(a['duration_ms'] >= 0 for a in state['attempts']))
+
+    def test_single_failure_and_successful_fallback_observations(self):
+        primary = {'host': 'claude', 'model': 'sonnet', 'reviewer_family': 'claude'}
+        state = self._run_candidates([primary], [RuntimeError('failure')])
+        self.assertFalse(state['fallback_used'])
+        self.assertEqual(len(state['attempts']), 1)
+        self.assertEqual(state['reviewer_host'], 'claude')
+        secondary = {'host': 'antigravity', 'model': 'gemini-4-neon-medium', 'reviewer_family': 'gemini'}
+        state = self._run_candidates([primary, secondary], [RuntimeError('failure'),
+            {'verdict': 'CLEAN', 'summary': 'ok', 'findings': []}])
+        self.assertEqual(state['status'], 'clean')
+        self.assertTrue(state['fallback_used'])
+        self.assertEqual([a['status'] for a in state['attempts']], ['error', 'ok'])
+
+    def test_fallback_running_state_is_updated_before_execution(self):
+        targets = [
+            {'host': 'claude', 'model': 'sonnet', 'reviewer_family': 'claude'},
+            {'host': 'antigravity', 'model': 'gemini-4-neon-medium', 'reviewer_family': 'gemini'},
+        ]
+        observed = []
+
+        def call(target, *args, **kwargs):
+            if target['host'] == 'claude':
+                raise RuntimeError('failure')
+            observed.append(teams.get_team_session(self.root_sid, data_dir=self.data_dir)['state']['async_review_state'])
+            return {'verdict': 'CLEAN', 'summary': 'ok', 'findings': []}
+
+        self._run_candidates(targets, call)
+        self.assertEqual(observed[0]['status'], 'running')
+        self.assertEqual(observed[0]['reviewer_host'], 'antigravity')
+        self.assertEqual(observed[0]['reviewer_harness'], 'app')
+        self.assertTrue(observed[0]['fallback_used'])
+        self.assertEqual(len(observed[0]['attempts']), 1)
+
+    def test_company_preflight_skip_is_recorded_without_personal_quota_memory(self):
+        targets = [
+            {'host': 'codex', 'model': 'aiden_gw/gpt-6.1-sol', 'reviewer_family': 'codex'},
+            {'host': 'codex', 'model': 'aiden_gw/gemini-4-neon', 'reviewer_family': 'gemini'},
+        ]
+        with patch.object(teams, 'is_company_only_team', return_value=True), \
+             patch.object(async_code_review.final_gate, '_validate_company_review_target',
+                          side_effect=[RuntimeError('api_key=sk-preflight-secret'), None]), \
+             patch.object(team_orchestrator, 'mark_host_quota_exhausted') as mark:
+            state = self._run_candidates(targets, [{'verdict': 'CLEAN', 'summary': 'ok', 'findings': []}])
+        mark.assert_not_called()
+        self.assertEqual([a['status'] for a in state['attempts']], ['skipped', 'ok'])
+        self.assertNotIn('sk-preflight-secret', str(state))
+        self.assertIn('heterogeneous', state)
+
+    def test_exhausted_personal_candidates_keep_stable_order_and_are_not_dropped(self):
+        with patch.object(async_code_review, '_codex_cli_available', return_value=True), \
+             patch.object(async_code_review, '_claude_target_available', return_value=True), \
+             patch.object(async_code_review.team_policy, 'resolve_abundant_route', return_value={
+                 'model': 'aiden_gw/gpt-6.1-sol', 'provider': async_code_review.app_server_bridge.AIDEN_GW_PROVIDER,
+             }), patch.object(team_orchestrator, 'host_quota_exhausted', return_value=True) as exhausted:
+            target = async_code_review.select_reviewer_target('/test')
+        self.assertEqual([target['host'], *[t['host'] for t in target['fallback_targets']]],
+                         ['codex', 'claude', 'antigravity'])
+        self.assertEqual([call.args[0] for call in exhausted.call_args_list], ['claude', 'antigravity'])
+
+    def test_personal_quota_error_tails_are_remembered_but_aiden_is_not(self):
+        err = RuntimeError('launch failed')
+        err.stderr_tail = 'quota exhausted'
+        with patch.object(team_orchestrator, 'mark_host_quota_exhausted', wraps=team_orchestrator.mark_host_quota_exhausted) as mark:
+            self._run_candidates([{'host': 'claude', 'model': 'sonnet'}], [err])
+            mark.assert_called_once()
+        with patch.object(async_code_review, '_codex_cli_available', return_value=True), \
+             patch.object(async_code_review, '_claude_target_available', return_value=True), \
+             patch.object(async_code_review.team_policy, 'resolve_abundant_route', return_value={'model': 'gpt-6.2-sol'}):
+            target = async_code_review.select_reviewer_target('/test')
+        self.assertEqual([target['host'], *[t['host'] for t in target['fallback_targets']]],
+                         ['codex', 'antigravity', 'claude'])
+        with patch.object(team_orchestrator, 'mark_host_quota_exhausted') as mark:
+            self._run_candidates([{'host': 'codex', 'model': 'gpt-6.1-sol',
+                'model_provider': async_code_review.app_server_bridge.AIDEN_GW_PROVIDER}], [err])
+            mark.assert_not_called()
 
     def test_cancel_async_review_discards_stale_alert_cleanly(self):
         entered = threading.Event()

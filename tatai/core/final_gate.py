@@ -987,6 +987,8 @@ def _gate_command(target, cwd, temp, prompt, *, output_schema=None):
 APP_GATE_TITLE = 'tower-final-gate-probe'
 APP_GATE_POLL_INTERVAL = 2.0
 _active_app_gates = set()
+_known_app_probes = OrderedDict()
+_KNOWN_APP_PROBE_LIMIT = 256
 _active_app_gates_lock = threading.Lock()
 _app_probe_pool = OrderedDict()
 _APP_PROBE_POOL_LIMIT = 64
@@ -1002,6 +1004,46 @@ def is_app_gate_conversation(native_id):
         return False
     with _active_app_gates_lock:
         return native_id.strip().lower() in _active_app_gates
+
+
+def register_app_probe_conversation(native_id):
+    if not isinstance(native_id, str) or not native_id.strip():
+        return
+    key = native_id.strip().lower()
+    with _active_app_gates_lock:
+        _known_app_probes[key] = None
+        _known_app_probes.move_to_end(key)
+        while len(_known_app_probes) > _KNOWN_APP_PROBE_LIMIT:
+            _known_app_probes.popitem(last=False)
+
+
+def is_app_probe_title(title):
+    import observed_sessions
+
+    return bool(isinstance(title, str) and title.strip().startswith('tower-')
+                and observed_sessions.is_ignored_background_session(title=title.strip()))
+
+
+def is_app_probe_prompt(prompt):
+    if not isinstance(prompt, str):
+        return False
+    match = re.match(r'(?:<USER_REQUEST>\s*)?<(tower-[^<>\s]+)>(?:[ \t]*\r?\n|[ \t]*$)', prompt.lstrip())
+    return bool(match and is_app_probe_title(match[1]))
+
+
+def is_app_probe_conversation(*native_ids, prompt=None, title=None, remember=False):
+    keys = [value.strip().lower() for value in native_ids if isinstance(value, str) and value.strip()]
+    identified = is_app_probe_prompt(prompt) or is_app_probe_title(title)
+    if identified and remember:
+        for key in keys:
+            register_app_probe_conversation(key)
+    with _active_app_gates_lock:
+        known = False
+        for key in keys:
+            if key in _known_app_probes:
+                _known_app_probes.move_to_end(key)
+                known = True
+    return bool(identified or known)
 
 
 def _extract_json_object(text):
@@ -1056,7 +1098,8 @@ def _evaluate_via_antigravity_app(
     )
     import antigravity_sessions
 
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline = started + timeout
     safe_title = _normalize_app_probe_title(app_title)
     job = {
         'prompt': _app_gate_prompt(
@@ -1076,6 +1119,7 @@ def _evaluate_via_antigravity_app(
             pass
 
     def await_answer(conv, baseline=None):
+        register_app_probe_conversation(conv)
         with _active_app_gates_lock:
             _active_app_gates.add(conv)
         should_hide = False
@@ -1095,7 +1139,8 @@ def _evaluate_via_antigravity_app(
                 if stop_event is not None and stop_event.is_set():
                     raise InterruptedError('协同任务已停止')
                 if time.monotonic() >= deadline:
-                    raise subprocess.TimeoutExpired('gemini-app-final-gate', timeout)
+                    raise GateTimeoutError(f'gemini-app:{safe_title}', round(timeout, 2),
+                                           elapsed_ms=int((time.monotonic() - started) * 1000))
                 if path is None:
                     path = antigravity_sessions.find_transcript(conv)
                 status = antigravity_sessions.probe_conversation_status(conv, transcript_path=path)
@@ -1138,6 +1183,7 @@ def _evaluate_via_antigravity_app(
             entry = _app_probe_pool.pop(reuse_key, None)
         if entry is not None:
             conv, uses, last_step = entry
+            register_app_probe_conversation(conv)
             if uses < max_reuse_turns:
                 try:
                     baseline = final_answer(conv)
@@ -1156,6 +1202,7 @@ def _evaluate_via_antigravity_app(
         'kind': 'new_conversation', 'model': target.get('model') or None, 'title': safe_title,
     })
     conv = str(result.get('conversation_id') or '').strip().lower()
+    register_app_probe_conversation(conv)
     if not result.get('ok') or not conv:
         detail = (result.get('stderr') or result.get('stdout') or '').strip()
         raise RuntimeError(('Gemini 桌面端未能创建终验对话：' + detail)[:300] if detail else 'Gemini 桌面端未能创建终验对话')
@@ -1179,6 +1226,7 @@ def run_readonly_structured_call(
     app_reuse_key=None,
 ) -> dict:
     """Invoke a headless read-only structured JSON call on codex, claude, or antigravity app."""
+    deadline = time.monotonic() + timeout
     if teams._agentplan_target_disabled(model=target.get('model'), model_provider=target.get('model_provider'),
                                        codex_profile=target.get('codex_profile')):
         raise RuntimeError(teams._AGENTPLAN_DISABLED_REASON)
@@ -1195,10 +1243,15 @@ def run_readonly_structured_call(
         temp = Path(tmp)
         workspace = os.fspath(cwd) if cwd and os.path.isdir(cwd) else tmp
         if target['host'] == 'antigravity':
+            safe_title = _normalize_app_probe_title(app_title)
             try:
                 with concurrency.slot(
-                    'antigravity', lane=effective_lane, cancel_event=stop_event, timeout=timeout,
+                    'antigravity', lane=effective_lane, cancel_event=stop_event,
+                    timeout=max(0, deadline - time.monotonic()),
                 ):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise GateTimeoutError(f'gemini-app-slot-wait:{safe_title}', timeout)
                     if (
                         (output_schema is None or output_schema is OUTPUT_SCHEMA)
                         and app_title == APP_GATE_TITLE
@@ -1206,21 +1259,21 @@ def run_readonly_structured_call(
                         and app_reuse_key is None
                     ):
                         return _evaluate_via_antigravity_app(
-                            target, workspace, prompt, timeout=timeout, stop_event=stop_event,
+                            target, workspace, prompt, timeout=remaining, stop_event=stop_event,
                         )
                     return _evaluate_via_antigravity_app(
                         target,
                         workspace,
                         prompt,
-                        timeout=timeout,
+                        timeout=remaining,
                         stop_event=stop_event,
                         output_schema=output_schema,
-                        app_title=app_title,
+                        app_title=safe_title,
                         app_preamble=app_preamble,
                         **({'reuse_key': app_reuse_key} if app_reuse_key is not None else {}),
                     )
             except concurrency.SlotTimeoutError as exc:
-                raise GateTimeoutError('gemini-app-final-gate', timeout, stderr_tail=str(exc)) from exc
+                raise GateTimeoutError(f'gemini-app-slot-wait:{safe_title}', timeout, stderr_tail=str(exc)) from exc
         if output_schema is None or output_schema is OUTPUT_SCHEMA:
             command, stdin, output = _gate_command(target, workspace, temp, prompt)
         else:
@@ -1231,18 +1284,22 @@ def run_readonly_structured_call(
         if target['host'] == 'codex':
             try:
                 with concurrency.slot(
-                    'codex_exec', lane=effective_lane, cancel_event=stop_event, timeout=timeout,
+                    'codex_exec', lane=effective_lane, cancel_event=stop_event,
+                    timeout=max(0, deadline - time.monotonic()),
                 ):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise GateTimeoutError(f'{command[0]}:slot-wait', timeout)
                     stdout = _run_process(
                         command,
                         cwd=process_cwd,
                         env=isolated_environment(),
                         prompt=stdin,
-                        timeout=timeout,
+                        timeout=remaining,
                         stop_event=stop_event,
                     )
             except concurrency.SlotTimeoutError as exc:
-                raise GateTimeoutError(command[0], timeout, stderr_tail=str(exc)) from exc
+                raise GateTimeoutError(f'{command[0]}:slot-wait', timeout, stderr_tail=str(exc)) from exc
         else:
             stdout = _run_process(
                 command,
@@ -1363,6 +1420,8 @@ def evaluate(
         duration_ms=0, prompt_chars=0, guidance_chars=0, ledger_chars=0, gate_tier=effective_tier,
         active_rule_packs=[], attempt_count=0, fallback_used=False, fallback_target=None,
         timed_out=False, error_detail_tail='',
+        host=target.get('host'),
+        harness=target.get('harness') or ('app' if target.get('host') == 'antigravity' else 'cli'),
         model=target.get('model'),
         model_provider=target.get('model_provider'),
         aiden_route_tier=target.get('aiden_route_tier'),
@@ -1467,6 +1526,8 @@ def evaluate(
                     telemetry.update(fallback_used=True, fallback_target=cand)
                 attempt += 1
                 telemetry['attempt_count'] = attempt
+                telemetry['host'] = cand.get('host')
+                telemetry['harness'] = cand.get('harness') or ('app' if cand.get('host') == 'antigravity' else 'cli')
                 telemetry['model'] = cand.get('model')
                 telemetry['model_provider'] = cand.get('model_provider')
                 telemetry['aiden_route_tier'] = cand.get('aiden_route_tier')
@@ -1503,6 +1564,8 @@ def evaluate(
         while attempt < 4:
             attempt += 1
             telemetry['attempt_count'] = attempt
+            telemetry['host'] = attempt_target.get('host')
+            telemetry['harness'] = attempt_target.get('harness') or ('app' if attempt_target.get('host') == 'antigravity' else 'cli')
             telemetry['model'] = attempt_target.get('model')
             telemetry['model_provider'] = attempt_target.get('model_provider')
             telemetry['aiden_route_tier'] = attempt_target.get('aiden_route_tier')

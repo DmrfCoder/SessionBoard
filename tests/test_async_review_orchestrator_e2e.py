@@ -60,6 +60,7 @@ class SimplifiedGateAndAsyncReviewE2ETests(unittest.TestCase):
             patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.data_dir / 'followup-requests.json'),
             patch.object(paths, 'CREATED_THREADS_FILE', self.data_dir / 'created-threads.json'),
             patch.object(paths, 'UPLOADS_DIR', self.data_dir / 'uploads'),
+            patch.object(core_board.Board, 'available_models', return_value=[]),
             patch.object(team_orchestrator, '_should_call_archive_bridge', return_value=False),
             patch.object(team_orchestrator, 'schedule_hide_background_conversation'),
         ]
@@ -191,6 +192,49 @@ class SimplifiedGateAndAsyncReviewE2ETests(unittest.TestCase):
         entries = teams.list_ledger_entries(sid)
         self.assertFalse(any((e.get('meta') or {}).get('missing_independent_review_guard') for e in entries))
         self.assertFalse(any((e.get('meta') or {}).get('missing_terminal_verification_guard') for e in entries))
+
+    def test_final_gate_cross_host_fallback_records_actual_host_and_harness(self):
+        for direct in (True, False):
+            with self.subTest(direct_diagnostics=direct):
+                sid = f'gate-cross-host-{direct}'
+                self._init_session(sid)
+                coordinator_calls = []
+
+                def worker(role, full_prompt, instr):
+                    if role['id'] == '2-2' and role.get('action_mode') is None:
+                        coordinator_calls.append(True)
+                        if len(coordinator_calls) == 1:
+                            return '<tower-delegate to="2-1" mode="code" scope="app.py">修改并跑单测</tower-delegate>', 'coord'
+                        return '已修改并验证通过。', 'coord'
+                    (self.repo / 'app.py').write_text(f'VAL = {3 if direct else 4}\n', encoding='utf-8')
+                    return '已更新 app.py，Ran 5 tests in 0.05s OK', 'worker'
+
+                def evaluate(target, cwd, *, diagnostics, **kwargs):
+                    diagnostics.update({
+                        'model': 'gemini-4-neon-medium', 'fallback_used': True,
+                        'fallback_target': {'host': 'antigravity', 'harness': 'app'},
+                    })
+                    if direct:
+                        diagnostics.update(host='antigravity', harness='app')
+                        diagnostics['fallback_target'] = {'host': 'claude', 'harness': 'cli'}
+                    return {'verdict': 'PASS', 'summary': 'ok', 'hard_issues': [], 'item_updates': []}
+
+                with patch.object(final_gate, 'resolve_gate_target', return_value={
+                    'host': 'claude', 'model': 'sonnet', 'effort': 'medium', 'harness': 'cli',
+                }), patch.object(final_gate, 'evaluate', side_effect=evaluate), \
+                     patch.object(async_code_review, 'schedule_async_code_review'):
+                    team_orchestrator.start_team_turn(
+                        self.board, sid, prompt='修改 app.py 并跑单测', worker_executor=worker,
+                    )
+                    self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+                gates = [e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'gate']
+                self.assertEqual(len(gates), 1)
+                state = teams.get_team_session(sid)['state']['final_gate_state']
+                for meta in (gates[0]['meta'], state):
+                    self.assertEqual(meta['host'], 'antigravity')
+                    self.assertEqual(meta['harness'], 'app')
+                    self.assertEqual(meta['model'], 'gemini-4-neon-medium')
+                    self.assertTrue(meta['fallback_used'])
 
     def test_large_tested_change_triggers_non_blocking_async_review_alert_and_cancel(self):
         sid = 'async-e2e-alert-0000-4000-8000-000000000001'
