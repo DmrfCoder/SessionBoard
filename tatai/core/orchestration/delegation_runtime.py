@@ -199,3 +199,65 @@ def build_steward_handoff_prompt(brief, senior_role, locked_spec, contract, hand
 def build_steward_re_escalation_prompt(reason, steward_role, detail, handoff_id=''):
     return (f'执行领班 {_role_label(steward_role)} 授权已撤销，handoff_id={handoff_id}。'
             f'请原高级主控裁决；原因：{reason}\n原始证据：{detail}')
+
+
+def can_auto_handoff_steward(*, team_cfg, current_role_id, coord_id, steward_active,
+                             steward_handoffs, locked_spec, wave_code_count, wave_failed,
+                             merge_failed, unanswered_followups, cancel_tasks,
+                             design_confirm_requested, turn_read_only, has_blocking_review) -> tuple[bool, str, dict]:
+    contract = extract_spec_contract(locked_spec)
+    gates = (
+        (team_cfg.get('mode') != 'dynamic', 'not_dynamic'),
+        (team_cfg.get('auto_steward_handoff', True) is False, 'auto_handoff_disabled'),
+        (team_cfg.get('execution_steward_enabled') is False, 'steward_disabled'),
+        (not coord_id or current_role_id != coord_id, 'not_senior_controller'),
+        (bool(steward_active), 'steward_active'),
+        (bool(steward_handoffs), 'already_handed_off'),
+        (not contract['file_boundaries'], 'missing_file_boundaries'),
+        (not any(command.strip() for command in contract['verify_commands']), 'missing_verify_commands'),
+        (wave_code_count < 1, 'no_code_wave'),
+        (bool(wave_failed), 'wave_failed'),
+        (bool(merge_failed), 'merge_failed'),
+        (bool(unanswered_followups), 'unanswered_followups'),
+        (bool(cancel_tasks), 'canceled_tasks'),
+        (bool(design_confirm_requested), 'design_confirmation_pending'),
+        (bool(turn_read_only), 'read_only_turn'),
+        (bool(has_blocking_review), 'blocking_review'),
+    )
+    return next(((False, reason, contract) for blocked, reason in gates if blocked),
+                (True, '', contract))
+
+
+def build_chunk_self_repair_prompt(brief, failure_detail, *, repair_round, max_rounds,
+                                   file_boundaries=()) -> str:
+    if (not isinstance(repair_round, int) or isinstance(repair_round, bool)
+            or not isinstance(max_rounds, int) or isinstance(max_rounds, bool)
+            or not 1 <= repair_round <= max_rounds <= 2):
+        raise ValueError('自修轮数必须满足 1 <= repair_round <= max_rounds <= 2')
+    return (f'{brief}\n\n块内有界自修：第 {repair_round}/{max_rounds} 轮。'
+            f'\n失败证据摘要：{str(failure_detail)[:2400]}'
+            f'\n严守文件边界：{json.dumps(list(file_boundaries), ensure_ascii=False)}。'
+            '只修本块错误并复跑原定验收；禁止弱化断言、跳过测试或降低验收标准。'
+            '遇到上游契约矛盾或需要越界时立即声明阻塞，回升原高级主控；预算耗尽不得继续自修。')
+
+
+def normalize_project_post_deploy_verify(steps) -> tuple[list[dict], str]:
+    if not isinstance(steps, list) or len(steps) > 6:
+        return [], '项目默认验收链必须为列表，最多 6 步'
+    items = []
+    for index, item in enumerate(steps, 1):
+        if not isinstance(item, dict):
+            return [], f'验收步骤 {index} 必须为对象'
+        if item.get('mode') not in ('research', 'review'):
+            return [], f'验收步骤 {index} 仅允许 research/review，只读验收禁止副作用模式'
+        step = dict(item)
+        step.pop('permission_mode', None)
+        step.pop('verify', None)
+        items.append(step)
+    if not items:
+        return [], ''
+    try:
+        normalized = worktree_guard._normalize_post_deploy_verify(json.dumps(items, ensure_ascii=False))
+    except (TypeError, ValueError) as exc:
+        return [], f'项目默认验收链无效：{exc}'
+    return [dict(item, permission_mode='read_only', verify='none') for item in normalized], ''

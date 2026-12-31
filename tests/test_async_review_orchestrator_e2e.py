@@ -78,7 +78,7 @@ class SimplifiedGateAndAsyncReviewE2ETests(unittest.TestCase):
         self._tmp.cleanup()
 
     def _init_session(self, sid: str, cfg=None):
-        team_cfg = cfg or teams.tiered_dev_preset()
+        team_cfg = dict(cfg or teams.tiered_dev_preset(), entry_role='2-2', entry_role_pinned=True)
         teams.enable_team_session(sid, team_cfg)
         self.board.sessions[sid] = {
             'session_id': sid,
@@ -326,12 +326,19 @@ class SimplifiedGateAndAsyncReviewE2ETests(unittest.TestCase):
 
         # Resolve alert -> transcript cache invalidates cleanly via async_review_rev
         alert_id = alerts[0]['alert_id']
+        review_state = teams.get_team_session(sid)['state']['async_review_state']
+        self.assertIs(review_state['blocking_alert'], True)
+        self.assertEqual(review_state['blocking_review_id'], alert_id)
+        self.assertEqual(review_state['blocking_summary'], alerts[0]['summary'])
+        self.assertEqual(review_state['blocking_turn_seq'], alerts[0]['turn_seq'])
+        self.assertTrue(team_orchestrator._blocking_async_review(sid))
         tr_before = team_orchestrator.read_team_transcript(self.board, sid, ledger_only=True)
         card_before = [m for m in tr_before['messages'] if (m.get('team_meta') or {}).get('kind') == 'async_review_alert']
         self.assertEqual(card_before[0]['team_meta']['status'], 'open')
 
         _, changed = teams.resolve_async_review_alert(sid, alert_id, status='dismissed')
         self.assertTrue(changed)
+        self.assertFalse(team_orchestrator._blocking_async_review(sid))
         tr_after = team_orchestrator.read_team_transcript(self.board, sid, ledger_only=True)
         card_after = [m for m in tr_after['messages'] if (m.get('team_meta') or {}).get('kind') == 'async_review_alert']
         self.assertEqual(card_after[0]['team_meta']['status'], 'dismissed')
@@ -399,6 +406,22 @@ class SimplifiedGateAndAsyncReviewE2ETests(unittest.TestCase):
             (e.get('meta') or {}).get('kind') == 'async_review_alert'
             for e in teams.list_ledger_entries(sid)
         ))
+
+
+    def test_clean_background_review_does_not_set_blocking_alert(self):
+        sid = 'clean-blocking-state'
+        cfg, _ = self._init_session(sid)
+        target = dict(host='antigravity', harness='app', model='gemini-review', reviewer_family='gemini',
+                      writer_families=['codex'], fallback_targets=[])
+        with patch.object(async_code_review, 'resolve_async_review_target', return_value=target):
+            job = async_code_review.schedule_async_code_review(self.board, sid, team_cfg=cfg, cwd=str(self.repo),
+                snapshot=dict(real_code_files=['app.py'], changed_lines=3, diff_text='diff --git a/app.py b/app.py'),
+                user_goal='验证', writer_models=[('gpt-test', 'codex')], trigger_reason='test', turn_seq=1,
+                runner=lambda *args, **kwargs: dict(verdict='CLEAN', summary='未发现阻断缺陷', findings=[]))
+            self.assertTrue(job)
+            self.assertTrue(_wait_until(lambda: teams.get_team_session(sid)['state'].get('async_review_state', {}).get('status') == 'clean'))
+        self.assertFalse(teams.get_team_session(sid)['state']['async_review_state'].get('blocking_alert'))
+        self.assertFalse(team_orchestrator._blocking_async_review(sid))
 
 
 if __name__ == '__main__':

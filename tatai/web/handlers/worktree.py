@@ -3071,7 +3071,9 @@ def _record_agent_deploy_handoff(board, sid, store, record, result, *, parsed=No
         merge_enabled = _auto_merge_enabled(board, current, store=store)
         enabled = merge_enabled and _auto_deploy_enabled(board, current, store=store)
         explicit = merge_enabled and _has_explicit_deploy_intent(deferred, turn_at)
-        if summary:
+        if parsed.get('rejected_reason'):
+            reason = parsed['rejected_reason']
+        elif summary:
             reason, warning = _decide_deploy_handoff(
                 current, deferred, store=store, no_changes=result.get('reason') == 'no_changes',
                 target_commit=result.get('merged_commit'), enabled=enabled, explicit=explicit,
@@ -3096,9 +3098,11 @@ def _record_agent_deploy_handoff(board, sid, store, record, result, *, parsed=No
         else:
             intent = _deploy_intent(record, 'agent_handoff', turn_at=turn_at,
                                     handoff_request_id=meta.get('auto_merge_request_id'), deploy_summary=summary)
-        if parsed.get('post_verify'):
-            intent['post_verify'] = parsed['post_verify']
-            intent['post_verify_auto_close'] = bool(parsed.get('post_verify_auto_close'))
+        if parsed.get('post_verify_declared') or parsed.get('post_verify') or parsed.get('explicit_disabled'):
+            intent.pop('post_verify_source', None)
+            for key in ('post_verify', 'post_verify_auto_close', 'post_verify_declared', 'explicit_disabled'):
+                if key in parsed:
+                    intent[key] = parsed[key]
         if parsed.get('role_id'):
             intent['role_id'] = parsed['role_id']
         if enabled and not explicit:
@@ -3108,6 +3112,11 @@ def _record_agent_deploy_handoff(board, sid, store, record, result, *, parsed=No
             turn_at or 0, intent.get('handoff_recorded_at') or 0,
             current_meta.get('last_human_turn_at') or 0, time.time(),
         )
+        try:
+            intent = worktree_integrator.snapshot_post_deploy_verify(intent, store, current['repo_root'])
+        except ValueError as exc:
+            return _record_delivery_warning(store, current, sid, 'invalid_post_verify', str(exc),
+                                            revoke_deferred=True)
         updates = {'deferred_deploy': intent, 'deploy_handoff_warning': None}
         if not keep_intent:
             updates['deferred_deploy_context'] = None
@@ -4745,6 +4754,38 @@ def post_preference(handler, path, match):
         else:
             store.set_repo_preference(root, preference)
         return 200, {'ok': True, 'repo_root': root, 'preference': preference}
+    _send(handler, action)
+
+
+def _post_deploy_verify_repo(repo):
+    root = worktree.resolve_repo_root(repo) if isinstance(repo, str) and Path(repo).is_absolute() else None
+    if not root:
+        raise WorktreeRequestError('请选择有效的项目仓库')
+    return root
+
+
+def get_post_deploy_verify(handler, path, match):
+    def action():
+        query = parse_qs(urlsplit(handler.path).query)
+        root = _post_deploy_verify_repo((query.get('repo_root') or [None])[0])
+        return 200, {'ok': True, **worktree_store(handler.server).get_repo_post_deploy_verify(root)}
+    _send(handler, action)
+
+
+def post_post_deploy_verify(handler, path, match):
+    def action():
+        from tatai.core.orchestration.delegation_runtime import normalize_project_post_deploy_verify
+
+        payload = _payload(handler)
+        root = _post_deploy_verify_repo(payload.get('repo_root'))
+        if payload.keys() - {'repo_root', 'enabled', 'steps'} or not isinstance(payload.get('enabled'), bool):
+            raise WorktreeRequestError('enabled 必须为布尔值，仅支持 repo_root、enabled、steps')
+        steps, error = normalize_project_post_deploy_verify(payload.get('steps'))
+        if error:
+            raise WorktreeRequestError(error)
+        store = worktree_store(handler.server)
+        store.set_repo_post_deploy_verify(root, payload['enabled'], steps)
+        return 200, {'ok': True, **store.get_repo_post_deploy_verify(root)}
     _send(handler, action)
 
 

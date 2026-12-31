@@ -531,6 +531,8 @@ def _callback_delivery(record, sid, callback, handoff, *, replay=False):
     if request.get('post_verify'):
         pending['post_verify'] = request['post_verify']
         pending['post_verify_auto_close'] = bool(request.get('post_verify_auto_close'))
+        if request.get('post_verify_source'):
+            pending['post_verify_source'] = request['post_verify_source']
         pending['continue_after_deploy'] = request.get('continue_after_deploy') is True
     if request.get('role_id'):
         pending['handoff_role_id'] = request['role_id']
@@ -866,6 +868,33 @@ def _is_ancestor_safe(root, ancestor, descendant):
         return False
 
 
+def snapshot_post_deploy_verify(request, store, repo_root):
+    """Freeze the selected chain; explicit declarations never fall back to defaults."""
+    from tatai.core.orchestration.delegation_runtime import normalize_project_post_deploy_verify
+
+    request = dict(request)
+    if request.get('rejected_reason'):
+        raise ValueError(request.get('warning') or request['rejected_reason'])
+    if request.get('explicit_disabled'):
+        return {**request, 'post_verify': [], 'post_verify_auto_close': False,
+                'post_verify_source': 'explicit_disabled'}
+    if request.get('post_verify_source'):
+        return request
+    if request.get('post_verify'):
+        return {**request, 'post_verify_source': 'explicit'}
+    if request.get('post_verify_declared'):
+        raise ValueError('显式后置验收链无效，不能回退项目默认验收')
+    config = store.get_repo_post_deploy_verify(repo_root)
+    steps = config.get('steps') or []
+    if not config.get('enabled') or not steps:
+        return {**request, 'post_verify_source': 'none'}
+    normalized, error = normalize_project_post_deploy_verify(steps)
+    if error:
+        raise ValueError(error)
+    return {**request, 'post_verify': normalized, 'post_verify_source': 'project_default',
+            'post_verify_auto_close': not bool(request.get('continue_after_deploy'))}
+
+
 def _source(board, record, *, job=None, handoff=None, implicit=False):
     from tatai.web.handlers import worktree as handlers
 
@@ -886,8 +915,11 @@ def _source(board, record, *, job=None, handoff=None, implicit=False):
         else {'source': 'agent_handoff', 'deploy_summary': job.get('deploy_summary') or title}
     )
     if is_implicit:
-        request = {**request, 'continue_after_deploy': False, 'post_verify': [], 'post_verify_auto_close': False}
-    snapshot = {'request': request} if (raw_request or is_implicit) else {}
+        request = {**request, 'continue_after_deploy': False, 'post_verify': [], 'post_verify_auto_close': False,
+                   'post_verify_source': 'implicit_skipped'}
+    else:
+        request = snapshot_post_deploy_verify(request, handlers.worktree_store(board), record['repo_root'])
+    snapshot = {'request': request}
     changes = job_meta.get('merge_changes')
     if not changes and record_meta.get('merged_commit') in (None, commit):
         changes = record_meta.get('last_merge_changes')
@@ -901,6 +933,7 @@ def _source(board, record, *, job=None, handoff=None, implicit=False):
         'continue_after_deploy': not is_implicit and raw_request.get('continue_after_deploy') is True,
         'post_verify': request.get('post_verify') or [],
         'post_verify_auto_close': bool(request.get('post_verify_auto_close')),
+        'post_verify_source': request.get('post_verify_source'),
         **({'role_id': request['role_id']} if request.get('role_id') else {}),
         'original_task': job_meta.get('deploy_context') or (
             record_meta.get('deferred_deploy_context') if handoff else None
@@ -2803,7 +2836,7 @@ def flush_pending_post_deploy_continuations(board, *, batch_id=None):
                     board, sid, prompt=prompt, request_id=pending['request_id'], require_idle=True,
                     user_meta={'internal_worktree_task': task_kind, 'batch_id': pending['batch_id'],
                                'batch_seq': pending['batch_seq'], 'batch_state': pending['batch_state'],
-                               **{key: pending[key] for key in ('post_verify', 'post_verify_auto_close',
+                               **{key: pending[key] for key in ('post_verify', 'post_verify_auto_close', 'post_verify_source',
                                       'continue_after_deploy', 'handoff_role_id') if key in pending}},
                     **turn_options,
                 )

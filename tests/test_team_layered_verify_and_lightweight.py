@@ -1746,7 +1746,9 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
 
     def test_e2e_install_claim_with_only_health_check_requires_execution_receipt(self):
         sid = '89d58c1d-0000-4000-8000-000000000108'
-        self._init_session(sid, teams.tiered_dev_preset())
+        cfg = teams.tiered_dev_preset()
+        cfg['single_agent_default_entry'] = False
+        self._init_session(sid, cfg)
         criterion = '必须完成本机覆盖安装并验证服务'
         teams.upsert_acceptance_items(sid, [criterion])
         item_key = teams.list_acceptance_items(sid)[0]['item_key']
@@ -1815,7 +1817,9 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
     def test_e2e_install_without_acceptance_items_uses_three_input_review(self):
         # 1) Consultation turn with zero delegation skips the binary gate
         sid_skip = '89d58c1d-0000-4000-8000-000000000120'
-        self._init_session(sid_skip, teams.tiered_dev_preset())
+        cfg = teams.tiered_dev_preset()
+        cfg['single_agent_default_entry'] = False
+        self._init_session(sid_skip, cfg)
         with patch.object(final_gate, 'evaluate') as gate_skip:
             team_orchestrator.start_team_turn(
                 self.board, sid_skip, prompt='核对当前结果',
@@ -1835,7 +1839,9 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
             'action_required': 'needs_execution',
         }
         sid = '89d58c1d-0000-4000-8000-000000000121'
-        self._init_session(sid, teams.tiered_dev_preset())
+        cfg = teams.tiered_dev_preset()
+        cfg['single_agent_default_entry'] = False
+        self._init_session(sid, cfg)
         self.assertEqual(teams.list_acceptance_items(sid), [])
         rework_instructions, gate_targets, gate_evidence = [], [], []
 

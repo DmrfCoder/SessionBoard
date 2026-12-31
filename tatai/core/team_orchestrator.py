@@ -9009,6 +9009,8 @@ def _execute_role_attempt(
                                 notified_delegation = (new_worker_sid, mode)
 
                         before_turn_kw = {}
+                        if _accepts_kwarg(_launch_or_resume_codex_worker, 'is_coordinator'):
+                            before_turn_kw['is_coordinator'] = is_coordinator
                         if _accepts_kwarg(_launch_or_resume_codex_worker, 'on_before_turn_start'):
                             before_turn_kw['on_before_turn_start'] = notify_before_turn_start
                         worker_sid, baseline_count, actual_harness = _launch_or_resume_codex_worker(
@@ -9016,7 +9018,6 @@ def _execute_role_attempt(
                             harness_override=harness_override, codex_options=codex_options,
                             **({'team_cfg': team_cfg} if company_only else {}),
                             binding_role_id=binding_role_id, dispatch_intent=dispatch_intent,
-                            is_coordinator=is_coordinator,
                             **before_turn_kw,
                         )
                     elif host == 'claude':
@@ -9379,7 +9380,7 @@ def _execute_role_attempt(
             item for item in delegations
             if item[0]['id'] == coord_id and role['id'] != coord_id
             and (item[7].get('escalate') or role['id'] == entry_id)
-        ), None) if effective_allow_escalation and allow_delegation else None
+        ), None) if effective_allow_escalation and (allow_delegation or (dynamic_controller and role['id'] == entry_id)) else None
         if upgrade:
             delegations = [(*upgrade[:7], dict(upgrade[7], escalate=True))]
         else:
@@ -9555,6 +9556,9 @@ def _execute_role_attempt(
         'phase_label': phase_label or '',
         **_role_routing_metadata(role, phase_label),
         'changed_files': changed_files,
+        **({'boundary_observed_files': teams.canonicalize_workspace_paths(
+            list(trajectory.get('edited_paths') or ()), cwd=cwd)}
+           if not step_is_read_only and norm_scope_paths else {}),
         **({'scoped_changed_files': scoped_changed_files} if scoped_changed_files is not None else {}),
         **({'external_changed_files': external_changed_files} if external_changed_files else {}),
         **({'commit_deltas': commit_deltas} if commit_deltas else {}),
@@ -9822,6 +9826,8 @@ def _record_harness_pause_checkpoint(
     dynamic_convergence_state=None,
     dynamic_wave_budget_charged=False,
     dynamic_probe_rejections=0,
+    consecutive_verify_failures=0,
+    wave_receipt_start_seq=0,
     proposal_review_rejects=0,
     delegation_parse_rejects=0,
     parse_diagnostics=None,
@@ -9886,6 +9892,8 @@ def _record_harness_pause_checkpoint(
         'pending_stage_plan': pending_stage_plan or [],
         'dynamic_resume_role_id': dynamic_resume_role_id,
         'dynamic_coordinator_role_id': dynamic_coordinator_role_id,
+        'consecutive_verify_failures': consecutive_verify_failures,
+        'wave_receipt_start_seq': wave_receipt_start_seq,
         'dynamic_remaining_delegations': list(dynamic_remaining_delegations or []),
         'dynamic_feedback_blocks': list(dynamic_feedback_blocks or []),
         **({'dynamic_architect_feedback': dict(dynamic_architect_feedback)} if dynamic_architect_feedback else {}),
@@ -11368,6 +11376,10 @@ def _audit_closing_reply(
             return True
         if meta.get('is_coordinator') is not None:
             return not meta['is_coordinator'] or meta.get('step_status') in {'failed', 'blocked'}
+        if (not meta.get('slot_id') and not teams.normalize_action_mode(meta.get('action_mode'))
+                and (entry['role_id'] in {role['id'], teams.coordinator_role_id(team_cfg), teams.entry_role_id(team_cfg)}
+                     or roles.get(entry['role_id'], {}).get('can_delegate'))):
+            return False
         return (
             entry['role_id'] != role['id'] or bool(meta.get('slot_id'))
             or bool(teams.normalize_action_mode(meta.get('action_mode')))
@@ -12798,7 +12810,7 @@ def _route_dynamic_delegation(
     if review_routed_from:
         routed['worker_binding_role_id'] = '2-2#review'
         routed['review_routed_from'] = review_routed_from
-    if role['id'] in {coordinator_id, entry_id} and action in {'plan', 'review'}:
+    if (role['id'] in {coordinator_id, entry_id} or role.get('can_delegate')) and action in {'plan', 'review'}:
         routed.setdefault('worker_binding_role_id', f"{role['id']}#{routed['action_mode']}")
     effective_rework = bool(is_revision) if is_rework is None else bool(is_rework)
     is_rework_step = bool(effective_rework or routing.get('auto_chained_from') == 'review_revise')
@@ -13893,6 +13905,70 @@ def _deflect_unsolicited_sync_reviews(root_sid, delegations, *, changed_files, c
     return kept, deferred, list(dict.fromkeys(notices))
 
 
+def _objective_verification_outcome(result):
+    """Only actual verification receipts affect the consecutive failure counter."""
+    meta = result.get('reply_meta') or {}
+    if meta.get('step_status') in ('waiting', 'canceled', 'cancelled'):
+        return ''
+    verification = meta.get('structured_verification') or result.get('verification')
+    if isinstance(verification, dict) and verification.get('command'):
+        if verification.get('failed_count', 0) > 0 or verification.get('exit_code') not in (None, 0):
+            return 'failed'
+        if verification.get('exit_code') == 0:
+            return 'passed'
+    if result.get('verification_passed', meta.get('verification_passed')) is False:
+        return 'failed'
+    text = _BENIGN_FAILURE_PHRASE_RE.sub(' ', str(result.get('clean_reply') or result.get('raw_reply') or ''))
+    if _FAILURE_SIGNAL_RE.search(text) and re.search(
+            r'tests?|pytest|unittest|assertionerror|FAILED\s*\(\s*(?:failures|errors)=|验证|测试|单测|校验|编译|构建|检查', text, re.I):
+        return 'failed'
+    if not _FAILURE_SIGNAL_RE.search(text) and _PASSING_VERIFICATION_RE.search(text):
+        return 'passed'
+    return ''
+
+
+def _steward_verified_commands(result, commands):
+    if _objective_verification_outcome(result) != 'passed':
+        return []
+    meta = result.get('reply_meta') or {}
+    verification = meta.get('structured_verification') or result.get('verification') or {}
+    evidence = str(result.get('clean_reply') or '').replace('`', '')
+    reported = str(verification.get('command') or '') if isinstance(verification, dict) else ''
+    return [command for command in commands if command.strip() and
+            (command.strip() == reported.strip() or command.strip().strip('`') in evidence)]
+
+
+def _chunk_repair_excluded(result):
+    meta = result.get('reply_meta') or {}
+    status = meta.get('step_status') or result.get('status')
+    text = str(result.get('clean_reply') or '') + str(meta.get('error') or '')
+    return bool(status in ('waiting', 'canceled', 'cancelled', 'timeout')
+                or result.get('cancel_tasks') or result.get('async_handoff')
+                or any(i.get('kind') == 'wait_or_confirm' for i in result.get('control_intents') or ())
+                or result.get('contract_conflict') or meta.get('contract_conflict')
+                or result.get('design_confirm_requested') or result.get('blocked_escalations')
+                or re.search(r'timed? out|timeout|quota|rate.limit|unavailable|额度|配额|超时|用户中止|契约矛盾|宿主不可用', text, re.I))
+
+
+def _blocking_async_review(root_sid):
+    """Open alerts survive subsequent review jobs; dismissed/resolved receipts do not block."""
+    state = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('async_review_state') or {}
+    candidates = [entry.get('meta') or {} for entry in teams.list_ledger_entries(root_sid)
+                  if (entry.get('meta') or {}).get('kind') == 'async_review_alert']
+    if state.get('blocking_alert') and not any(
+            c.get('alert_id') == state.get('blocking_review_id') for c in candidates):
+        candidates.append(state)
+    for alert in reversed(candidates):
+        if alert.get('status') in ('dismissed', 'resolved', 'clean'):
+            continue
+        findings = [f for f in alert.get('findings') or () if isinstance(f, dict)
+                    and f.get('severity') in ('P0', 'P1') and not f.get('resolved')]
+        if findings or alert.get('blocking_alert'):
+            return dict(alert, blocking_summary=alert.get('blocking_summary') or alert.get('summary') or '',
+                        findings=findings)
+    return {}
+
+
 def _run_dynamic_flow(
     board,
     root_sid,
@@ -13942,6 +14018,8 @@ def _run_dynamic_flow(
     coordinated_workflow = bool(root_req_id and root_req_id.startswith('workflow_') and team_cfg.get('mode') == 'dynamic')
     current_role = start_role
     steward_handoffs = 0
+    consecutive_verify_failures = _safe_nonneg_int((frame or {}).get('consecutive_verify_failures'))
+    wave_receipt_start_seq = _safe_nonneg_int((frame or {}).get('wave_receipt_start_seq'))
     pending_escalation_takeover = False
     if escalated_to_coordinator and current_role['id'] == coord_id and frame.get('blocked_role') is None:
         saved_takeover = frame.get('pending_escalation_takeover')
@@ -14235,6 +14313,8 @@ def _run_dynamic_flow(
             'dynamic_wave_budget_charged': wave_budget_charged,
             **({'dynamic_architect_feedback': dict(architect_feedback)} if architect_feedback else {}),
             'dynamic_probe_rejections': probe_rejections,
+            'consecutive_verify_failures': consecutive_verify_failures,
+            'wave_receipt_start_seq': wave_receipt_start_seq,
             **({'proposal_review_rejects': proposal_review_rejects} if proposal_review_rejects else {}),
             **({'delegation_parse_rejects': delegation_parse_rejects} if delegation_parse_rejects else {}),
             **({'parse_diagnostics': unresolved_delegation_diagnostics} if unresolved_delegation_diagnostics else {}),
@@ -14780,6 +14860,86 @@ def _run_dynamic_flow(
             f'本次暂缓的工单：\n{deferred_orders}'
         )
 
+    def _execute_chunk_step(board, root_sid, team_cfg, role, brief, *, _chunk_scope=(), _chunk_brief=None, **options):
+        if (team_cfg.get('mode') != 'dynamic' or team_cfg.get('chunk_self_repair_enabled', True) is False
+                or teams.normalize_action_mode(role.get('action_mode')) != 'code'):
+            return _execute_role_step(board, root_sid, team_cfg, role, brief, **options)
+        try:
+            max_rounds = min(2, max(0, int(team_cfg.get('chunk_self_repair_max_rounds', 2))))
+        except (TypeError, ValueError):
+            max_rounds = 2
+        if not max_rounds:
+            return _execute_role_step(board, root_sid, team_cfg, role, brief, **options)
+        boundaries = list(_chunk_scope or delegation_runtime.extract_spec_contract(
+            teams.latest_turn_spec(root_sid, after_seq=turn_start_seq))['file_boundaries'])
+        if not boundaries:
+            return _execute_role_step(board, root_sid, team_cfg, role, brief, **options)
+        identity = [turn_start_seq, role['id'], options.get('slice_label'), sorted(boundaries),
+                    _chunk_brief if _chunk_brief is not None else brief]
+        key = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+        def saved_state():
+            return (((teams.get_team_session(root_sid) or {}).get('state') or {}).get('chunk_repair_state') or {}).get(key) or {}
+        def persist(value):
+            with state_lock:
+                entries = dict(((teams.get_team_session(root_sid) or {}).get('state') or {}).get('chunk_repair_state') or {})
+                entries[key] = value
+                teams.update_team_state(root_sid, chunk_repair_state=entries)
+        repair_cwd = role.get('_orch_cwd') or gate_cwd
+        exclusive = not options.get('parallel_group') or os.path.realpath(repair_cwd) != os.path.realpath(gate_cwd)
+        before_chunk = _snapshot_workspace_files(repair_cwd) if exclusive else {}
+        def run_attempt(prompt, repair_round, **attempt_options):
+            # MCP must settle the attempt, not the dependency parent: a failed attempt
+            # cannot cancel the downstream DAG while the block still has repair budget.
+            parent_id = role.get('_orch_node_id') or key
+            attempt_role = dict(role, _orch_node_id=f'{parent_id}:repair:{repair_round}')
+            return _execute_role_step(board, root_sid, team_cfg, attempt_role, prompt, **attempt_options)
+        saved = saved_state()
+        repair_round = _safe_nonneg_int(saved.get('repair_round'))
+        if saved.get('pending'):
+            # Budget was reserved before the interrupted call. Resume that call, not a new attempt.
+            prompt = saved['repair_prompt']
+            persist(dict(saved, pending=True))
+            result = run_attempt(prompt, repair_round, **dict(options, resume_attach=None))
+        elif saved.get('result') and _objective_verification_outcome(saved['result']) == 'failed':
+            result = saved['result']
+        else:
+            result = run_attempt(brief, repair_round, **options)
+        while True:
+            _check_step_cancellation(options.get('stop_event'), options.get('cancel_event'))
+            observed = [*_step_changed_files(result, cwd=repair_cwd),
+                        *((result.get('reply_meta') or {}).get('boundary_observed_files') or ())]
+            if exclusive:
+                observed.extend(_diff_workspace_snapshots(before_chunk, _snapshot_workspace_files(repair_cwd)))
+            violations = delegation_runtime.detect_steward_boundary_violation(observed, boundaries)
+            if violations:
+                result.setdefault('reply_meta', {}).update(step_status='failed', chunk_boundary_violation=list(dict.fromkeys(violations)))
+            outcome = _objective_verification_outcome(result)
+            if outcome == 'failed' and boundaries:
+                result.setdefault('reply_meta', {})['step_status'] = 'failed'
+            excluded = _chunk_repair_excluded(result)
+            active_steward = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('execution_steward') or {}
+            integration_failed = active_steward.get('active') and active_steward.get('integration_required') and outcome == 'failed'
+            if violations or excluded or integration_failed or outcome != 'failed' or repair_round >= max_rounds or not boundaries:
+                result.setdefault('reply_meta', {}).update(repair_round=repair_round,
+                    chunk_contract_conflict=bool(result.get('contract_conflict') or (result.get('reply_meta') or {}).get('contract_conflict')
+                        or '契约矛盾' in str(result.get('clean_reply') or '')),
+                    chunk_repair_exhausted=bool(not excluded and outcome == 'failed' and repair_round >= max_rounds))
+                persist(dict(repair_round=repair_round, pending=False, result={
+                    k: v for k, v in result.items() if k in ('clean_reply', 'raw_reply', 'reply_meta', 'changed_files', 'verdict')}))
+                return result
+            _commit_role_reply(board, root_sid, role, result)
+            _accumulate_stage_usage([result])
+            repair_round += 1
+            prompt = delegation_runtime.build_chunk_self_repair_prompt(brief,
+                json.dumps(dict(text=result.get('clean_reply'), meta=result.get('reply_meta')), ensure_ascii=False, default=str),
+                repair_round=repair_round, max_rounds=max_rounds, file_boundaries=boundaries)
+            persist(dict(repair_round=repair_round, pending=True, repair_prompt=prompt))
+            teams.append_ledger_entry(root_sid, 'system', '编码功能块定向验证失败，原角色有界自修。', role_id=role['id'],
+                meta=dict(kind='chunk_self_repair_attempt', repair_round=repair_round, max_rounds=max_rounds,
+                          repair_key=key, node_id=role.get('_orch_node_id'), file_boundaries=boundaries))
+            board.bump_event_seq()
+            result = run_attempt(prompt, repair_round, **dict(options, resume_attach=None, force_fresh=False))
+
     def revoke_steward(reason, detail):
         nonlocal current_role, current_prompt, escalated_to_coordinator, pending_coordinator_summary
         saved = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('execution_steward') or {}
@@ -14794,6 +14954,7 @@ def _run_dynamic_flow(
                                   meta={'kind': 'steward_re_escalation', 'reason': reason, 'to_role_id': senior['id']})
         current_role, current_prompt = senior, prompt
         escalated_to_coordinator, pending_coordinator_summary = True, False
+        save_coordinator_checkpoint(current_prompt, closing=False)
         return True
 
     while budget_hops <= hop_budget or pending_coordinator_summary:
@@ -14801,9 +14962,16 @@ def _run_dynamic_flow(
         if steward_state.get('active') and current_role['id'] == steward_state.get('role_id'):
             current_role = dict(current_role, can_delegate=True, _execution_steward_active=True)
             roles_by_id[current_role['id']] = current_role
+            blocking = _blocking_async_review(root_sid)
+            if blocking and revoke_steward('后台异构审查发现实锤 P0/P1 阻塞缺陷', json.dumps(blocking, ensure_ascii=False)):
+                continue
             if (gate_rejects >= 1 or steward_state.get('rework_failures', 0) >= 2) and revoke_steward('返修或终验失败', current_prompt):
                 continue
         wave_failed = False
+        integration = None
+        if not (frame and frame.get('blocked_role')):
+            receipts = teams.list_ledger_entries(root_sid)
+            wave_receipt_start_seq = max(turn_start_seq, receipts[-1]['seq'] if receipts else 0)
         allow_escalation = not escalated_to_coordinator and coord_id in roles_by_id
         effective_allow_escalation = bool(allow_escalation and not coordinated_workflow)
         closing_step = pending_coordinator_summary
@@ -14841,7 +15009,9 @@ def _run_dynamic_flow(
             architect_feedback.clear()
             pending_coordinator_summary = False
             wave_budget_charged = False
-            can_del = (bool(current_role.get('can_delegate')) and not teams.is_manual_only_role(current_role)
+            can_del = ((bool(current_role.get('can_delegate'))
+                        or teams.is_independent_single_agent_entry(team_cfg, current_role['id']))
+                       and not teams.is_manual_only_role(current_role)
                        and len(roles_by_id) > 1)
             active_override = step_harness_override
             step_harness_override = None
@@ -14944,6 +15114,10 @@ def _run_dynamic_flow(
             first_step = False
             prior_written_snapshot = set(turn_written_files)
             step_meta = res['reply_meta']
+            verify_outcome = _objective_verification_outcome(res)
+            if verify_outcome:
+                consecutive_verify_failures = consecutive_verify_failures + 1 if verify_outcome == 'failed' else 0
+                save_coordinator_checkpoint(current_prompt, closing=closing_step)
             step_direct_written = set()
             if not initial_state.get('turn_read_only') and step_meta.get('permission_mode') in {'write', 'standard'}:
                 direct_changes = _without_ephemeral_doc_fetch_changes(
@@ -14955,13 +15129,31 @@ def _run_dynamic_flow(
                 violations = delegation_runtime.detect_steward_boundary_violation(
                     res.get('changed_files') or step_meta.get('changed_files') or [], steward_state.get('file_boundaries') or [])
                 explicit_up = any((item[7] or {}).get('escalate') for item in res.get('delegations') or [] if len(item) > 7)
-                failures = int(steward_state.get('rework_failures') or 0) + int(bool(step_meta.get('worker_error') or step_meta.get('step_status') in ('failed', 'blocked') or res.get('verdict') == 'REVISE'))
+                failed_step = bool(step_meta.get('worker_error') or step_meta.get('step_status') in ('failed', 'blocked') or res.get('verdict') == 'REVISE' or verify_outcome == 'failed')
+                failures = (int(steward_state.get('rework_failures') or 0) + 1 if failed_step else
+                            0 if verify_outcome == 'passed' else int(steward_state.get('rework_failures') or 0))
+                blocking = _blocking_async_review(root_sid)
                 teams.update_team_state(root_sid, execution_steward=dict(steward_state, rework_failures=failures))
-                reason = '越界生产文件' if violations else ('领班显式升级' if explicit_up else ('连续返修失败' if failures >= 2 else ''))
+                reason = ('后台异构审查发现实锤 P0/P1 阻塞缺陷' if blocking else '越界生产文件' if violations else
+                          '领班显式升级' if explicit_up else '领班集成验收失败' if steward_state.get('integration_required') and verify_outcome == 'failed' else
+                          '领班声明契约矛盾' if res.get('contract_conflict') or step_meta.get('contract_conflict') else '连续返修失败' if failures >= 2 else '')
                 if reason:
                     if res.get('seq') is None:
                         _commit_role_reply(board, root_sid, current_role, res)
-                    if revoke_steward(reason, str(violations) + '\n' + (res.get('clean_reply') or '')):
+                    if revoke_steward(reason, json.dumps(blocking or violations, ensure_ascii=False) + '\n' + (res.get('clean_reply') or '')):
+                        continue
+            if steward_state.get('active') and steward_state.get('integration_required') and current_role['id'] == steward_state.get('role_id'):
+                commands = steward_state.get('verify_commands') or []
+                verified = set(steward_state.get('verified_commands') or ()) | set(_steward_verified_commands(res, commands))
+                integration_green = bool(commands) and set(commands).issubset(verified)
+                teams.update_team_state(root_sid, execution_steward=dict(
+                    ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('execution_steward') or steward_state,
+                    verified_commands=sorted(verified), integration_required=not integration_green,
+                    integration_verified=integration_green))
+                if not integration_green and not res.get('delegations'):
+                    if res.get('seq') is None:
+                        _commit_role_reply(board, root_sid, current_role, res)
+                    if revoke_steward('领班缺少合龙集成验收回执', res.get('clean_reply') or ''):
                         continue
             track_step_writer(current_role, res)
             if not (res.get('delegations') or res.get('probe_directive')):
@@ -15062,7 +15254,8 @@ def _run_dynamic_flow(
                 target = teams.resolve_execution_steward_role(team_cfg, current_role['id'],
                     explicit_role_id=None if target['id'] == '__auto_steward__' else target['id'])
                 contract = delegation_runtime.extract_spec_contract(locked_spec)
-                authorized = (current_role['id'] == coord_id or current_role.get('can_delegate')) and current_role.get('permission_mode') != 'read_only'
+                authorized = (current_role['id'] == coord_id or current_role.get('can_delegate')
+                              or teams.is_independent_single_agent_entry(team_cfg, current_role['id'])) and current_role.get('permission_mode') != 'read_only'
                 if (len(delegations) != 1 or steward_handoffs or current_role.get('_execution_steward_active')
                         or not authorized or initial_state.get('turn_read_only') or res.get('design_confirm_requested')
                         or (design_confirmation_required and not design_confirmed)
@@ -15116,6 +15309,8 @@ def _run_dynamic_flow(
                     prior_written_files=prior_written_snapshot,
                     direct_written_files=step_direct_written,
                     gate_rejects=gate_rejects,
+                    is_independent_entry=teams.is_independent_single_agent_entry(team_cfg, current_role['id']),
+                    consecutive_verify_failures=consecutive_verify_failures,
                 )
                 if escalate:
                     auto_escalation_reason = esc_code
@@ -15547,6 +15742,9 @@ def _run_dynamic_flow(
                 if (audit and audit['gate_verdict'] == 'ERROR' and teams.is_company_only_team(team_cfg)
                         and audit.get('channel_error', True) is True):
                     return pause_closing_review('自动复核')
+                blocking = _blocking_async_review(root_sid)
+                if blocking and revoke_steward('后台异构审查发现实锤 P0/P1 阻塞缺陷', json.dumps(blocking, ensure_ascii=False)):
+                    continue
                 if not audit or audit['gate_verdict'] != 'REJECT':
                     commit_coordinator_reply(
                         board, root_sid, current_role, res, gate_meta=audit,
@@ -16226,12 +16424,13 @@ def _run_dynamic_flow(
                 stage_t0 = time.monotonic()
                 t0 = time.time()
                 upstream_block = delegation_runtime.build_dag_upstream_handoff_block(node.deps, dag_sub_results, dag_deflected, dag_item_map)
-                sub_res = _execute_role_step(
+                sub_res = _execute_chunk_step(
                     board,
                     root_sid,
                     team_cfg,
                     step_role,
                     d_brief,
+                    _chunk_scope=node.scope or d_pmeta.get('scope') or (),
                     upstream_handoff_context=upstream_block or None,
                     allow_delegation=False,
                     expect_verdict=bool(step_role.get('review_gate') or
@@ -16266,7 +16465,11 @@ def _run_dynamic_flow(
                 t1 = time.time()
                 sub_meta = sub_res.get('reply_meta') or {}
                 st = sub_meta.get('step_status') or ('failed' if sub_meta.get('worker_error') else 'ok')
-                if (sub_res.get('verdict') or sub_meta.get('verdict')) in ('REVISE', 'ALERT'):
+                if st in ('waiting', 'canceled', 'cancelled', 'timeout'):
+                    st = 'failed'
+                if (_receipts_have_failure_signal([{'text': sub_res.get('clean_reply'), 'meta': sub_meta}])
+                        or _objective_verification_outcome(sub_res) == 'failed'
+                        or (sub_res.get('verdict') or sub_meta.get('verdict')) in ('REVISE', 'ALERT')):
                     st = 'failed'
                 with state_lock:
                     _commit_role_reply(board, root_sid, step_role, sub_res)
@@ -16852,12 +17055,13 @@ def _run_dynamic_flow(
                 subtask = _SubtaskHandle(step_role['id'], step_role, brief, single_slice)
 
                 def run_single(_, handle):
-                    return _execute_role_step(
+                    return _execute_chunk_step(
                         board,
                         root_sid,
                         team_cfg,
                         step_role,
                         brief + batch_restart_context,
+                        _chunk_scope=single_scope, _chunk_brief=brief,
                         allow_delegation=False,
                         expect_verdict=bool(step_role.get('review_gate')),
                         step_index=total_hops + 1,
@@ -17165,12 +17369,13 @@ def _run_dynamic_flow(
                 )
                 item_t0 = time.monotonic()
                 try:
-                    sub_res = _execute_role_step(
+                    sub_res = _execute_chunk_step(
                         board,
                         root_sid,
                         team_cfg,
                         s_role,
                         b_brief + (batch_restart_context if b_idx == 0 or '【Tower 重启自动续跑 · 外部操作先核验再动作】' in batch_restart_context else ''),
+                        _chunk_scope=s_info['scope_paths'], _chunk_brief=b_brief,
                         allow_delegation=False,
                         expect_verdict=bool(s_role.get('review_gate')),
                         step_index=base_hop + 1,
@@ -17474,13 +17679,82 @@ def _run_dynamic_flow(
             _maybe_append_auto_chain()
 
         saved = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('execution_steward') or {}
+        blocking = _blocking_async_review(root_sid)
+        wave_entries = _turn_receipt_entries(root_sid, max(turn_start_seq, wave_receipt_start_seq), current_role['id'])
+        critical_chunks = [e for e in wave_entries if any((e.get('meta') or {}).get(k) for k in
+                           ('chunk_boundary_violation', 'chunk_repair_exhausted', 'chunk_contract_conflict', 'contract_conflict'))]
         if saved.get('active') and current_role['id'] == saved.get('role_id'):
             violations = delegation_runtime.detect_steward_boundary_violation(list(set(turn_written_files) - set(saved.get('baseline_written_files') or [])), saved.get('file_boundaries') or [])
             failed_wave = wave_failed or _receipts_have_failure_signal([{'text': text, 'meta': {}} for text in feedback_blocks])
-            failures = int(saved.get('rework_failures') or 0) + int(failed_wave)
-            teams.update_team_state(root_sid, execution_steward=dict(saved, rework_failures=failures))
-            if (violations or failures >= 2) and revoke_steward('越界生产文件' if violations else '连续返修失败', '\n'.join(feedback_blocks)):
+            failures = int(saved.get('rework_failures') or 0) + 1 if failed_wave else 0
+            integration_failed = saved.get('integration_required') and failed_wave
+            commands = saved.get('verify_commands') or []
+            verified = set(saved.get('verified_commands') or ())
+            for entry in wave_entries:
+                verified.update(_steward_verified_commands(dict(clean_reply=entry.get('text'), reply_meta=entry.get('meta')), commands))
+            integrated = bool(commands and saved.get('integration_required') and not failed_wave and set(commands).issubset(verified))
+            teams.update_team_state(root_sid, execution_steward=dict(saved, rework_failures=failures,
+                integration_required=bool(saved.get('integration_required') and not integrated),
+                integration_verified=bool(saved.get('integration_verified') or integrated), verified_commands=sorted(verified)))
+            reason = ('后台异构审查发现实锤 P0/P1 阻塞缺陷' if blocking else '越界生产文件' if violations else
+                      '领班集成验收失败' if integration_failed else '功能块越界或自修耗尽' if critical_chunks else
+                      '连续返修失败' if failures >= 2 else '')
+            if reason and revoke_steward(reason, json.dumps(blocking, ensure_ascii=False) + '\n' + '\n'.join(feedback_blocks)):
                 continue
+        elif critical_chunks and current_role['id'] != coord_id and coord_id in roles_by_id:
+            prompt = delegation_runtime.build_steward_re_escalation_prompt('功能块越界或自修耗尽', current_role, '\n'.join(feedback_blocks))
+            teams.append_ledger_entry(root_sid, 'handoff', prompt, role_id=current_role['id'],
+                meta=dict(kind='chunk_repair_escalation', to_role_id=coord_id))
+            teams.update_team_state(root_sid, **_automatic_sticky_updates(
+                (teams.get_team_session(root_sid) or {}).get('state') or {}, coord_id, 'auto_escalation'))
+            current_role, current_prompt = roles_by_id[coord_id], prompt
+            escalated_to_coordinator, pending_coordinator_summary = True, False
+            save_coordinator_checkpoint(current_prompt, closing=False)
+            continue
+        locked_spec = teams.latest_turn_spec(root_sid, after_seq=turn_start_seq) or ''
+        if not locked_spec:
+            bb = runtime_bridge.get_blackboard_context(root_sid).get('blackboard') or {}
+            locked_spec = bb.get('spec_text') or bb.get('contract') or '\n'.join(bb.get('contracts') or [])
+        if isinstance(locked_spec, dict):
+            locked_spec = json.dumps(locked_spec, ensure_ascii=False)
+        merge_failed = any((e.get('meta') or {}).get(k) for e in teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)
+                           for k in ('parallel_merge_conflict', 'parallel_apply_failed'))
+        merge_failed |= bool(integration is not None and not (
+            integration.get('ok', True) if isinstance(integration, dict) else getattr(integration, 'ok', True)))
+        can_handoff, _, contract = delegation_runtime.can_auto_handoff_steward(
+            team_cfg=team_cfg, current_role_id=current_role['id'], coord_id=coord_id,
+            steward_active=saved.get('active'), steward_handoffs=steward_handoffs, locked_spec=locked_spec,
+            wave_code_count=sum(item[0].get('action_mode') == 'code' or item[7].get('action_mode') == 'code' for item in delegations),
+            wave_failed=wave_failed, merge_failed=merge_failed, unanswered_followups=unanswered_followups,
+            cancel_tasks=[e for e in wave_entries if (e.get('meta') or {}).get('canceled_by_coordinator')
+                          or (e.get('meta') or {}).get('step_status') in ('waiting', 'canceled')]
+                         or ((res or {}).get('cancel_tasks') if isinstance(res, dict) else []),
+            design_confirm_requested=design_confirmation_required and not design_confirmed,
+            turn_read_only=initial_state.get('turn_read_only'), has_blocking_review=bool(blocking))
+        target = teams.resolve_execution_steward_role(team_cfg, current_role['id']) if can_handoff else None
+        if target and teams._company_delegation_allowed(team_cfg, target):
+            brief = ('功能块已合龙。必须先执行锁定契约中的端到端集成验收并提交真实验证回执；'
+                     '只有全绿才可按本轮既有授权提交、部署或收口，不新增任何副作用授权。'
+                     '集成失败、越界、契约矛盾立即交回原主控。\n'
+                     + json.dumps(contract['verify_commands'], ensure_ascii=False) + '\n' + '\n'.join(feedback_blocks))
+            pack = runtime_bridge.record_handoff_pack(root_sid, from_role=current_role['id'], to_role=target['id'],
+                brief=brief, spec_text=locked_spec, raw_reply='\n'.join(feedback_blocks), changed_files=list(turn_written_files))
+            handoff_id = pack.get('handoff_id') or uuid.uuid4().hex
+            saved = dict(active=True, role_id=target['id'], granted_by=current_role['id'], handoff_id=handoff_id,
+                spec_text=locked_spec, **contract, granted_at=time.time(), rework_failures=0,
+                baseline_written_files=list(turn_written_files), integration_required=True, auto_steward_handoff=True)
+            teams.update_team_state(root_sid, execution_steward=saved, sticky_role_id=target['id'], sticky_role_source='steward_handoff')
+            teams.append_ledger_entry(root_sid, 'handoff', brief, role_id=current_role['id'],
+                meta=dict(steward_handoff=True, auto_steward_handoff=True, handoff_id=handoff_id,
+                          to_role_id=target['id'], contract=contract))
+            current_prompt = delegation_runtime.build_steward_handoff_prompt(brief, current_role, locked_spec, contract, handoff_id)
+            current_role = dict(target, can_delegate=True, _execution_steward_active=True)
+            roles_by_id[target['id']] = current_role
+            escalated_to_coordinator, pending_coordinator_summary = False, False
+            steward_handoffs += 1
+            all_green_closing = False
+            save_coordinator_checkpoint(current_prompt, closing=False)
+            continue
         if unanswered_followups:
             closing_disqualified = True
             feedback_blocks.append('待回复的用户中途追问\n' + '\n\n'.join(unanswered_followups))
@@ -17560,7 +17834,8 @@ def _dynamic_turn_default_role_id(cfg, state, *, internal_repair=False, require_
     role_id = teams.resolve_default_role_id(cfg, state)
     if (internal_repair or require_controller) and role_id != teams.coordinator_role_id(cfg):
         role = next((r for r in teams.active_roles(cfg) if r['id'] == role_id), None)
-        if not (role and (role.get('can_delegate') or teams.is_execution_steward_role(cfg, state, role_id))):
+        if not (role and (role.get('can_delegate') or teams.is_independent_single_agent_entry(cfg, role_id)
+                             or teams.is_execution_steward_role(cfg, state, role_id))):
             return teams.entry_role_id(cfg)
     return role_id
 
@@ -18557,6 +18832,8 @@ def start_team_turn(
                         'pending_coordinator_summary': cp.get('pending_coordinator_summary') is True,
                         'wave_budget_charged': bool(cp.get('dynamic_wave_budget_charged') or legacy_wave_charged),
                         'probe_rejections': _safe_nonneg_int(cp.get('dynamic_probe_rejections')),
+                        'consecutive_verify_failures': _safe_nonneg_int(cp.get('consecutive_verify_failures')),
+                        'wave_receipt_start_seq': _safe_nonneg_int(cp.get('wave_receipt_start_seq')),
                         'architect_feedback': dict(cp.get('dynamic_architect_feedback') or {}),
                         'proposal_review_rejects': _safe_nonneg_int(cp.get('proposal_review_rejects')),
                         'delegation_parse_rejects': (

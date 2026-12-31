@@ -16,6 +16,7 @@ from tests.test_team_sticky_mention import TeamTurnSandbox
 class ManualOnlyRoutingTests(TeamTurnSandbox, unittest.TestCase):
     def setUp(self):
         super().setUp()
+        self.cfg['entry_role_pinned'] = True
         company = next(p for p in teams.default_seed_presets() if p['id'] == 'tiered-dev-company')
         self.manual = company['roles'][-1]
         self.cfg['roles'].append(deepcopy(self.manual))
@@ -209,3 +210,128 @@ class ManualOnlyRoutingTests(TeamTurnSandbox, unittest.TestCase):
         self.run_turn('@deepseek 请重试答复。', ['deepseek'], record_user_entry=False)
         self.assertIsNone(self.state().get('sticky_role_id'))
         self.run_turn('请补充一个例子。', ['2-2'])
+
+
+class SingleAgentEntryTests(unittest.TestCase):
+    def config(self):
+        return teams.validate_team_config(dict(id='generic', mode='dynamic',
+            coordinator_role='boss', entry_role='triage', roles=[
+                dict(id='boss', mention='boss', host='claude', harness='cli', model='claude-opus', level='3-1', permission_mode='write'),
+                dict(id='triage', mention='triage', host='claude', harness='cli', model='claude-sonnet', level='2-2', permission_mode='read_only'),
+                dict(id='builder', mention='builder', host='codex', harness='cli', model='aiu-gpt-6.1-sol', level='2-1', permission_mode='write'),
+                dict(id='junior', mention='junior', host='codex', harness='cli', model='gpt-6.1-sol', level='1-2', permission_mode='write')]))
+
+    def test_generic_entry_and_opt_out(self):
+        cfg = self.config()
+        self.assertEqual(teams.entry_role_id(cfg), 'builder')
+        self.assertFalse(cfg['roles'][2]['can_delegate'])
+        self.assertFalse(teams.resolve_single_agent_entry_role(cfg)['can_delegate'])
+        self.assertTrue(teams.is_independent_single_agent_entry(cfg, 'builder'))
+        self.assertEqual(teams.resolve_default_role_id(cfg), 'builder')
+        self.assertEqual(teams.resolve_active_controller_state(cfg, {})[0], 'builder')
+        for options in ({'single_agent_default_entry': False}, {'entry_role_pinned': True}, {'mode': 'pipeline'}):
+            self.assertEqual(teams.entry_role_id(dict(cfg, **options)), 'triage')
+        cfg['roles'][2]['enabled'] = False
+        cfg['roles'][3]['manual_only'] = True
+        self.assertEqual(teams.entry_role_id(cfg), 'triage')
+
+    def test_dynamic_presets_and_prompt_preservation(self):
+        for cfg in teams.default_seed_presets():
+            if cfg['id'] in ('tiered-dev', 'tiered-dev-company', 'tiered-dev-claude'):
+                self.assertEqual(cfg['entry_role'], '2-2')
+                self.assertEqual(teams.entry_role_id(dict(cfg, single_agent_default_entry=False)), '2-2')
+                self.assertEqual(teams.entry_role_id(cfg), '2-1')
+                self.assertTrue(teams.is_independent_single_agent_entry(cfg, '2-1'))
+                self.assertEqual(cfg['native_readonly_subagent_hosts'], [])
+        cfg = self.config()
+        original = deepcopy(cfg)
+        teams.resolve_single_agent_entry_role(cfg)
+        self.assertEqual(cfg, original)
+
+    def test_explicit_coordinator_entry_is_respected_without_pin(self):
+        configs = [self.config()] + [cfg for cfg in teams.default_seed_presets()
+            if cfg['id'] in ('tiered-dev', 'tiered-dev-company', 'tiered-dev-claude')]
+        for cfg in configs:
+            coord_id = teams.coordinator_role_id(cfg)
+            explicit = dict(cfg, entry_role=coord_id, single_agent_default_entry=True)
+            explicit.pop('entry_role_pinned', None)
+            original = deepcopy(explicit)
+            with self.subTest(preset=cfg['id']):
+                self.assertEqual(teams.entry_role_id(explicit), coord_id)
+                self.assertFalse(teams.is_independent_single_agent_entry(explicit, coord_id))
+                self.assertEqual(explicit, original)
+        implicit = self.config()
+        implicit.pop('entry_role')
+        self.assertEqual(teams.entry_role_id(implicit), 'builder')
+
+    def test_policy_normalization_and_archive_permissions(self):
+        cfg = self.config()
+        for value, expected in ((-3, 0), (8, 2), ('1', 1), ('bad', 2)):
+            normalized = teams.validate_team_config(dict(cfg, chunk_self_repair_max_rounds=value,
+                native_readonly_subagent_hosts=['Codex', ' codex ', '', None, 'CLAUDE']))
+            self.assertEqual(normalized['chunk_self_repair_max_rounds'], expected)
+            self.assertEqual(normalized['native_readonly_subagent_hosts'], ['codex', 'claude'])
+        role = dict(cfg['roles'][2], archive_mode='read_only')
+        self.assertEqual(teams.resolve_role_archive_mode(cfg, role, is_root_worker=True), 'coordinator_write')
+        self.assertEqual(teams.resolve_role_archive_mode(cfg, role, is_coordinator=True), 'coordinator_write')
+        self.assertEqual(teams.resolve_role_archive_mode(cfg, role), 'read_only')
+        for explicit in ('disabled', 'skip_context', 'slot_write', 'coordinator_write'):
+            for context in ({}, {'is_root_worker': True}, {'is_coordinator': True}):
+                with self.subTest(explicit=explicit, context=context):
+                    self.assertEqual(teams.resolve_role_archive_mode(cfg, dict(role, archive_mode=explicit), **context), explicit)
+        self.assertEqual(teams.resolve_role_archive_mode(cfg, dict(cfg['roles'][1], archive_mode='read_only'), is_root_worker=True), 'read_only')
+        for explicit in ('auto', None):
+            self.assertEqual(teams.resolve_role_archive_mode(cfg, dict(role, archive_mode=explicit), is_root_worker=True), 'coordinator_write')
+            self.assertEqual(teams.resolve_role_archive_mode(cfg, dict(role, archive_mode=explicit)), 'read_only')
+
+    def test_explicit_entry_sticky_overrides_proposal_owner(self):
+        cfg = self.config()
+        state = dict(sticky_role_id='builder', last_turn_was_proposal=True,
+                     last_design_coordinator_role_id='boss')
+        self.assertEqual(teams.resolve_default_role_id(cfg, state), 'builder')
+        self.assertEqual(teams.resolve_default_role_id(cfg, dict(state, sticky_role_id=None)), 'boss')
+
+    def test_manual_entry_pin_and_reset(self):
+        from tatai.web.handlers.teams import _pin_explicit_entry
+        previous = dict(entry_role='triage', entry_role_pinned=False)
+        self.assertTrue(_pin_explicit_entry({'entry_role': 'builder'}, previous)['entry_role_pinned'])
+        self.assertFalse(_pin_explicit_entry({'entry_role': 'triage'}, previous)['entry_role_pinned'])
+        self.assertFalse(_pin_explicit_entry({'entry_role': ''}, previous)['entry_role_pinned'])
+        self.assertFalse(_pin_explicit_entry({'entry_role': 'builder', 'entry_role_pinned': False}, previous)['entry_role_pinned'])
+
+    def test_independent_entry_runs_and_escalates_without_delegate_flag(self):
+        cfg = self.config()
+        role = teams.resolve_single_agent_entry_role(cfg)
+        self.assertFalse(role['can_delegate'])
+        with patch.object(teams, 'list_ledger_entries', return_value=[]):
+            prompt, _ = teams.build_worker_prompt_with_delta('single-entry', cfg, role,
+                '执行授权任务', is_coordinator=True, allow_delegation=True)
+        self.assertIn('常规单线查证→改码→自测→收口', prompt)
+        self.assertIn('escalate="true"', prompt)
+        self.assertNotIn('禁止主控代跑终验取证', prompt)
+        self.assertFalse(any('仅做局部只读调研' in line for line in prompt.splitlines()))
+
+
+class SingleAgentEntryConfigUpdateTests(TeamTurnSandbox, unittest.TestCase):
+    def test_configured_entry_change_clears_sticky_role_and_source(self):
+        cfg = dict(self.cfg, single_agent_default_entry=True, entry_role_pinned=False)
+        for target in ('3-1', '2-1'):
+            with self.subTest(entry=target):
+                teams.enable_team_session(self.sid, cfg, virtual_root=True)
+                self.assertEqual(teams.entry_role_id(cfg), '2-1')
+                teams.update_team_state(self.sid, sticky_role_id='2-2',
+                                        sticky_role_source='user_mention')
+                self.assertEqual(self.state()['sticky_role_id'], '2-2')
+                self.assertEqual(self.state()['sticky_role_source'], 'user_mention')
+                teams.update_team_session_config(self.sid, dict(cfg, entry_role=target))
+                self.assertEqual(teams.get_team_session(self.sid)['config']['entry_role'], target)
+                self.assertIsNone(self.state()['sticky_role_id'])
+                self.assertIsNone(self.state()['sticky_role_source'])
+
+    def test_unchanged_configured_entry_preserves_sticky_role_and_source(self):
+        cfg = dict(self.cfg, single_agent_default_entry=True, entry_role_pinned=False)
+        teams.enable_team_session(self.sid, cfg, virtual_root=True)
+        teams.update_team_state(self.sid, sticky_role_id='3-1', sticky_role_source='user_mention')
+        teams.update_team_session_config(self.sid, cfg)
+        self.assertEqual(self.state()['sticky_role_id'], '3-1')
+        self.assertEqual(self.state()['sticky_role_source'], 'user_mention')

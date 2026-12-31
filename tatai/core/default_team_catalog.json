@@ -186,7 +186,7 @@
     {
       "id": "tiered-dev",
       "name": "私人gemini 职级梯队",
-      "description": "@2-2 一线首接，直接答疑或处理小修，复杂任务升级 @3-1，保留桌面和真机专用通道。",
+      "description": "独立执行默认单人闭环；复杂方案、跨模块并行或高危任务上浮架构师。",
       "mode": "dynamic",
       "coordinator_role": "3-1",
       "entry_role": "2-2",
@@ -396,12 +396,17 @@
             }
           ]
         }
-      ]
+      ],
+      "single_agent_default_entry": true,
+      "auto_steward_handoff": true,
+      "chunk_self_repair_enabled": true,
+      "chunk_self_repair_max_rounds": 2,
+      "native_readonly_subagent_hosts": []
     },
     {
       "id": "tiered-dev-claude",
       "name": "私人claude 职级梯队",
-      "description": "@2-2（Fable medium）一线首接，常规研发对齐研发职级梯队节奏，复杂任务升级 @3-1（Fable high）；编码与真机仍走 GPT；终审用 Gemini Neon 独立把关。@3-1-gemini 为默认关闭的 Gemini 备援架构师。产品/工程 UI 改版或用户点名时按需派 @designer（Fable high）出规范、@ui-reviewer（Opus high）审截图。只读调研单统一走 Gemini Neon medium。",
+      "description": "独立执行默认单人闭环；复杂方案、跨模块并行或高危任务上浮架构师。",
       "mode": "dynamic",
       "coordinator_role": "3-1",
       "entry_role": "2-2",
@@ -607,12 +612,17 @@
           "optional": false,
           "prompt": "你负责对界面改动做审美与交互审查，只读不改码。逐张查看工作区 .ui-audit/ 下的终态截图，对照 .ui-audit/design-spec.md（若有）与 git diff 中的样式改动，检查：视觉层级与留白、对齐与间距一致性、色彩与对比度、字体排版、组件状态是否齐全、多屏与多端一致性、文案截断溢出、交互反馈与可用性、是否有模板化的 AI 味。可调用 jofun-app、ui-ux-pro-max 技能作为审查标准。截图缺失或覆盖不全时判 REVISE 并列出需补拍的页面与状态。PASS 用 3–5 行收口；REVISE 只列阻塞问题，每条写明截图路径、问题位置、现状与最小改法。"
         }
-      ]
+      ],
+      "single_agent_default_entry": true,
+      "auto_steward_handoff": true,
+      "chunk_self_repair_enabled": true,
+      "chunk_self_repair_max_rounds": 2,
+      "native_readonly_subagent_hosts": []
     },
     {
       "id": "tiered-dev-company",
       "name": "公司gemini 职级梯队",
-      "description": "@2-2 一线首接，直接答疑或处理小修，复杂任务升级 @3-1，保留桌面和真机专用通道。",
+      "description": "独立执行默认单人闭环；复杂方案、跨模块并行或高危任务上浮架构师。",
       "mode": "dynamic",
       "coordinator_role": "3-1",
       "entry_role": "2-2",
@@ -840,7 +850,12 @@
         "allowed_profiles": [],
         "on_unavailable": "pause",
         "allow_operator_personal_app": true
-      }
+      },
+      "single_agent_default_entry": true,
+      "auto_steward_handoff": true,
+      "chunk_self_repair_enabled": true,
+      "chunk_self_repair_max_rounds": 2,
+      "native_readonly_subagent_hosts": []
     }
   ]
 }

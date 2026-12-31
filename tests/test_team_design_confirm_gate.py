@@ -403,7 +403,7 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         self.data.mkdir(parents=True)
         self.workspace.mkdir(parents=True)
         self.stack = ExitStack()
-        self.stack.enter_context(patch.dict(os.environ, TOWER_PROPOSAL_REVIEW_ENABLED='0'))
+        self.stack.enter_context(patch.dict(os.environ, {'TOWER_PROPOSAL_REVIEW_ENABLED': '0'}))
         self.stack.enter_context(patch.object(final_gate, 'evaluate', return_value={
             'verdict': 'PASS', 'summary': '默认门禁通过', 'hard_issues': [], 'item_updates': [],
         }))
@@ -432,7 +432,7 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         self.stack.close()
         self.tmp.cleanup()
 
-    def _init_session(self, sid, *, final_gate_enabled=False):
+    def _init_session(self, sid, *, final_gate_enabled=False, single_agent_default_entry=False, auto_steward_handoff=False):
         now = time.time()
         self.board.sessions[sid] = {
             'session_id': sid,
@@ -448,6 +448,8 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
             'observed_by_board': True,
         }
         cfg = teams.tiered_dev_preset()
+        cfg['single_agent_default_entry'] = single_agent_default_entry
+        cfg['auto_steward_handoff'] = auto_steward_handoff
         cfg['final_gate']['enabled'] = final_gate_enabled
         teams.enable_team_session(sid, cfg, data_dir=self.data)
         return cfg

@@ -835,6 +835,10 @@ def schedule_async_code_review(
                         'job_id': job_id,
                         'status': 'alert',
                         'verdict': 'ALERT',
+                        'blocking_alert': True,
+                        'blocking_review_id': job_id,
+                        'blocking_summary': normalized['summary'],
+                        'blocking_turn_seq': turn_seq,
                         'updated_at': time.time(),
                     },
                 )

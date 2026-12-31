@@ -1,6 +1,6 @@
 """Schema version registry and DDL for `<DATA_DIR>/board-state.sqlite3`."""
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 DB_FILENAME = 'board-state.sqlite3'
 BACKUP_DIRNAME = 'json-backups'
 
@@ -372,6 +372,16 @@ CREATE TABLE IF NOT EXISTS todo_sink_checkpoint_state (
 );
 '''
 
+SCHEMA_V8_NAME = 'worktree_repo_post_deploy_verify'
+SCHEMA_V8_DDL = """
+CREATE TABLE IF NOT EXISTS worktree_repo_post_deploy_verify (
+    repo_root TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    steps_json TEXT NOT NULL DEFAULT '[]',
+    updated_at REAL NOT NULL
+);
+"""
+
 DATA_TABLES = (
     'observed_sessions',
     'created_threads',
@@ -387,6 +397,7 @@ DATA_TABLES = (
     'session_worktrees',
     'worktree_wait_queue',
     'worktree_repo_prefs',
+    'worktree_repo_post_deploy_verify',
     'worktree_integration_jobs',
     'worktree_repo_leases',
     'worktree_repo_integrators',
@@ -407,6 +418,7 @@ MIGRATIONS = (
     (5, SCHEMA_V5_NAME, SCHEMA_V5_DDL),
     (6, SCHEMA_V6_NAME, SCHEMA_V6_DDL),
     (7, SCHEMA_V7_NAME, SCHEMA_V7_DDL),
+    (8, SCHEMA_V8_NAME, SCHEMA_V8_DDL),
 )
 
 

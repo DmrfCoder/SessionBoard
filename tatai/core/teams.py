@@ -96,7 +96,7 @@ _COMPACT_PROPOSAL_SELF_CHECK_RULE = (
     '纯事实问答/进度/科普（无建议解法）末尾单行附 <tower-no-proposal/> 免审。'
 )
 _COMPACT_FRONTLINE_BOUNDARY_RULE = (
-    '一线边界：纯提问只答禁擅改；仅直办轻问答、只读查证与单模块小修；凡新方案、架构/机制重构、跨模块或多路编码，严禁自出方案，轻查取证后直接派单升级架构总控。'
+    '独立首接：纯提问只答禁擅改；常规单线查证→改码→自测→收口，重度只读优先同轮并发工具，原生子代理默认关闭；复杂方案、跨多模块并行、高危或专职协同升级总控。'
 )
 _COMPACT_DESIGN_CONFIRM_RULE = (
     '方案边界：纯提问先答禁擅改；已授权任务自主拍板直推验收，禁反复确认；仅明令先审、物理前提或永久不可逆破坏暂停。'
@@ -104,7 +104,7 @@ _COMPACT_DESIGN_CONFIRM_RULE = (
 _COMPACT_COORD_GOVERNANCE_RULE = (
     '梯队红线：第一性原理治本禁补丁掩盖；常规单测/小改/运维交低阶；摸底合并为 1–2 次批量只读，大范围派低阶并发；'
     '跨 ≥2 独立边界或 >4 核心文件拆 2–3 个轻重均衡小片并发，契约前置字段省略与匹配边界；'
-    '部署、浏览器与真机验收凭专职原始回执与截图收口。'
+    '看必要一手源码定盘、划可独立验收块并给合龙集成命令；契约锁定由引擎默认交领班收尾，超界/连败/P0-P1 回升。部署、浏览器与真机验收凭专职回执收口。'
 )
 _COMPACT_REVIEW_FOCUS_RULE = (
     '审查收敛：仅锚定差异包与工单边界，禁读无关大文件或外部技能文档；复审只验上轮阻塞项是否闭合严禁发散；PASS 极简确认，REVISE 只列实锤阻塞项。'
@@ -113,6 +113,7 @@ _COMPACT_WORKER_VERIFY_LOG_RULE = (
     '验证与日志：同类读查与改码合并批量完成，避免单文件碎步多轮往返；按工单档位最小跑测（禁小改跑全量）；'
     '测试用摘要参数，长日志与真机 logcat 先写临时文件再抽关键片段。'
     '工单已承载用户授权，契约与文件边界内跑定向测试→修错/补断言→复跑全绿，禁二次确认。'
+    'archive_mode=read_only 仅限制问题档案，不禁止授权改码。'
 )
 _COMPACT_OPERATOR_FALLBACK_RULE = (
     '执行与浏览器：工单已承载用户授权，范围内桌面/浏览器/终端操作直接闭环，禁二次索要确认或复读口令；Web 优先内置浏览器，异常降级临时目录无头浏览器截图落盘。'
@@ -2521,7 +2522,8 @@ def _migrate_tiered_dev_entry_archive_v1(conn, now):
     valid_roles = [role for role in roles if isinstance(role, dict) and role.get('id')]
     entry = next((role for role in valid_roles if role['id'] == '2-2'), None)
     if entry and entry.get('archive_mode') == 'read_only' and (
-        entry.get('can_delegate') is True or entry_role_id(dict(preset, roles=valid_roles)) == '2-2'
+        entry.get('can_delegate') is True
+        or str(preset.get('entry_role') or '').lstrip('@') in {entry['id'], entry.get('mention')}
     ):
         entry['archive_mode'] = 'auto'
         conn.execute(
@@ -3048,12 +3050,14 @@ def resolve_role_archive_mode(team_config, role_spec, *, is_coordinator=False, i
     """Resolve effective Problem Archive policy mode for a team role."""
     role = role_spec if isinstance(role_spec, dict) else {}
     explicit = str(role.get('archive_mode') or '').strip().lower()
-    if explicit in VALID_ARCHIVE_MODES and explicit != 'auto':
-        return explicit
     team_mode = str((team_config or {}).get('mode') or 'dynamic').strip().lower()
-    if is_root_worker or (team_mode != 'pipeline' and is_coordinator):
-        return 'coordinator_write'
-    return 'read_only'
+    root_controller = is_root_worker or (team_mode != 'pipeline' and is_coordinator)
+    if explicit == 'disabled' or (explicit in VALID_ARCHIVE_MODES and explicit != 'auto'):
+        if (explicit == 'read_only' and root_controller
+                and is_independent_single_agent_entry(team_config, role.get('id'))):
+            return 'coordinator_write'
+        return explicit
+    return 'coordinator_write' if root_controller else 'read_only'
 
 
 def supports_interactive_archive_binding(host, harness):
@@ -3314,6 +3318,21 @@ def validate_company_session_config(team_cfg):
         )
 
 
+def _normalize_single_agent_options(raw, mode):
+    options = {}
+    for key in ('single_agent_default_entry', 'auto_steward_handoff', 'chunk_self_repair_enabled'):
+        value = raw.get(key)
+        options[key] = value if isinstance(value, bool) else mode == 'dynamic'
+    options['entry_role_pinned'] = raw.get('entry_role_pinned') is True
+    options['chunk_self_repair_max_rounds'] = _normalize_stage_budget(
+        raw.get('chunk_self_repair_max_rounds'), 2, 2)
+    hosts = raw.get('native_readonly_subagent_hosts')
+    options['native_readonly_subagent_hosts'] = list(dict.fromkeys(
+        host.strip().lower() for host in (hosts if isinstance(hosts, list) else [])
+        if isinstance(host, str) and host.strip()))
+    return options
+
+
 def validate_team_config(raw):
     if not isinstance(raw, dict):
         raise ValueError('编队配置格式不正确')
@@ -3373,13 +3392,14 @@ def validate_team_config(raw):
     except (TypeError, ValueError):
         max_role_cycles = 3
     auto_resume_on_restart = raw.get('auto_resume_on_restart', True) is not False
-    return {
+    config = {
         'id': preset_id,
         'name': name,
         'description': description,
         'mode': mode,
         'coordinator_role': coordinator_role,
         'entry_role': entry_role,
+        **_normalize_single_agent_options(raw, mode),
         'max_hops': max_hops,
         'max_revisions': max_revisions,
         'max_role_cycles': max_role_cycles,
@@ -3407,6 +3427,8 @@ def validate_team_config(raw):
            if raw.get('channel_policy') is not None else {}),
         'roles': roles,
     }
+
+    return config
 
 
 def load_default_team_catalog(path=None):
@@ -3460,11 +3482,17 @@ def _changed_fields(config, baseline):
     return {key: value for key, value in config.items() if value != baseline.get(key)}
 
 
+def _configured_entry_role_id(config):
+    key = (config or {}).get('entry_role')
+    role_id = _role_id_for_key(config or {}, key) if key else None
+    return role_id or coordinator_role_id(config or {})
+
+
 def _session_overrides(config, baseline):
     overrides = _changed_fields(config, baseline)
     for key in ('id', 'roles'):
         overrides.pop(key, None)
-    for key, role_id in (('coordinator_role', coordinator_role_id), ('entry_role', entry_role_id)):
+    for key, role_id in (('coordinator_role', coordinator_role_id), ('entry_role', _configured_entry_role_id)):
         if role_id(config) == role_id(baseline):
             overrides.pop(key, None)
         else:
@@ -3510,7 +3538,7 @@ def _legacy_session_overrides(config, baseline, snapshot):
     if config['max_role_cycles'] == 6:
         overrides.pop('max_role_cycles', None)
 
-    for key, role_id in (('coordinator_role', coordinator_role_id), ('entry_role', entry_role_id)):
+    for key, role_id in (('coordinator_role', coordinator_role_id), ('entry_role', _configured_entry_role_id)):
         if role_id(config) == role_id(factory):
             overrides.pop(key, None)
 
@@ -3546,7 +3574,7 @@ def _legacy_session_overrides(config, baseline, snapshot):
         'ops': (_DAILY_DEV_V5_FACTORY_OPS_PROMPT,),
         'reviewer': (_DAILY_DEV_V4_FACTORY_REVIEWER_PROMPT,),
     }
-    if early_roles and roles.get('2-2') == early_roles['2-2'] and entry_role_id(config) == coordinator_role_id(early_tiered):
+    if early_roles and roles.get('2-2') == early_roles['2-2'] and _configured_entry_role_id(config) == coordinator_role_id(early_tiered):
         overrides.pop('entry_role', None)
     role_changes = overrides.get('roles', {})
     base_roles = _role_index(baseline)
@@ -3616,7 +3644,7 @@ def _resolve_session_config(conn, snapshot, *, presets=None):
                 # Keep a locally customized role if its template removes it.
                 roles[rid] = dict(roles.get(rid) or snapshot_roles[rid], **changes)
         merged = dict(baseline, **overrides)
-        for key, role_id in (('coordinator_role', coordinator_role_id), ('entry_role', entry_role_id)):
+        for key, role_id in (('coordinator_role', coordinator_role_id), ('entry_role', _configured_entry_role_id)):
             rid = role_id(config if key in overrides else baseline)
             if key in overrides:
                 # A session's explicit selection keeps its role available across template edits.
@@ -3775,9 +3803,8 @@ def coordinator_role_id(config):
 
 
 def entry_role_id(config):
-    key = config.get('entry_role')
-    role_id = _role_id_for_key(config, key) if key else None
-    return role_id or coordinator_role_id(config)
+    role = resolve_single_agent_entry_role(config)
+    return role['id'] if role else coordinator_role_id(config)
 
 
 def _role_level_rank(role):
@@ -3852,13 +3879,52 @@ def resolve_execution_steward_role(config, senior_role_id, *, explicit_role_id=N
                   and _company_delegation_allowed(config, r)]
     def rank(item):
         idx, r = item
-        same_quota_bucket = (r.get('host') == senior.get('host')
-                             and (r.get('harness') == senior.get('harness') or senior.get('harness') == 'cli')
-                             and _role_model_family(r) == _role_model_family(senior))
+        same_quota_bucket = _same_role_quota_bucket(r, senior)
         return (1 if same_quota_bucket else 0, 0 if r.get('permission_mode') == 'write' else 1,
                 -_role_level_rank(r), 0 if r.get('model_provider') else 1, _role_effort_rank(r), idx)
     candidates.sort(key=rank)
     return candidates[0][1] if candidates else None
+
+
+def _same_role_quota_bucket(role, senior):
+    return (role.get('host') == senior.get('host')
+            and (role.get('harness') == senior.get('harness') or senior.get('harness') == 'cli')
+            and _role_model_family(role) == _role_model_family(senior))
+
+
+def resolve_single_agent_entry_role(config):
+    """Resolve a writable independent entry without altering the user's roster."""
+    roles = [r for r in config.get('roles') or [] if r.get('enabled', True)]
+    coord = _explicit_delegation_role(roles, coordinator_role_id(config))
+    explicit_entry = _explicit_delegation_role(roles, config.get('entry_role'))
+    if explicit_entry and coord and explicit_entry['id'] == coord['id']:
+        return explicit_entry
+    entry = explicit_entry or coord
+    if (config.get('mode', 'dynamic') != 'dynamic'
+            or config.get('single_agent_default_entry') is False
+            or config.get('entry_role_pinned') is True or not entry or not coord
+            or not _same_role_quota_bucket(entry, coord)):
+        return entry
+    candidates = [(idx, role) for idx, role in enumerate(roles)
+                  if role['id'] != coord['id'] and not is_manual_only_role(role)
+                  and not role.get('review_gate') and not is_operator_role(role)
+                  and base_role_id(role['id']) not in {'qa', 'designer', 'ui-reviewer'}
+                  and role.get('permission_mode') == 'write'
+                  and _role_level_rank(role) < _role_level_rank(coord)
+                  and not _same_role_quota_bucket(role, coord)
+                  and _company_delegation_allowed(config, role)]
+    candidates.sort(key=lambda item: (-_role_level_rank(item[1]),
+        0 if item[1].get('model_provider') else 1, _role_effort_rank(item[1]), item[0]))
+    return candidates[0][1] if candidates else entry
+
+
+def is_independent_single_agent_entry(config, role_id):
+    role = resolve_single_agent_entry_role(config)
+    return bool(config.get('mode', 'dynamic') == 'dynamic'
+                and config.get('single_agent_default_entry') is not False
+                and role and role['id'] == role_id and role_id != coordinator_role_id(config)
+                and role.get('permission_mode') == 'write' and not is_manual_only_role(role)
+                and not role.get('review_gate') and not is_operator_role(role))
 
 
 def active_execution_steward(config, state):
@@ -3892,6 +3958,12 @@ def sticky_role_id(config, state=None):
 def resolve_default_role_id(config, state=None):
     cfg = config or {}
     current_state = state or {}
+    if cfg.get('mode', 'dynamic') != 'pipeline' and current_state.get('sticky_role_id'):
+        explicit_sticky = _role_id_for_key(cfg, current_state['sticky_role_id'])
+        if explicit_sticky == entry_role_id(cfg) and any(
+                r['id'] == explicit_sticky and r.get('enabled', True) and not is_manual_only_role(r)
+                for r in cfg.get('roles') or ()):
+            return explicit_sticky
     sticky = sticky_role_id(cfg, current_state)
     if sticky:
         return sticky
@@ -5402,6 +5474,8 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
                 if key in role:
                     public_role[key] = json.loads(json.dumps(role[key]))
         public_roles.append(public_role)
+    effective_entry = next((r['mention'] for r in cfg['roles']
+        if r['id'] == entry_role_id(cfg)), cfg.get('coordinator_role'))
     payload = {
         'enabled': True,
         'preset_id': cfg.get('id'),
@@ -5409,10 +5483,10 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
         'name': cfg.get('name'),
         'mode': cfg.get('mode', 'dynamic'),
         'coordinator_role': cfg.get('coordinator_role'),
-        'entry_role': cfg.get('entry_role') or cfg.get('coordinator_role'),
+        'entry_role': effective_entry,
         'sticky_role_id': sticky_id,
         'sticky_role_mention': sticky_mention,
-        'default_role': sticky_mention or cfg.get('entry_role') or cfg.get('coordinator_role'),
+        'default_role': sticky_mention or effective_entry,
         'max_hops': cfg.get('max_hops', 6),
         'max_revisions': cfg.get('max_revisions', 2),
         'max_role_cycles': cfg.get('max_role_cycles', 3),
@@ -5663,7 +5737,9 @@ def update_team_session_config(root_session_id, team_config, data_dir=None):
             check_entry_change = sticky_id is not None and 'entry_role' in team_config
             if omitted or roles_without_prompt or check_entry_change:
                 previous = _resolve_session_config(conn, json.loads(row['config_json']))
-                if check_entry_change and entry_role_id(previous) != entry_role_id(clean_cfg):
+                if check_entry_change and (
+                        entry_role_id(previous) != entry_role_id(clean_cfg)
+                        or _configured_entry_role_id(previous) != _configured_entry_role_id(clean_cfg)):
                     sticky_id = None
                 for key in omitted:
                     clean_cfg[key] = previous[key]
@@ -8281,7 +8357,9 @@ def build_worker_prompt_with_delta(
     other_roles = [r for r in roles if r['id'] != role_spec['id'] and not is_manual_only_role(r)]
     coord_id = coordinator_role_id(team_config)
     entry_id = entry_role_id(team_config)
-    is_first_line = is_coordinator and role_spec['id'] == entry_id and entry_id != coord_id
+    is_first_line = bool(is_coordinator and role_spec['id'] != coord_id and (
+        role_spec['id'] == entry_id or role_spec.get('level') == '2-2'
+        or role_spec.get('permission_mode') == 'read_only'))
     is_architect = is_architect_coordinator(
         team_config, role_spec, is_coordinator=is_coordinator, effective_level=effective_level,
     )
@@ -8682,7 +8760,7 @@ def build_worker_prompt_with_delta(
         if archive_mode == 'skip_context':
             archive_note = "问题档案上下文由档案插件自动静默管理（当前角色为 skip_context，自动跳过问题档案注入，无需也不要自行绑定或写入档案）。"
         elif archive_mode == 'read_only':
-            archive_note = "问题档案上下文由档案插件自动静默管理（当前角色为 read_only，自动只读继承主控会话问题档案，无需也不要弹窗绑定或独立写回档案）。"
+            archive_note = "问题档案上下文由档案插件自动静默管理（当前角色为 read_only，自动只读继承主控会话问题档案，无需也不要弹窗绑定或独立写回档案；archive_mode=read_only 仅限制问题档案，绝不禁止按授权编辑工作区代码）。"
         elif archive_mode == 'slot_write':
             archive_note = "问题档案上下文由档案插件自动静默管理（当前角色为 slot_write，由系统按槽位静默维护，无需弹窗确认）。"
         else:
@@ -8706,7 +8784,7 @@ def build_worker_prompt_with_delta(
     if clean_upstream:
         parts.append(clean_upstream)
 
-    if is_first_line:
+    if is_first_line and not is_independent_single_agent_entry(team_config, role_spec['id']):
         researcher = next((r for r in downward_roles if r['id'] == '1-2'), None) or next(
             (r for r in downward_roles if r['id'] == 'researcher'), None,
         ) or next(
@@ -8739,6 +8817,14 @@ def build_worker_prompt_with_delta(
         elif not allow_escalation:
             first_line_protocol += f'本轮禁止向架构总控 @{coord_m} 升级交棒或直接派单；遇到超界任务说明阻塞。'
         parts.append(first_line_protocol)
+
+    if is_first_line and is_independent_single_agent_entry(team_config, role_spec['id']):
+        coord = next((r for r in roles if r['id'] == coord_id), None)
+        parts.append(_COMPACT_FRONTLINE_BOUNDARY_RULE)
+        if coord and allow_escalation and allow_delegation:
+            parts.append(f'复杂任务带齐一手证据与边界，单发 <tower-delegate to="{coord["mention"]}" escalate="true">升级交接</tower-delegate>。')
+        elif not allow_escalation:
+            parts.append('本轮禁止升级交棒；超界说明阻塞。')
 
     if is_coordinator:
         operator = active_operator_role(team_config)
@@ -8786,6 +8872,8 @@ def build_worker_prompt_with_delta(
                 '若已触发显式审查且过审，后续仅微调纯测试/文档且全绿直接收口；写过代码禁自审，禁 1 对 1 拆冷审。已定位缺陷/竞态一次修复，禁零改动重跑只读测试。'
             )
             + (
+                '独立入口自行完成授权改码与定向自测；浏览器、真机、安装部署仍交专职凭回执收口。'
+                if is_first_line and is_independent_single_agent_entry(team_config, role_spec['id']) else
                 '禁止主控代跑终验取证（含浏览器、回测）。安装/部署/浏览器/真机须派专职，凭原始回执（含 .ui-audit/ 截图）收口。'
                 if is_tiered_coord else
                 '禁止主控代跑终验取证：严禁主控亲自代跑浏览器或回测脚本后直接写进结单总结，'
@@ -8793,7 +8881,9 @@ def build_worker_prompt_with_delta(
             )
         )
     if (allow_probe and is_coordinator and team_config.get('mode') == 'dynamic'
-            and allow_delegation and role_spec.get('can_delegate') and not expect_verdict
+            and allow_delegation
+            and (role_spec.get('can_delegate') or is_independent_single_agent_entry(team_config, role_spec['id']))
+            and not expect_verdict
             and action != 'review' and not role_spec.get('review_gate')):
         if is_tiered_coord:
             parts.append(
@@ -8867,7 +8957,7 @@ def build_worker_prompt_with_delta(
             + extra_hints
         )
     if is_coordinator and role_spec['id'] == coordinator_role_id(team_config) and resolve_execution_steward_role(team_config, role_spec['id']):
-        parts.append('契约锁定可派 `to="auto" handoff="steward"` 交执行与全绿收口；越界/失败回升。')
+        parts.append('契约与验收命令锁定后由引擎默认交执行领班合龙集成验收与收口；越界/连续失败/P0-P1 回升。')
     if is_coordinator and not design_confirm_mode:
         parts.append(
             '方案确认：无改动指令的提问/讨论先答，禁派单改码部署。'
@@ -8906,7 +8996,7 @@ def build_worker_prompt_with_delta(
         entry_m = entry['mention'] if entry else ''
         handoff = f'收到 @{entry_m} 升级交棒或点名后' if entry else '直接接单后'
         entry_scope = (
-            f'@{entry_m} 仅做局部只读调研（mode="research"）或独立审查（mode="review"），禁止转包主方案。'
+            f'@{entry_m} 按授权负责独立实现与自测；高阶亲看必要一手源码定盘，不转包主方案。'
             if entry else ''
         )
         parts.append(

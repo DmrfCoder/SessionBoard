@@ -306,7 +306,7 @@ def _subagent_type(tool_name, tool_input):
     if not isinstance(tool_name, str) or not isinstance(tool_input, dict):
         return ''
     name = re.split(r'__|\.', tool_name.strip().lower())[-1]
-    if name not in ('invoke_subagent', 'task', 'agent'):
+    if name not in ('invoke_subagent', 'task', 'agent', 'spawn_agent'):
         return ''
     values = [tool_input.get(key) for key in
               ('TypeName', 'type_name', 'subagent_type', 'agent_type', 'name')]
@@ -315,7 +315,7 @@ def _subagent_type(tool_name, tool_input):
         return 'browser'
     if 'self' in normalized:
         return 'self'
-    return ''
+    return 'self' if name == 'spawn_agent' else ''
 
 
 def _is_browser_tool(tool_name, tool_input):
@@ -456,6 +456,8 @@ def _payload(board, event, provider, host_root):
         team and (
             role_id in coordinator_ids
             or entry_acting_as_coordinator
+            or (active_is_coord is True and active_role_id == role_id
+                and host_root == state.get('active_worker_sid'))
             or (host_root == team_root and config.get('mode') == 'pipeline')
         )
     )
@@ -1501,7 +1503,7 @@ def request_policy(board, event, *, require_response=False):
     local_block = None
     operator_mention = payload.get('team_operator_mention')
     browser_block = (
-        name == 'PreToolUse' and payload['is_team_session'] and payload['is_coordinator']
+        name == 'PreToolUse' and payload['is_team_session']
         and payload['team_role_id'] not in teams._OPERATOR_ROLE_IDS and operator_mention
         and _is_browser_tool(payload['tool_name'], payload['tool_input'])
     )
@@ -1511,6 +1513,9 @@ def request_policy(board, event, *, require_response=False):
             f'<tower-delegate to="{operator_mention}">浏览器操作任务</tower-delegate>'
             f' 委派给 @{operator_mention}。'
         )
+    elif (name == 'PreToolUse' and payload['is_team_session']
+          and tool == 'spawnagent'):
+        local_block = '原生子代理尚未通过只读、隔离与用量验收，当前保持关闭；请使用同轮并发只读工具或 Tower 编队派单。'
     elif name == 'PreToolUse' and read_only and (
         tool in _FILE_MUTATING_TOOLS
         or _subagent_type(payload['tool_name'], payload['tool_input']) in ('self', 'browser')

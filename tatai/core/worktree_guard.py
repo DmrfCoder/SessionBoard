@@ -166,7 +166,8 @@ _HANDOFF_BLOCK = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _POST_DEPLOY_VERIFY_BLOCK = re.compile(
-    rf'<{POST_DEPLOY_VERIFY_TAG}>(?P<payload>.*?)</{POST_DEPLOY_VERIFY_TAG}>',
+    rf'<{POST_DEPLOY_VERIFY_TAG}(?P<attrs>(?:[ \t]+{_HANDOFF_ATTRIBUTE.pattern})*)[ \t]*'
+    rf'(?:/>(?P<empty>)|>(?P<payload>.*?)</{POST_DEPLOY_VERIFY_TAG}>)',
     re.IGNORECASE | re.DOTALL,
 )
 _POST_DEPLOY_VERIFY_MARKER = re.compile(
@@ -511,7 +512,8 @@ def _normalize_post_deploy_verify(payload):
 def _deploy_handoff(text):
     """Read a standalone trailing handoff and explain rejected protocol declarations."""
     empty = {'summary': '', 'continue_after_deploy': False, 'post_verify': [],
-             'post_verify_auto_close': False, 'rejected_reason': '', 'warning': ''}
+             'post_verify_auto_close': False, 'post_verify_declared': False, 'explicit_disabled': False,
+             'rejected_reason': '', 'warning': ''}
     if not isinstance(text, str) or WORKTREE_CONTEXT_MARKER in text:
         return empty, None
     prose = _request_prose(text)
@@ -535,12 +537,24 @@ def _deploy_handoff(text):
     post_verify = []
     markers = list(_POST_DEPLOY_VERIFY_MARKER.finditer(summary))
     if markers:
+        empty['post_verify_declared'] = True
         blocks = list(_POST_DEPLOY_VERIFY_BLOCK.finditer(summary))
-        if len(markers) != 2 or len(blocks) != 1:
+        if (len(blocks) != 1 or len(markers) != (1 if blocks[0]['empty'] is not None else 2)):
             return rejected('invalid_post_verify', '后置验收链必须完整闭合且仅允许一处，不能嵌套。')
         block = blocks[0]
         try:
-            post_verify = _normalize_post_deploy_verify(block['payload'])
+            attrs = list(_HANDOFF_ATTRIBUTE.finditer(block['attrs']))
+            if len(attrs) > 1 or any(attr['name'].lower() != 'disabled' for attr in attrs):
+                raise ValueError('invalid disabled attribute')
+            disabled = attrs[0]['value'].strip("\"'").lower() if attrs else 'false'
+            if disabled not in {'true', 'false', '1', '0', 'yes', 'no'}:
+                raise ValueError('invalid disabled value')
+            empty['explicit_disabled'] = disabled in {'true', '1', 'yes'}
+            if empty['explicit_disabled']:
+                if (block['payload'] or '').strip().lower() not in {'', 'none', 'off', '[]'}:
+                    raise ValueError('disabled declaration contains steps')
+            else:
+                post_verify = _normalize_post_deploy_verify(block['payload'])
         except (ValueError, TypeError, RecursionError):
             return rejected('invalid_post_verify', '后置验收链 JSON 或只读步骤、依赖关系无效。')
         summary = (summary[:block.start()] + summary[block.end():]).strip()
@@ -559,7 +573,7 @@ def _deploy_handoff(text):
     continue_after_deploy = continuations in (['true'], ['1'], ['yes'])
     return {**empty, 'summary': summary[:1200], 'continue_after_deploy': continue_after_deploy,
             'post_verify': post_verify,
-            'post_verify_auto_close': (auto_close[0] in {'true', '1', 'yes'} if auto_close
+            'post_verify_auto_close': not empty['explicit_disabled'] and (auto_close[0] in {'true', '1', 'yes'} if auto_close
                                        else bool(post_verify) and not continue_after_deploy)}, match
 
 
@@ -631,7 +645,8 @@ def parse_worktree_delivery_decision(text):
         decision.update(rejected_reason='conflicting_tags', warning='交付交接未生效：不能同时输出合回标签与部署交接标签。')
     elif deploy['summary']:
         decision.update(action='deploy', summary=deploy['summary'], continue_after_deploy=deploy['continue_after_deploy'],
-                        post_verify=deploy['post_verify'], post_verify_auto_close=deploy['post_verify_auto_close'])
+                        post_verify=deploy['post_verify'], post_verify_auto_close=deploy['post_verify_auto_close'],
+                        post_verify_declared=deploy['post_verify_declared'], explicit_disabled=deploy['explicit_disabled'])
     elif merge['requested']:
         decision.update(action='merge', summary=merge['summary'])
     elif rejected := next((parsed for parsed in (deploy, merge) if parsed['rejected_reason']), None):

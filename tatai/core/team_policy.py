@@ -356,6 +356,8 @@ def should_auto_escalate_frontline_step(
     prior_written_files=(),
     direct_written_files=(),
     gate_rejects=0,
+    is_independent_entry: bool = False,
+    consecutive_verify_failures: int = 0,
 ) -> tuple[bool, str, str]:
     """Decide from structured signals and objective planned/actual repository changes."""
     if has_spec:
@@ -364,6 +366,9 @@ def should_auto_escalate_frontline_step(
         return (True, 'frontline_design_confirm', '一线发起方案确认，由架构总控接手。')
 
     code_delegations = [d for d in mutating_delegations if d.get('action_mode') != 'ops']
+    if is_independent_entry:
+        return _independent_entry_escalation(
+            code_delegations, prior_written_files, direct_written_files, consecutive_verify_failures)
     direct_paths = tuple(direct_written_files or ())
     direct_real = real_code_files_for_async_review(direct_paths)
     if not code_delegations and not direct_real:
@@ -398,6 +403,24 @@ def should_auto_escalate_frontline_step(
             return (True, 'frontline_senior_high_risk_code', '主力研发编码涉及高敏路径，由架构总控定方案。')
         return (True, 'frontline_high_risk_code', '一线直接写入或拟派编码涉及高敏路径，由架构总控定方案。')
     return (False, '', '')
+
+
+def _independent_entry_escalation(code_delegations, prior_paths, direct_paths, failures):
+    all_paths = [*(prior_paths or ()), *(direct_paths or ())]
+    for delegation in code_delegations:
+        all_paths.extend(delegation.get('scope_paths') or ())
+    real_files = set(real_code_files_for_async_review(all_paths))
+    if failures >= 2:
+        return True, 'independent_repeated_verify_failure', '连续两次验收失败，由高级主控接手。'
+    if len(code_delegations) >= 2:
+        return True, 'frontline_multi_slice_code', '本波多路编码委派，由高级主控统筹。'
+    if len(real_files) >= 5:
+        return True, 'frontline_scope_exceeds_small_fix', '累计生产源码达到五个文件，由高级主控统筹。'
+    if len(extract_code_subsystems(real_files)) >= 3:
+        return True, 'frontline_cross_subsystem_code', '源码跨三个子系统，由高级主控统筹。'
+    if has_high_risk_changed_files(all_paths) or has_sensitive_changes(all_paths):
+        return True, 'frontline_high_risk_code', '改动涉及高危或高敏路径，由高级主控定方案。'
+    return False, '', ''
 
 
 def should_trigger_async_code_review(

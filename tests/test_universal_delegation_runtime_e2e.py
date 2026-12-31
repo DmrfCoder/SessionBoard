@@ -64,7 +64,7 @@ class PureRuntimeTests(unittest.TestCase):
         self.assertTrue(runtime.resolve_post_deploy_verify_nodes([dict(id='v', brief='x')], [dict(roles[0], manual_only=True)], {})[1])
 
 
-class RuntimeE2ETests(TeamTurnSandbox, unittest.TestCase):
+class RuntimeSandbox(TeamTurnSandbox):
     def setUp(self):
         super().setUp()
         self.board.read_markers = {}
@@ -101,6 +101,7 @@ class RuntimeE2ETests(TeamTurnSandbox, unittest.TestCase):
         return completed_archive
 
 
+class RuntimeE2ETests(RuntimeSandbox, unittest.TestCase):
     def test_periodic_inspector_intercepts_all_catalogs_and_flat(self):
         for cfg in self.configs():
             self.install_config(cfg)
@@ -396,3 +397,314 @@ class RuntimeE2ETests(TeamTurnSandbox, unittest.TestCase):
                     post_verify=[dict(id='v', to='sensor', mode='ops', brief='核验')], post_verify_auto_close=True))
         verify.assert_not_called()
         dynamic.assert_not_called()
+
+
+class MilestoneEngineE2ETests(RuntimeSandbox, unittest.TestCase):
+    """Engine paths use real isolated storage with deterministic worker receipts."""
+    def flat_runtime_config(self):
+        cfg = RuntimeE2ETests.flat_runtime_config(self)
+        cfg['entry_role_pinned'] = True
+        return cfg
+
+    def test_independent_entry_explicit_and_objective_escalation(self):
+        for variant in ('four', 'five', 'risk', 'explicit', 'twice', 'reset'):
+            with self.subTest(variant=variant):
+                cfg = dict(self.flat_runtime_config(), entry_role='builder')
+                self.install_config(cfg)
+                attempts = 0
+                def worker(role, prompt, instr):
+                    nonlocal attempts
+                    if role['id'] == 'lead':
+                        return ('接管完成。<tower-no-proposal/>', None)
+                    attempts += 1
+                    if variant == 'explicit':
+                        return ('<tower-delegate to="lead" escalate="true">请接管</tower-delegate>', None)
+                    if variant in ('twice', 'reset'):
+                        return ('测试失败 FAILED (failures=1)' if variant == 'twice' or attempts == 1 else 'Ran 3 tests in 0.01s OK', None)
+                    paths = ['src/mod%d.py' % i for i in range(4 if variant == 'four' else 5)]
+                    if variant == 'risk': paths = ['src/auth.py']
+                    for path in paths:
+                        target = self.workspace / path
+                        target.parent.mkdir(exist_ok=True)
+                        target.write_text('value = 1')
+                    return ('Ran 3 tests in 0.01s OK', None)
+                calls = Mock(side_effect=worker)
+                # Force one same-turn retry of a true failed verification, not a model gate count.
+                def audit(*args, **kwargs):
+                    return dict(gate_verdict='REJECT', summary='定向验证失败', hard_issues=[], item_updates=[]) if attempts == 1 and variant in ('twice', 'reset') else None
+                with patch.object(engine, '_audit_closing_reply', side_effect=audit), \
+                        patch.object(engine, '_closing_deterministic_issue', return_value=True), \
+                        patch.object(engine, '_gate_rework_instruction', return_value='复跑定向测试'):
+                    self.run_inline(calls, prompt='完成局部修改')
+                ids = [c.args[0]['id'] for c in calls.call_args_list]
+                self.assertEqual('lead' in ids, variant in ('five', 'risk', 'explicit', 'twice'), (variant, ids))
+                for path in self.workspace.rglob('*.py'): path.unlink()
+
+    def test_chunk_dag_repair_success_exhaustion_and_disabled(self):
+        for variant in ('green', 'exhausted', 'disabled', 'timeout', 'contract', 'waiting', 'quota'):
+            with self.subTest(variant=variant):
+                self.install_config(dict(self.flat_runtime_config(), chunk_self_repair_enabled=variant != 'disabled'))
+                issued = False
+                attempts = 0
+                def worker(role, prompt, instr):
+                    nonlocal issued, attempts
+                    if role['id'] == 'lead':
+                        if issued: return ('已核对回执。<tower-no-proposal/>', None)
+                        issued = True
+                        return ('<tower-delegate to="builder" id="build" mode="code" scope="src/a.py">实现并测试</tower-delegate>\n'
+                                '<tower-delegate to="sensor" id="check" mode="ops" depends_on="build">检查产物</tower-delegate>', None)
+                    if role['id'] == 'builder':
+                        attempts += 1
+                        if attempts > 1:
+                            self.assertIn('块内有界自修', prompt)
+                            self.assertIn('FAILED', prompt)
+                        if variant == 'green' and attempts > 1:
+                            return ('Ran 3 tests in 0.01s OK', None)
+                        return ('测试失败 FAILED (failures=1)' + ('<tower-step-status>waiting</tower-step-status>' if variant == 'waiting' else ' quota exhausted' if variant == 'quota' else '') + (' TimeoutError' if variant == 'timeout' else ' 契约矛盾' if variant == 'contract' else ''), None)
+                    return ('检查通过', None)
+                calls = Mock(side_effect=worker)
+                self.run_inline(calls, prompt='完成功能块', request_id='repair-' + variant)
+                ids = [c.args[0]['id'] for c in calls.call_args_list]
+                self.assertEqual(attempts, 2 if variant == 'green' else 3 if variant == 'exhausted' else 1)
+                self.assertEqual(ids.count('sensor'), 1 if variant == 'green' else 0)
+                events = [e['meta'] for e in teams.list_ledger_entries(self.sid) if e['meta'].get('kind') == 'chunk_self_repair_attempt']
+                self.assertEqual([e['repair_round'] for e in events], [1] if variant == 'green' else [1, 2] if variant == 'exhausted' else [])
+                if variant == 'green': self.assertEqual(ids.count('lead'), 2)
+
+    def test_chunk_normal_wave_repairs_before_settlement(self):
+        for parallel in (False, True):
+            self.install_config(self.flat_runtime_config())
+            issued = False
+            attempts = {}
+            def worker(role, prompt, instr):
+                nonlocal issued
+                if role['id'] == 'lead':
+                    if issued: return ('完成收口。<tower-no-proposal/>', None)
+                    issued = True
+                    return ('<tower-delegate to="builder" mode="code" scope="src/a.py">块一测试</tower-delegate>' +
+                            ('\n<tower-delegate to="sensor" mode="code" scope="src/b.py">块二测试</tower-delegate>' if parallel else ''), None)
+                attempts[role['id']] = attempts.get(role['id'], 0) + 1
+                return ('测试失败 FAILED (failures=1)' if attempts[role['id']] == 1 else 'Ran 3 tests in 0.01s OK', None)
+            calls = Mock(side_effect=worker)
+            self.run_inline(calls, prompt='开发局部功能')
+            self.assertEqual(attempts, {'builder': 2, **({'sensor': 2} if parallel else {})})
+            self.assertEqual([c.args[0]['id'] for c in calls.call_args_list].count('lead'), 2)
+
+    def test_auto_steward_handoff_integrates_and_failure_revokes(self):
+        for variant in ('green', 'repair_green', 'dag_green', 'integration_failure', 'delegated_integration_failure', 'missing_verification', 'wrong_verification', 'disabled', 'blocking'):
+            with self.subTest(variant=variant):
+                self.install_config(dict(self.flat_runtime_config(), auto_steward_handoff=variant != 'disabled'))
+                issued = False
+                attempts = {}
+                spec = '<tower-spec>\n## 文件边界\n- src/a.py\n- src/b.py\n## 验收命令\n- python -m unittest\n</tower-spec>'
+                def worker(role, prompt, instr):
+                    nonlocal issued
+                    if role['id'] == 'lead':
+                        if issued: return ('主控核验完成。<tower-no-proposal/>', None)
+                        issued = True
+                        orders = (spec + '\n<tower-delegate to="builder" id="a" mode="code" scope="src/a.py">块一</tower-delegate>\n'
+                                  '<tower-delegate to="sensor" id="b" mode="code" scope="src/b.py">块二</tower-delegate>')
+                        if variant == 'dag_green': orders += '\n<tower-delegate to="sensor" id="c" mode="ops" depends_on="a,b">合龙检查</tower-delegate>'
+                        return (orders, None)
+                    if role.get('_execution_steward_active'):
+                        self.assertIn('端到端集成验收', prompt)
+                        self.assertTrue(self.state()['execution_steward']['integration_required'])
+                        if variant == 'delegated_integration_failure':
+                            return ('<tower-delegate to="sensor" mode="code" scope="src/b.py">集成验证</tower-delegate>', None)
+                        return ('集成测试失败 FAILED (failures=1)' if variant == 'integration_failure' else
+                                '已经完成收口' if variant == 'missing_verification' else
+                                'unrelated test: Ran 1 test in 0.01s OK' if variant == 'wrong_verification' else 'python -m unittest: Ran 9 tests in 0.01s OK', None)
+                    if variant == 'repair_green' and role.get('action_mode') == 'code':
+                        attempts[role['id']] = attempts.get(role['id'], 0) + 1
+                        if attempts[role['id']] == 1: return ('测试失败 FAILED (failures=1)', None)
+                    if variant == 'delegated_integration_failure' and instr == '集成验证':
+                        return ('集成测试失败 FAILED (failures=1)', None)
+                    if variant == 'blocking': self.install_blocking_alert()
+                    return ('Ran 3 tests in 0.01s OK', None)
+                calls = Mock(side_effect=worker)
+                self.run_inline(calls, prompt='按契约实现')
+                events = [e['meta'] for e in teams.list_ledger_entries(self.sid) if e['meta'].get('auto_steward_handoff')]
+                self.assertEqual(len(events), 0 if variant in ('disabled', 'blocking') else 1)
+                self.assertEqual([c.args[0]['id'] for c in calls.call_args_list].count('lead'), 1 if variant in ('green', 'repair_green', 'dag_green') else 2)
+                if variant in ('integration_failure', 'delegated_integration_failure', 'missing_verification', 'wrong_verification'):
+                    self.assertTrue(any(e['meta'].get('kind') == 'steward_re_escalation' for e in teams.list_ledger_entries(self.sid)))
+
+    def install_blocking_alert(self):
+        meta = dict(kind='async_review_alert', alert_id='p1-proof', severity='P1', status='open',
+                    summary='越界缺陷证据', findings=[dict(severity='P1', file='src/a.py', reason='确凿缺陷')])
+        teams.append_ledger_entry(self.sid, 'system', '越界缺陷证据', meta=meta)
+        teams.update_team_state(self.sid, async_review_state=dict(meta, status='alert', blocking_alert=True,
+            blocking_review_id='p1-proof', blocking_summary='越界缺陷证据', blocking_turn_seq=1))
+
+    def test_blocking_async_review_revokes_steward_before_and_after_step(self):
+        for variant in ('before', 'during', 'dismissed'):
+            self.install_config(self.flat_runtime_config())
+            teams.update_team_state(self.sid, execution_steward=dict(active=True, role_id='builder', granted_by='lead',
+                handoff_id='grant', spec_text='locked', file_boundaries=['src'], rework_failures=0),
+                sticky_role_id='builder', sticky_role_source='steward_handoff')
+            if variant != 'during': self.install_blocking_alert()
+            if variant == 'dismissed': teams.resolve_async_review_alert(self.sid, 'p1-proof', status='dismissed')
+            def worker(role, prompt, instr):
+                if role['id'] == 'builder' and variant == 'during': self.install_blocking_alert()
+                if role['id'] == 'lead': self.assertIn('确凿缺陷', prompt)
+                return ('Ran 3 tests in 0.01s OK <tower-no-proposal/>', None)
+            calls = Mock(side_effect=worker)
+            self.run_inline(calls, prompt='继续推进', record_user_entry=False)
+            self.assertEqual([c.args[0]['id'] for c in calls.call_args_list],
+                ['lead'] if variant == 'before' else ['builder', 'lead'] if variant == 'during' else ['builder'])
+
+    def test_repair_boundary_violation_stops_and_wakes_senior(self):
+        cfg = dict(self.flat_runtime_config(), entry_role='builder')
+        self.install_config(cfg)
+        def worker(role, prompt, instr):
+            if role['id'] == 'lead': return ('接管越界。<tower-no-proposal/>', None)
+            if role['id'] == 'builder':
+                return ('<tower-delegate to="sensor" mode="code" scope="src/allowed.py">测试本块</tower-delegate>', None)
+            (self.workspace / 'src').mkdir(exist_ok=True)
+            (self.workspace / 'src/allowed.py').write_text('allowed = True')
+            (self.workspace / 'outside.py').write_text('outside = True')
+            return ('测试失败 FAILED (failures=1)', None)
+        calls = Mock(side_effect=worker)
+        self.run_inline(calls, prompt='执行功能块')
+        self.assertEqual([c.args[0]['id'] for c in calls.call_args_list], ['builder', 'sensor', 'lead'])
+        self.assertFalse(any(e['meta'].get('kind') == 'chunk_self_repair_attempt' for e in teams.list_ledger_entries(self.sid)))
+
+    def test_restart_retains_reserved_second_repair_and_cancels_downstream(self):
+        self.install_config(self.flat_runtime_config())
+        attempts = 0
+        issued = False
+        def worker(role, prompt, instr):
+            nonlocal attempts, issued
+            if role['id'] == 'lead':
+                if issued: return ('回执处理完成。<tower-no-proposal/>', None)
+                issued = True
+                return ('<tower-delegate to="builder" id="build" mode="code" scope="src/a.py">本块测试</tower-delegate>\n'
+                        '<tower-delegate to="sensor" id="next" mode="ops" depends_on="build">检查产物</tower-delegate>', None)
+            attempts += 1
+            return ('测试失败 FAILED (failures=1)', None)
+        calls = Mock(side_effect=worker)
+        original = engine._execute_role_step
+        def interrupt(*args, **kwargs):
+            if args[3]['id'] == 'builder' and '第 2/2 轮' in args[4]:
+                raise InterruptedError('simulated service restart')
+            return original(*args, **kwargs)
+        with patch.object(engine, '_execute_role_step', side_effect=interrupt):
+            self.run_inline(calls, prompt='功能块验证', request_id='stable-repair')
+        pending = list(self.state()['chunk_repair_state'].values())[0]
+        self.assertEqual(pending['repair_round'], 2)
+        self.assertTrue(pending['pending'])
+        # Exact same durable task/turn after restart. Do not call the first controller or spend another repair round.
+        cfg = self.cfg
+        role = dict(next(r for r in teams.active_roles(cfg) if r['id'] == 'builder'), action_mode='code')
+        start = next(r for r in teams.active_roles(cfg) if r['id'] == 'lead')
+        with patch.object(engine, '_should_call_archive_bridge', return_value=False):
+            engine._run_dynamic_flow(self.board, self.sid, cfg, start, '功能块验证',
+                turn_start_seq=self.state()['turn_start_seq'], root_req_id='new-resume-request', worker_executor=calls,
+                resume_frame=dict(blocked_role=role, blocked_brief='本块测试', blocked_parallel_meta=dict(scope=['src/a.py'], slice='build'),
+                                  blocked_routing_meta=dict(action_mode='code'), feedback_blocks=[]))
+        saved = list(self.state()['chunk_repair_state'].values())
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]['repair_round'], 2)
+        self.assertEqual(attempts, 3)
+        self.assertNotIn('sensor', [c.args[0]['id'] for c in calls.call_args_list])
+        self.assertEqual([e['meta']['repair_round'] for e in teams.list_ledger_entries(self.sid)
+                          if e['meta'].get('kind') == 'chunk_self_repair_attempt'], [1, 2])
+
+    def test_objective_count_does_not_use_gate_or_generic_worker_error(self):
+        self.assertEqual(engine._objective_verification_outcome(dict(clean_reply='网关无法连接', reply_meta={'worker_error': True})), '')
+        self.assertEqual(engine._objective_verification_outcome(dict(clean_reply='待验证', reply_meta={'step_status': 'failed'})), '')
+        self.assertEqual(engine._objective_verification_outcome(dict(reply_meta={'structured_verification':
+            dict(command='make test', exit_code=1, failed_count=1)})), 'failed')
+        self.assertEqual(engine._objective_verification_outcome(dict(reply_meta={'structured_verification':
+            dict(command='make test', exit_code=0, passed_count=3)})), 'passed')
+
+    def test_real_mcp_attempt_failure_preserves_dag_downstream_until_final_receipt(self):
+        for green in (True, False):
+            self.install_config(dict(self.flat_runtime_config(), orchestration_control_enabled=True))
+            issued = False
+            attempts = 0
+            def invoke(name, payload):
+                env = engine.runtime_bridge.current_control_env()
+                response = engine.runtime_bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], name, payload)
+                self.assertTrue(response.get('ok'), response)
+            def worker(role, prompt, instr):
+                nonlocal issued, attempts
+                if role['id'] == 'lead':
+                    if issued: return ('已核对回执。<tower-no-proposal/>', None)
+                    issued = True
+                    invoke('tower_dispatch_tasks', {'tasks': [
+                        dict(id='build', target_role='builder', task_kind='code', side_effect_class='local_isolated_write',
+                             scope_paths=['src/a.py'], brief='定向测试'),
+                        dict(id='check', target_role='sensor', task_kind='ops', side_effect_class='read_only_idempotent',
+                             brief='检查产物', depends_on=['build'])]})
+                    return ('已派出功能块', None)
+                if role['id'] == 'builder':
+                    attempts += 1
+                    success = green and attempts > 1
+                    invoke('tower_submit_result', dict(status='ok' if success else 'failed', summary='测试通过' if success else '测试失败',
+                        verification=dict(command='make test', exit_code=0 if success else 1, passed_count=1 if success else 0,
+                                          failed_count=0 if success else 1)))
+                    return ('测试通过' if success else '测试失败', None)
+                invoke('tower_submit_result', dict(status='ok', summary='产物检查通过'))
+                return ('产物检查通过', None)
+            calls = Mock(side_effect=worker)
+            self.run_inline(calls, prompt='完成功能块', request_id='mcp-chunk-' + str(green))
+            ids = [c.args[0]['id'] for c in calls.call_args_list]
+            self.assertEqual(attempts, 2 if green else 3)
+            self.assertEqual(ids.count('sensor'), 1 if green else 0, ids)
+            stats = [e['meta'] for e in teams.list_ledger_entries(self.sid) if e['meta'].get('kind') == 'dag_execution_summary'][-1]
+            self.assertEqual(stats['canceled_count'], 0 if green else 1)
+
+    def test_blocking_alert_survives_new_clean_job_until_original_resolved(self):
+        self.install_config(self.flat_runtime_config())
+        self.install_blocking_alert()
+        teams.update_team_state(self.sid, async_review_state=dict(status='clean', job_id='new-clean', findings=[]))
+        self.assertEqual(engine._blocking_async_review(self.sid)['alert_id'], 'p1-proof')
+        teams.resolve_async_review_alert(self.sid, 'p1-proof', status='fix_dispatched')
+        self.assertTrue(engine._blocking_async_review(self.sid))
+        teams.resolve_async_review_alert(self.sid, 'p1-proof', status='resolved')
+        self.assertFalse(engine._blocking_async_review(self.sid))
+
+    def test_cow_repair_runs_in_same_isolated_slice_and_applies_only_green_changes(self):
+        import subprocess
+        for variant in ('green', 'outside'):
+            self.install_config(dict(self.flat_runtime_config(), orchestration_cow_enabled=True))
+            def git(*args):
+                subprocess.run(['git', *args], cwd=self.workspace, check=True, capture_output=True)
+            git('init')
+            git('config', 'user.email', 'test@example.com')
+            git('config', 'user.name', 'test')
+            git('add', '.')
+            git('commit', '--allow-empty', '-m', 'baseline')
+            issued = False
+            attempt_dirs = []
+            def worker(role, prompt, instr):
+                nonlocal issued
+                if role['id'] == 'lead':
+                    if issued: return ('已核对。<tower-no-proposal/>', None)
+                    issued = True
+                    return ('<tower-delegate to="builder" id="build" mode="code" scope="src/a.py">块内测试</tower-delegate>\n'
+                            '<tower-delegate to="sensor" id="other" mode="code" scope="src/b.py">另一个功能块</tower-delegate>\n'
+                            '<tower-delegate to="sensor" id="check" mode="ops" depends_on="build,other">检查</tower-delegate>', None)
+                if role['id'] == 'builder':
+                    cwd = role['_orch_cwd']
+                    self.assertNotEqual(Path(cwd).resolve(), self.workspace.resolve())
+                    attempt_dirs.append(cwd)
+                    target = Path(cwd) / 'src/a.py'
+                    target.parent.mkdir(exist_ok=True)
+                    target.write_text('value = %d' % len(attempt_dirs))
+                    if variant == 'outside': (Path(cwd) / 'outside.py').write_text('bad = True')
+                    return ('测试失败 FAILED (failures=1)' if len(attempt_dirs) == 1 else 'Ran 1 test in 0.01s OK', None)
+                if role.get('action_mode') == 'code':
+                    target = Path(role['_orch_cwd']) / 'src/b.py'
+                    target.parent.mkdir(exist_ok=True)
+                    target.write_text('value = True')
+                return ('检查通过', None)
+            calls = Mock(side_effect=worker)
+            self.run_inline(calls, prompt='测试隔离功能块')
+            self.assertEqual(len(attempt_dirs), 2 if variant == 'green' else 1)
+            self.assertEqual(len(set(attempt_dirs)), 1)
+            self.assertEqual((self.workspace / 'src/a.py').exists(), variant == 'green')
+            self.assertFalse((self.workspace / 'outside.py').exists())
+            self.assertEqual(sum(c.args[0].get('action_mode') == 'ops' for c in calls.call_args_list), 1 if variant == 'green' else 0)
+            if (self.workspace / 'src/a.py').exists(): (self.workspace / 'src/a.py').unlink()

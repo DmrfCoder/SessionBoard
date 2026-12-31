@@ -251,6 +251,21 @@ def _build_legacy_ledger_spans(session_id):
     return spans
 
 
+def _pin_explicit_entry(raw, previous=None):
+    """A changed manual entry wins; explicit pin/reset choices remain authoritative."""
+    if not isinstance(raw, dict) or 'entry_role_pinned' in raw or 'entry_role' not in raw:
+        return raw
+    result = dict(raw)
+    old_entry = (previous or {}).get('entry_role')
+    if raw['entry_role'] and raw['entry_role'] != old_entry:
+        result['entry_role_pinned'] = True
+    elif not raw['entry_role']:
+        result['entry_role_pinned'] = False
+    elif previous and 'entry_role_pinned' in previous:
+        result['entry_role_pinned'] = previous['entry_role_pinned']
+    return result
+
+
 class TeamHandlers:
     """Multi-Agent Team catalog CRUD, new Team Session creation, and session-level team actions."""
 
@@ -265,6 +280,11 @@ class TeamHandlers:
     def handle_put_teams_catalog(self):
         try:
             payload = self.read_browser_json(256 * 1024)
+            if isinstance(payload, dict) and isinstance(payload.get('presets'), list):
+                previous = {p['id']: p for p in teams.load_catalog().get('presets', [])}
+                payload = dict(payload, presets=[
+                    _pin_explicit_entry(p, previous.get(p.get('id'))) if isinstance(p, dict) else p
+                    for p in payload['presets']])
             catalog = teams.save_catalog(payload)
         except PermissionError:
             self.send_json(403, {'error': 'origin'})
@@ -302,6 +322,10 @@ class TeamHandlers:
                 if not chosen:
                     raise ValueError('请先配置至少一个协同编队')
                 raw_team = chosen
+            else:
+                baseline = next((p for p in teams.load_catalog().get('presets', [])
+                    if p['id'] == raw_team.get('id')), None)
+                raw_team = _pin_explicit_entry(raw_team, baseline)
             team_cfg = teams.validate_team_config(raw_team)
             teams.validate_company_session_config(team_cfg)
             root, project_name = _resolve_team_workspace_root(payload)
@@ -554,6 +578,10 @@ class TeamHandlers:
                 raw_team = payload.get('team')
                 if not isinstance(raw_team, dict):
                     raise ValueError('请选择或配置协同编队')
+                previous = teams.get_team_session(session_id) or {}
+                baseline = previous.get('config') or next((p for p in teams.load_catalog().get('presets', [])
+                    if p['id'] == raw_team.get('id')), None)
+                raw_team = _pin_explicit_entry(raw_team, baseline)
                 team_cfg = teams.validate_team_config(raw_team)
                 teams.validate_company_session_config(team_cfg)
                 cwd = task.get('cwd') or ''
@@ -609,6 +637,8 @@ class TeamHandlers:
                     self.send_json(400, {'error': '当前会话尚未开启多 Agent 协作'})
                     return
                 raw_team = payload.get('team') or {}
+                previous = teams.get_team_session(session_id) or {}
+                raw_team = _pin_explicit_entry(raw_team, previous.get('config'))
                 teams.validate_company_session_config(teams.validate_team_config(raw_team))
                 info = teams.update_team_session_config(session_id, raw_team)
                 self.server.bump_event_seq()

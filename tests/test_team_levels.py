@@ -133,11 +133,13 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual(teams.resolve_default_role_id(self.cfg, proposal), '3-1')
         self.assertEqual(teams.resolve_default_role_id(self.cfg, dict(proposal, sticky_role_id='2-1')), '2-1')
         self.assertEqual(teams.resolve_default_role_id(self.cfg, dict(proposal, sticky_role_id='unknown')), '3-1')
-        self.assertEqual(teams.resolve_default_role_id(self.cfg, dict(proposal, last_turn_was_proposal=False)), '2-2')
-        self.assertEqual(teams.resolve_default_role_id(self.cfg, dict(proposal, last_design_coordinator_role_id='x')), '2-2')
-        self.assertEqual(teams.resolve_default_role_id(self.cfg), '2-2')
+        self.assertEqual(teams.resolve_default_role_id(self.cfg, dict(proposal, last_turn_was_proposal=False)), '2-1')
+        self.assertEqual(teams.resolve_default_role_id(self.cfg, dict(proposal, last_design_coordinator_role_id='x')), '2-1')
+        self.assertEqual(teams.resolve_default_role_id(self.cfg), '2-1')
         pipeline = dict(self.cfg, mode='pipeline')
         self.assertEqual(teams.resolve_default_role_id(pipeline, dict(proposal, sticky_role_id='2-1')), '2-2')
+        rollback = dict(self.cfg, single_agent_default_entry=False)
+        self.assertEqual(teams.resolve_default_role_id(rollback), '2-2')
         self.roles['3-1']['enabled'] = False
         self.assertEqual(teams.resolve_default_role_id(self.cfg, proposal), '2-2')
 
@@ -805,7 +807,7 @@ class TeamLevelTests(unittest.TestCase):
                 self.assertLessEqual(len(prompt), max_len)
                 self.assertIn('除非用户明确要求代码审查，否则结单前无需派发同步审查', prompt)
                 self.assertIn('系统自动触发非阻塞后台异构 diff 审查', prompt)
-                self.assertIn('单片禁塞 >2–3 大核源码', prompt)
+                self.assertIn('单片 ≤2–3 大核源码' if rid == '3-1' else '单片禁塞 >2–3 大核源码', prompt)
                 self.assertIn('禁止主控代跑终验取证', prompt)
                 self.assertNotIn('四象限', prompt)
                 self.assertEqual(prompt.count('主控拆解与委派协议'), 1)
@@ -841,7 +843,7 @@ class TeamLevelTests(unittest.TestCase):
         self.assertIn('禁 1 对 1 拆冷审', prompt)
         daily_lead = next(r for r in teams.daily_dev_preset()['roles'] if r['id'] == 'lead')
         for rule in ('本机安装、服务重启、打包构建部署与并发合龙构建', '独立原始回执',
-                     '仅派 1–2 张合并的独立只读审查单（mode="review"）', '差异与关联测试',
+                     '仅派 1–2 张合并独立只读审查单（mode="review"）', '差异与关联测试',
                      '各自热步内回归回执已全绿且对应代码未变'):
             self.assertIn(rule, daily_lead['prompt'])
         reviewer_prompt, _ = teams.build_worker_prompt_with_delta(
@@ -879,21 +881,15 @@ class TeamLevelTests(unittest.TestCase):
         )
         protocol = prompt.split('架构总控协议：', 1)[1].split('\n\n', 1)[0]
         for rule in (
-            '禁重扫全仓',
-            '单点缺陷/文案/测试最小直修，禁过度抽象或无故扩改',
-            '契约/状态机/上游根因从第一性原理根治',
-            '仅紧急止血或外部依赖受限被迫绕行可作例外，须明示取舍与遗留边界',
-            '首段写问题本质、核心不变量与根治机制或例外取舍',
-            '事实直答，单点直修，禁套话',
-            '①本质与已确认硬约束（未确认假设单列，未证根因先诊断）',
-            '②破除旧假设；③最小完备机制；④覆盖与不可达边界',
-            teams.ARCHITECT_ANTI_PATCH_REDLINES,
-            '@2-2 仅做局部只读调研（mode="research"）或独立审查（mode="review"），禁止转包主方案',
-            '均衡并发拆派 @2-1 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码',
-            '并发派 @1-2 mode="research" 分片调研',
-            '测试适配/UI微调/单模块小改与常规 ops 交 @1-2（mode="code"/"ops"，medium）',
+            '复用证据禁重扫',
+            '按授权负责独立实现与自测；高阶亲看必要一手源码定盘，不转包主方案',
+            '单片 ≤2–3 大核源码',
+            '测试/UI微调/单模块小改与常规 ops 交 @1-2（mode="code"/"ops"，medium）',
             '禁将常规 ops 派 @2-1',
-            '默认 medium、同批轻重一致防木桶',
+            '默认 medium、同批轻重一致',
+            '首段写本质、不变量与根治机制或例外取舍',
+            '事实直答，单点直修，禁套话',
+            teams.ARCHITECT_ANTI_PATCH_REDLINES,
         ):
             self.assertIn(rule, protocol)
         self.assertNotIn('@2-2（mode="plan"）', prompt)
@@ -1058,6 +1054,7 @@ class TeamLevelTests(unittest.TestCase):
         repo = self.data.parent / 'repo'
         repo.mkdir()
         subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        self.cfg['proposal_review'] = {'enabled': False}
         self.cfg['final_gate']['enabled'] = False
         teams.enable_team_session(self.sid, self.cfg, virtual_root=True)
         board = Mock(lock=threading.RLock(), sessions={self.sid: {'cwd': str(repo), 'provider': 'antigravity'}},
@@ -1077,6 +1074,7 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual(board.followups[self.sid]['error'], expected_error)
 
     def test_each_turn_defaults_to_first_line_and_architect_can_be_addressed_directly(self):
+        self.cfg['single_agent_default_entry'] = False
         board, repo = self._flow_fixture()
         self.cfg['final_gate']['enabled'] = True
         teams.update_team_session_config(self.sid, self.cfg)
@@ -1120,6 +1118,7 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual(replies[-1]['meta']['changed_files'], ['params.py'])
 
     def test_discussion_escalation_does_not_trigger_final_gate_with_pending_acceptance(self):
+        self.cfg['single_agent_default_entry'] = False
         board, _ = self._flow_fixture()
         self.cfg['final_gate']['enabled'] = True
         teams.update_team_session_config(self.sid, self.cfg)
@@ -1139,6 +1138,30 @@ class TeamLevelTests(unittest.TestCase):
         gate.assert_not_called()
         replies = [e for e in teams.list_ledger_entries(self.sid) if e['entry_kind'] == 'role_reply']
         self.assertEqual([(e['role_id'], e['meta']['is_coordinator']) for e in replies], [('2-2', True), ('3-1', True)])
+        item = next(it for it in teams.list_acceptance_items(self.sid) if it['text'] == criterion)
+        self.assertEqual(item['status'], 'pending')
+
+    def test_independent_entry_discussion_escalation_keeps_acceptance_pending(self):
+        self.cfg['single_agent_default_entry'] = True
+        board, _ = self._flow_fixture()
+        self.cfg['final_gate']['enabled'] = True
+        teams.update_team_session_config(self.sid, self.cfg)
+        criterion = '必须补齐配置校验的独立测试'
+        teams.upsert_acceptance_items(self.sid, [criterion])
+
+        def worker(role, prompt, instruction):
+            if role['id'] == '2-1':
+                return '<tower-delegate to="3-1" escalate="true">解释两种接口边界的取舍</tower-delegate>', None
+            self.assertEqual(role['id'], '3-1')
+            return '方案 A 集中维护规则，方案 B 便于各组件独立演进。', None
+
+        with patch.object(orchestrator.final_gate, 'evaluate', return_value={
+            'verdict': 'PASS', 'summary': '核对结束', 'hard_issues': [], 'item_updates': [],
+        }) as gate:
+            self._start_turn(board, worker, prompt='请解释两种接口边界各自有什么优缺点？')
+        gate.assert_not_called()
+        replies = [e for e in teams.list_ledger_entries(self.sid) if e['entry_kind'] == 'role_reply']
+        self.assertEqual([(e['role_id'], e['meta']['is_coordinator']) for e in replies], [('2-1', True), ('3-1', True)])
         item = next(it for it in teams.list_acceptance_items(self.sid) if it['text'] == criterion)
         self.assertEqual(item['status'], 'pending')
 
@@ -1166,6 +1189,8 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual([r['reply'] for r in receipts], ['旧版单路审查回执', '旧版并行审查回执'])
 
     def test_implicit_upgrade_discards_sibling_orders_and_entry_remains_read_only_as_child(self):
+        self.cfg['single_agent_default_entry'] = False
+        self.cfg['sync_auto_review'] = True
         board, _ = self._flow_fixture()
         roles_called = []
 
@@ -1223,6 +1248,8 @@ class TeamLevelTests(unittest.TestCase):
         self.assertNotIn('delegated_to', final['team_meta'])
 
     def test_first_line_coordination_and_upgrade_do_not_stall_later_plan_and_review(self):
+        self.cfg['single_agent_default_entry'] = False
+        self.cfg['sync_auto_review'] = True
         board, _ = self._flow_fixture()
         self.assertEqual(self.cfg['max_role_cycles'], 3)
         triage_orders = iter((
@@ -1258,6 +1285,7 @@ class TeamLevelTests(unittest.TestCase):
         self.assertFalse(any(entry['entry_kind'] == 'checkpoint' for entry in teams.list_ledger_entries(self.sid)))
 
     def _check_upgrade_with_coder(self, *, pause_child):
+        self.cfg['single_agent_default_entry'] = False
         board, _ = self._flow_fixture()
         calls = []
 
@@ -1312,6 +1340,8 @@ class TeamLevelTests(unittest.TestCase):
         self._check_upgrade_with_coder(pause_child=True)
 
     def test_upgrade_resumes_architect_and_restores_first_line_writer_history(self):
+        self.cfg['single_agent_default_entry'] = False
+        self.cfg['sync_auto_review'] = True
         board, repo = self._flow_fixture()
 
         def paused_worker(role, prompt, instruction):
@@ -1346,6 +1376,7 @@ class TeamLevelTests(unittest.TestCase):
         self.assertTrue(any(e['meta'].get('self_review_blocked') for e in entries))
 
     def test_same_turn_retry_keeps_architect_even_when_upgrade_used_last_hop(self):
+        self.cfg['single_agent_default_entry'] = False
         board, _ = self._flow_fixture()
         self.cfg['max_hops'] = 1
         teams.update_team_session_config(self.sid, self.cfg)
@@ -1373,6 +1404,7 @@ class TeamLevelTests(unittest.TestCase):
         self.assertFalse(entries[-1]['meta']['is_intermediate'])
 
     def test_same_turn_retry_does_not_repeat_a_completed_takeover(self):
+        self.cfg['single_agent_default_entry'] = False
         board, _ = self._flow_fixture()
 
         def interrupted_worker(role, prompt, instruction):
@@ -1431,6 +1463,7 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual(handoff['meta']['research_route_applied'], custom_cfg['research_route'])
 
     def test_self_review_blocked_after_actual_write_and_independent_review_allowed(self):
+        self.cfg['sync_auto_review'] = True
         board, repo = self._flow_fixture()
         replies = iter((
             '<tower-delegate to="2-1" mode="code">实现</tower-delegate>'
@@ -1444,7 +1477,7 @@ class TeamLevelTests(unittest.TestCase):
 
         def worker(role, prompt, instruction):
             if role['id'] == '3-1':
-                if instruction != '实现并审查':
+                if not instruction.startswith('实现并审查'):
                     self.assertIn('已阻止 @2-1 审查自己在本轮的改动', instruction)
                 return next(replies), None
             if role['id'] == '2-1' and role['action_mode'] == 'code':
@@ -1465,6 +1498,7 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual(blocked[0]['meta']['action_mode'], 'review')
 
     def test_self_review_is_blocked_before_exhausted_budget_can_pause(self):
+        self.cfg['sync_auto_review'] = True
         board, repo = self._flow_fixture()
         self.cfg['max_hops'] = 1
         teams.update_team_session_config(self.sid, self.cfg)
@@ -1494,6 +1528,7 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual(session['budget_hop_count'], 1)
 
     def _run_parallel_review(self, light_changed_path=None):
+        self.cfg['sync_auto_review'] = True
         board, repo = self._flow_fixture()
         started = threading.Barrier(2)
         changed = threading.Event()
@@ -1501,7 +1536,7 @@ class TeamLevelTests(unittest.TestCase):
 
         def worker(role, prompt, instruction):
             if role['id'] == '3-1':
-                if instruction == '并行处理':
+                if instruction.startswith('并行处理'):
                     return (
                         '<tower-delegate to="2-1" mode="code" scope="a.py">修改</tower-delegate>'
                         '<tower-delegate to="1-2" mode="code" scope="b.py">检查</tower-delegate>'
@@ -1546,12 +1581,13 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual(blocked, ['1-2', '2-1'])
 
     def test_ops_writer_cannot_review_in_the_same_delegation_batch(self):
+        self.cfg['sync_auto_review'] = True
         board, repo = self._flow_fixture()
         reviewed_by = []
 
         def worker(role, prompt, instruction):
             if role['id'] == '3-1':
-                if instruction == '排障并审查':
+                if instruction.startswith('排障并审查'):
                     return (
                         '<tower-delegate to="2-1" mode="ops" effort="high">排障</tower-delegate>'
                         '<tower-delegate to="2-1" mode="review">自审</tower-delegate>'
@@ -1606,6 +1642,7 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual(reviewed_by, ['2-1'])
 
     def test_paused_research_keeps_routing_and_writer_history_when_resumed(self):
+        self.cfg['sync_auto_review'] = True
         board, repo = self._flow_fixture()
         turn_start_seq = teams.append_ledger_entry(self.sid, 'user', '实现并验证')
 
@@ -1930,7 +1967,12 @@ class TeamLevelTests(unittest.TestCase):
         board, repo = self._flow_fixture()
         seen = []
 
-        # First-line entry (2-2) keeps direct write capability (not delegate-only)
+        # Default independent entry and rollback entry both retain direct write capability
+        self._start_turn(board, lambda role, fp, _ins: (seen.append((role['id'], bool(role.get('coordinator_delegate_only')))) or ('小修完成', 'w-22')), prompt='修一下文案')
+        self.assertEqual(seen, [('2-1', False)])
+        seen.clear()
+        self.cfg['single_agent_default_entry'] = False
+        teams.update_team_session_config(self.sid, self.cfg)
         self._start_turn(board, lambda role, fp, _ins: (seen.append((role['id'], bool(role.get('coordinator_delegate_only')))) or ('小修完成', 'w-22')), prompt='修一下文案')
         self.assertEqual(seen, [('2-2', False)])
 

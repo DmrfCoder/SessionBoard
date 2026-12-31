@@ -173,5 +173,116 @@ class UniversalDelegationTests(unittest.TestCase):
             self.assertEqual(teams.compact_static_rules_for_role(role(key), rules_injected=False), [])
 
 
+class MilestonePolicyPrimitivesTests(unittest.TestCase):
+    def handoff_args(self):
+        return dict(team_cfg={'mode': 'dynamic'}, current_role_id='chief', coord_id='chief',
+                    steward_active=False, steward_handoffs=0,
+                    locked_spec=json.dumps(dict(file_boundaries=['src/feature.py'],
+                                                verify_commands=['python3 -B -m unittest'])),
+                    wave_code_count=1, wave_failed=False, merge_failed=False,
+                    unanswered_followups=[], cancel_tasks=[], design_confirm_requested=False,
+                    turn_read_only=False, has_blocking_review=False)
+
+    def test_auto_handoff_requires_every_gate(self):
+        from tatai.core.orchestration.delegation_runtime import can_auto_handoff_steward
+        args = self.handoff_args()
+        allowed, reason, contract = can_auto_handoff_steward(**args)
+        self.assertTrue(allowed)
+        self.assertEqual(reason, '')
+        self.assertEqual(contract['file_boundaries'], ['src/feature.py'])
+        changes = [dict(team_cfg={'mode': 'pipeline'}),
+                   dict(team_cfg={'mode': 'dynamic', 'auto_steward_handoff': False}),
+                   dict(team_cfg={'mode': 'dynamic', 'execution_steward_enabled': False}),
+                   dict(current_role_id='builder'), dict(coord_id=''), dict(steward_active=True),
+                   dict(steward_handoffs=1), dict(locked_spec=''),
+                   dict(locked_spec=json.dumps({'verify_commands': ['test']})),
+                   dict(locked_spec=json.dumps({'file_boundaries': ['src/a.py']})),
+                   dict(locked_spec=json.dumps({'file_boundaries': ['src/a.py'],
+                                                'verify_commands': ['  ']})),
+                   dict(wave_code_count=0), dict(wave_failed=True), dict(merge_failed=True),
+                   dict(unanswered_followups=['question']), dict(cancel_tasks=['node']),
+                   dict(design_confirm_requested=True), dict(turn_read_only=True),
+                   dict(has_blocking_review=True)]
+        for change in changes:
+            with self.subTest(change=change):
+                allowed, reason, contract = can_auto_handoff_steward(**dict(args, **change))
+                self.assertFalse(allowed)
+                self.assertTrue(reason)
+                self.assertIn('file_boundaries', contract)
+        allowed, _, _ = can_auto_handoff_steward(**dict(args, locked_spec=
+            '文件边界：src/feature.py\n验收命令：python3 -B -m unittest'))
+        self.assertTrue(allowed)
+
+    def test_self_repair_prompt_is_bounded_and_preserves_evidence(self):
+        from tatai.core.orchestration.delegation_runtime import build_chunk_self_repair_prompt
+        text = build_chunk_self_repair_prompt('修复本块', 'AssertionError: expected 42',
+                                             repair_round=2, max_rounds=2,
+                                             file_boundaries=['src/feature.py'])
+        for required in ('2/2', 'AssertionError: expected 42', 'src/feature.py',
+                         '禁止弱化断言', '上游契约矛盾', '阻塞', '回升'):
+            self.assertIn(required, text)
+        for current, maximum in ((0, 2), (3, 2), (1, 3), (True, 2)):
+            with self.assertRaises(ValueError):
+                build_chunk_self_repair_prompt('', '', repair_round=current, max_rounds=maximum)
+
+    def test_project_verify_strict_readonly_and_idempotent_normalization(self):
+        from tatai.core.orchestration.delegation_runtime import normalize_project_post_deploy_verify as norm
+        steps = [dict(id='health', mode='research', brief='核对健康状态', permission_mode='standard', verify='tests'),
+                 dict(id='review', mode='review', brief='检查回执', depends_on=['health'])]
+        normalized, error = norm(steps)
+        self.assertEqual(error, '')
+        self.assertEqual(len(normalized), 2)
+        for item in normalized:
+            self.assertEqual(item['permission_mode'], 'read_only')
+            self.assertEqual(item['verify'], 'none')
+        self.assertEqual(norm(normalized), (normalized, ''))
+        self.assertEqual(norm([]), ([], ''))
+        self.assertEqual(steps[0]['permission_mode'], 'standard')
+        for bad in (None, {}, ['bad'], [dict(mode='ops', brief='check')],
+                    [dict(mode='code', brief='check')], [dict(brief='check')],
+                    [dict(mode='research', brief='')], [dict(mode='review', brief='x', unknown=True)],
+                    [dict(mode='research', brief='x')] * 7,
+                    [dict(id='a', mode='research', brief='x', depends_on=['missing'])],
+                    [dict(id='a', mode='research', brief='x', depends_on=['b']),
+                     dict(id='b', mode='review', brief='x', depends_on=['a'])]):
+            with self.subTest(bad=bad):
+                output, error = norm(bad)
+                self.assertEqual(output, [])
+                self.assertTrue(error)
+
+    def test_project_verify_storage_and_existing_database_migration(self):
+        from tatai.storage.stores import WorktreeStore
+        from tatai.storage import db, schema
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WorktreeStore(Path(tmp) / 'data')
+            repo = (Path(tmp) / 'repo').resolve()
+            self.assertEqual(store.get_repo_post_deploy_verify(repo),
+                             dict(repo_root=str(repo), enabled=False, steps=[], updated_at=0.0))
+            # Create a genuine previous-version database without writing user data.
+            with patch.object(db, 'SCHEMA_VERSION', 7), patch.object(db, 'MIGRATIONS', schema.MIGRATIONS[:-1]):
+                with db.open_db(store.data_dir) as conn:
+                    self.assertEqual(db.read_schema_version(conn), 7)
+            self.assertFalse(store.get_repo_post_deploy_verify(repo)['enabled'])
+            steps = [dict(mode='research', brief='检查版本')]
+            store.set_repo_post_deploy_verify(repo / '..' / 'repo', True, steps)
+            saved = store.get_repo_post_deploy_verify(repo)
+            self.assertTrue(saved['enabled'])
+            self.assertIsInstance(saved['updated_at'], float)
+            self.assertEqual(saved['steps'][0]['permission_mode'], 'read_only')
+            self.assertEqual(saved['steps'][0]['verify'], 'none')
+            for _ in range(2):
+                with db.open_db(store.data_dir) as conn:
+                    self.assertEqual(db.read_schema_version(conn), schema.SCHEMA_VERSION)
+                    self.assertEqual(conn.execute('SELECT COUNT(*) FROM worktree_repo_post_deploy_verify').fetchone()[0], 1)
+                    self.assertEqual(conn.execute('SELECT COUNT(*) FROM schema_migrations WHERE version=8').fetchone()[0], 1)
+            self.assertEqual(store.get_repo_post_deploy_verify(repo)['steps'], saved['steps'])
+            with self.assertRaises(ValueError):
+                store.set_repo_post_deploy_verify(repo, True, [dict(mode='ops', brief='restart')])
+            self.assertEqual(store.get_repo_post_deploy_verify(repo), saved)
+            store.set_repo_post_deploy_verify(repo, False, [])
+            self.assertFalse(store.get_repo_post_deploy_verify(repo)['enabled'])
+            self.assertEqual(store.get_repo_post_deploy_verify(repo)['steps'], [])
+
+
 if __name__ == '__main__':
     unittest.main()

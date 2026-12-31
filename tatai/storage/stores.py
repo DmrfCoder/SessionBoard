@@ -1186,6 +1186,33 @@ class WorktreeStore:
                 (str(repo_root), preference, time.time()),
             )
 
+    def get_repo_post_deploy_verify(self, repo_root):
+        root = str(Path(repo_root).expanduser().resolve())
+        rows = self._read(
+            'SELECT * FROM worktree_repo_post_deploy_verify WHERE repo_root=?', (root,))
+        if not rows:
+            return dict(repo_root=root, enabled=False, steps=[], updated_at=0.0)
+        row = rows[0]
+        return dict(repo_root=root, enabled=bool(row['enabled']),
+                    steps=json.loads(row['steps_json']), updated_at=float(row['updated_at']))
+
+    def set_repo_post_deploy_verify(self, repo_root, enabled, steps):
+        from tatai.core.orchestration.delegation_runtime import normalize_project_post_deploy_verify
+        normalized, error = normalize_project_post_deploy_verify(steps)
+        if error:
+            raise ValueError(error)
+        if not isinstance(enabled, bool):
+            raise ValueError('enabled must be a boolean')
+        root = str(Path(repo_root).expanduser().resolve())
+        with self._write() as conn:
+            conn.execute(
+                """INSERT INTO worktree_repo_post_deploy_verify
+                   (repo_root, enabled, steps_json, updated_at) VALUES (?, ?, ?, ?)
+                   ON CONFLICT(repo_root) DO UPDATE SET enabled=excluded.enabled,
+                   steps_json=excluded.steps_json, updated_at=excluded.updated_at""",
+                (root, int(enabled), _json_dumps(normalized), time.time()),
+            )
+
     def delete_repo_preference(self, repo_root):
         with self._write() as conn:
             return conn.execute(

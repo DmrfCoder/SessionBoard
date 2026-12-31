@@ -224,6 +224,7 @@ class TeamArchivePolicyTests(unittest.TestCase):
                     return worker_sid, 0, 'cli'
 
                 with (
+                    patch.object(team_orchestrator, '_probe_local_control_plane_ready', return_value=True),
                     patch.object(team_orchestrator, '_launch_or_resume_codex_worker',
                                  new=launch if supports_callback else legacy_launch),
                     patch.object(team_orchestrator, '_notify_role_delegation',
@@ -1272,6 +1273,7 @@ class TeamArchivePolicyTests(unittest.TestCase):
                 'LARKAI_BACKEND_URL': server.url,
                 'LARKAI_DATA_DIR': str(self.larkai_dir),
             }, clear=False), \
+                 patch.object(team_orchestrator, '_probe_local_control_plane_ready', return_value=True), \
                  patch.object(team_orchestrator, 'read_raw_host_transcript', side_effect=fake_read_raw), \
                  patch.object(team_orchestrator, 'direct_bridge_available', return_value=True), \
                  patch.object(team_orchestrator, 'dispatch_antigravity_sidecar_followup', side_effect=fake_agy_dispatch), \

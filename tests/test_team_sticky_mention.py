@@ -39,6 +39,7 @@ class TeamTurnSandbox:
         roles = {role['id']: role for role in preset['roles']}
         self.cfg = dict(
             preset, id='sticky-test', mode='dynamic', entry_role='2-2', coordinator_role='3-1',
+            single_agent_default_entry=False, entry_role_pinned=True,
             roles=[dict(roles[rid], enabled=True, review_gate=False, pause_after=False)
                    for rid in ('2-2', '3-1', '2-1')],
             final_gate=dict(preset['final_gate'], enabled=False),
@@ -422,3 +423,22 @@ class TeamStickyMentionTests(TeamTurnSandbox, unittest.TestCase):
         self.check_public_default('2-2')
         self.assertIsNone(self.state()['sticky_role_id'])
         self.run_turn('请按编队顺序处理。', ['2-2', '3-1', '2-1'])
+
+    def test_single_agent_default_entry_preserves_manual_sticky_and_clean_release(self):
+        self.cfg = dict(self.cfg, single_agent_default_entry=True, entry_role_pinned=False)
+        teams.update_team_session_config(self.sid, self.cfg)
+        self.check_public_default('2-1', entry='2-1')
+        self.run_turn('请解释当前状态。', ['2-1'], initial_role='2-1')
+        self.run_turn('@3-1 请解释接口。', ['3-1'], initial_role='3-1')
+        self.check_public_default('3-1', '3-1', entry='2-1')
+        self.run_turn('请补充一个例子。', ['3-1'], initial_role='3-1')
+        self.check_public_default('3-1', '3-1', entry='2-1')
+        self.run_turn('@2-1 回到首接。', ['2-1'], initial_role='2-1')
+        self.check_public_default('2-1', entry='2-1')
+        teams.update_team_state(self.sid, sticky_role_id='3-1',
+                                sticky_role_source='auto_escalation', last_turn_was_proposal=False)
+        self.run_turn('完成本轮收口。', ['3-1'], initial_role='3-1',
+                      executor=lambda *args: ('已核实完成。<tower-no-proposal/>', None))
+        self.check_public_default('2-1', entry='2-1')
+        self.assertIsNone(self.state().get('sticky_role_source'))
+        self.run_turn('现在状态如何？', ['2-1'], initial_role='2-1')

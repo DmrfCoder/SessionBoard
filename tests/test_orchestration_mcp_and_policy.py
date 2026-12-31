@@ -467,7 +467,7 @@ class SubmissionTaskScopeTests(unittest.TestCase):
 class PolicyTests(unittest.TestCase):
     def test_entry_routing(self):
         self.assertEqual('fast_track', classify_entry_route('fix typo')['route'])
-        for args in ({'prompt': '彻底重构'}, {'has_active_spec': True}, {'requires_heavy_ops': True},
+        for args in ({'has_active_spec': True}, {'requires_heavy_ops': True},
                      {'explicit_review': True}, {'changed_files': ['src/auth.py']},
                      {'changed_files': ['src/a%s.py' % i for i in range(5)]}):
             result = classify_entry_route(**args)
@@ -475,6 +475,37 @@ class PolicyTests(unittest.TestCase):
             self.assertTrue(result['skip_escalation_hop'])
         result = classify_entry_route('重构', explicit_role_id='custom-role')
         self.assertEqual('explicit_role_selected', result['reason'])
+
+    def test_keywords_do_not_route_without_structured_evidence(self):
+        for prompt in ('彻底重构', '架构', '多模块并行开发', 'refactor architecture cross-module'):
+            self.assertEqual(classify_entry_route(prompt)['reason'], 'bounded_task')
+            self.assertEqual(classify_entry_route(prompt)['route'], 'fast_track')
+
+    def test_independent_entry_escalation_boundaries(self):
+        from tatai.core.team_policy import should_auto_escalate_frontline_step as decide
+        bounded = ['alpha/a.py', 'alpha/b.py', 'beta/c.py', 'beta/d.py']
+        self.assertFalse(decide(is_independent_entry=True, direct_written_files=bounded,
+                                gate_rejects=1, consecutive_verify_failures=1)[0])
+        self.assertTrue(decide(direct_written_files=bounded)[0])
+        self.assertTrue(decide(direct_written_files=['alpha/a.py'], gate_rejects=1)[0])
+        for args in (
+                {'has_spec': True}, {'design_confirm_requested': True},
+                {'consecutive_verify_failures': 2},
+                {'direct_written_files': bounded + ['beta/e.py']},
+                {'direct_written_files': ['alpha/a.py', 'beta/b.py', 'gamma/c.py']},
+                {'direct_written_files': ['src/auth.py']},
+                {'prior_written_files': ['src/security.py']},
+                {'mutating_delegations': [{'scope_paths': ['src/auth.py']}]},
+                {'mutating_delegations': [{'scope_paths': ['alpha/a.py']},
+                                          {'scope_paths': ['beta/b.py']}]},
+        ):
+            with self.subTest(args=args):
+                self.assertTrue(decide(is_independent_entry=True, **args)[0])
+        self.assertFalse(decide(is_independent_entry=True, direct_written_files=
+                                bounded + ['tests/test_a.py', 'README.md'])[0])
+        self.assertFalse(decide(is_independent_entry=True, consecutive_verify_failures=1)[0])
+        self.assertFalse(decide(is_independent_entry=True, mutating_delegations=[
+            {'action_mode': 'ops', 'scope_paths': ['src/auth.py']}])[0])
 
     def test_mid_run_promotion(self):
         self.assertFalse(should_promote_mid_run(['src/feature.py'])[0])

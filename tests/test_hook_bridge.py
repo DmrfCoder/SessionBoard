@@ -1938,6 +1938,7 @@ class HookBridgeTests(unittest.TestCase):
 
     def _enable_tiered_team(self):
         cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'tiered-dev')
+        cfg.update(entry_role='2-2', entry_role_pinned=True)
         teams.enable_team_session(ROOT, cfg)
         return cfg
 
@@ -2015,9 +2016,6 @@ class HookBridgeTests(unittest.TestCase):
         for fields in (
             {'session_id': 'ordinary-session'},
             {'team_role_id': 'operator', 'is_coordinator': True},
-            {'team_role_id': '2-1'},
-            {'team_role_id': '2-2#review', 'is_coordinator': True},
-            {'team_role_id': '3-1', 'is_coordinator': True, 'subagent': True},
         ):
             with self.subTest(fields=fields):
                 self.assertEqual(self.request('PreToolUse', **tools, **fields), {})
@@ -2029,6 +2027,29 @@ class HookBridgeTests(unittest.TestCase):
         next(role for role in cfg['roles'] if role['id'] == 'operator')['enabled'] = False
         teams.enable_team_session(ROOT, cfg)
         self.assertEqual(self.request('PreToolUse', **tools), {})
+
+    def test_worker_and_native_subagent_cannot_bypass_browser_guard(self):
+        self._enable_tiered_team()
+        for fields in ({'team_role_id': '2-1'},
+                       {'team_role_id': '2-2#review', 'is_coordinator': True},
+                       {'team_role_id': '3-1', 'subagent': True}):
+            result = self.request('PreToolUse', tool_name='mcp__browser__click', **fields)
+            self.assertTrue(result.get('enforced'))
+            self.assertIn('operator', result['block'])
+        self.assertEqual(hook_bridge._subagent_type('spawn_agent', {}), 'self')
+        self.assertEqual(hook_bridge._subagent_type('mcp__spawn_agent', {'agent_type': 'browser'}), 'browser')
+        for readonly in (False, True):
+            result = self.request('PreToolUse', tool_name='spawn_agent', tool_input={}, team_worker_read_only=readonly)
+            self.assertTrue(result.get('enforced'))
+
+    def test_auto_entry_is_root_coordinator_without_explicit_metadata(self):
+        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'tiered-dev')
+        teams.enable_team_session(ROOT, cfg)
+        teams.update_team_state(ROOT, status='idle', active_role_id=None)
+        payload = hook_bridge._payload(self.board, self.event('UserPromptSubmit'), 'codex', ROOT)
+        self.assertEqual(payload['team_role_id'], teams.entry_role_id(cfg))
+        self.assertTrue(payload['is_coordinator'])
+        self.assertEqual(payload['archive_mode'], 'coordinator_write')
 
     def test_browser_rule_prompt_requires_active_operator_and_coordinator(self):
         cfg = self._enable_tiered_team()

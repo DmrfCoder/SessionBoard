@@ -1854,6 +1854,7 @@ class OrchestrationIntegrationTests(unittest.TestCase):
 
     def test_p0_1_escalation_lossless_handoff_and_cross_session_denied(self):
         cfg = teams.tiered_dev_preset()
+        cfg['single_agent_default_entry'] = False
         cfg['final_gate']['enabled'] = False
         cfg['auto_chain'] = False
         teams.enable_team_session(self.sid, cfg)

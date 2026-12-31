@@ -9,7 +9,7 @@ import re
 COLD_RULES_CHAR_BUDGET = 1200
 _COLD_RULES = '''用 MCP 控制面派单、回执与发布契约；明确副作用与幂等键，重启先查回执。
 多步依赖链用 id+depends_on 一次打包，下游自动收上游精准交接，前置失败取消下游。
-编码工单在契约与文件边界内定向测→修错/补断言→复跑全绿；契约锁定后可用 handoff_steward 下交执行与常规全绿收口。
+编码工单在契约与文件边界内定向测→块内最多两轮自修→复跑全绿；契约锁定且分片合龙通过后，引擎默认交执行领班推进集成验收与常规全绿收口。
 并发写须声明无重叠范围；只读审查凭契约与回执判断，禁派写或受限命令。
 契约定稿后独立分支并行、返修局部闭环；界面优先命令行自动出图再独立审查。
 常规改动定向自测达标即收口，大改/高敏自动非阻塞后台审查（仅实锤 P0/P1 拦回）；仅用户明令或高危并发安全核心大改才主路径派同步审查。'''
@@ -83,9 +83,6 @@ def classify_entry_route(prompt='', *, explicit_role_id=None, has_active_spec=Fa
         reason = 'high_risk_changes'
     elif len(_production_files(files)) >= 5:
         reason = 'cross_module_change'
-    elif any(word in str(prompt).lower() for word in
-             ('重构', '架构', '多模块', '跨模块', '并行开发', 'refactor', 'architecture', 'cross-module')):
-        reason = 'complex_request'
     return {'route': 'architect_orchestration' if reason else 'fast_track',
             'reason': reason or 'bounded_task', 'skip_escalation_hop': bool(reason)}
 
