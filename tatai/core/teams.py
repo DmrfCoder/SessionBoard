@@ -8396,6 +8396,7 @@ def build_worker_prompt_with_delta(
     design_confirm_mode=False,
     manual_stop_notice='',
     latest_user_instruction='',
+    output_carrier=None,
     data_dir=None,
     lifecycle_state=None,
 ):
@@ -8466,15 +8467,16 @@ def build_worker_prompt_with_delta(
             last_injected_blackboard_version=int(lifecycle_state.get('last_injected_blackboard_version') or 0),
         )
         lifecycle_state.update(context)
+        board_guidance_allowed = prompts.should_append_board_guidance(output_carrier)
         user_facing = bool(is_coordinator or user_input or team_config.get('mode') == 'pipeline')
         visual_ver = lifecycle_state.get('visual_rules_version')
-        inject_visual = user_facing and (context['rules_injected'] or
+        inject_visual = board_guidance_allowed and user_facing and (context['rules_injected'] or
             bool(visual_ver) and str(visual_ver) != str(lifecycle_state.get('last_injected_visual_version') or ''))
         lifecycle_state['visual_guidance_injected'] = bool(inject_visual)
         if inject_visual:
             lifecycle_state['last_injected_visual_version'] = str(visual_ver or COMPACT_VISUAL_RULES_VERSION)
         elif context['rules_injected']:
-            # A background cold start must not mark a user-facing capability as delivered.
+            # A background cold start or Feishu-carrier turn must not mark board visual guidance as delivered.
             lifecycle_state['last_injected_visual_version'] = ''
         compact_archive_mode = resolve_role_archive_mode(team_config, role_spec,
             is_coordinator=is_coordinator, is_root_worker=is_root_worker)
@@ -8647,12 +8649,14 @@ def build_worker_prompt_with_delta(
             '确认守望注册成功后，在回复末尾输出 '
             '`<tower-async-handoff watch_id="sched_..." summary="外部任务与ID摘要" />`，立即让出本回合。'
         )
-    parts.append(
-        prompts.compact_visual_guidance_text(role_spec.get('host'), role_spec.get('model'))
-        if is_tiered_coord else _worker_visual_guidance(role_spec)
-    )
+    if prompts.should_append_board_guidance(output_carrier):
+        parts.append(
+            prompts.compact_visual_guidance_text(role_spec.get('host'), role_spec.get('model'))
+            if is_tiered_coord else _worker_visual_guidance(role_spec)
+        )
     if is_coordinator:
-        parts.append(_COORDINATOR_USER_REPLY_RULE)
+        if prompts.should_append_board_guidance(output_carrier):
+            parts.append(_COORDINATOR_USER_REPLY_RULE)
     else:
         parts.append(
             "回执纪律（铁证即止 + 精简回传）：回执面向主控决策而非长篇报告；"

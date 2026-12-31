@@ -14,7 +14,9 @@ import time
 
 import session_hosts
 from tatai.core.uploads import attachment_descriptor
-from tatai.core.prompts import public_referenced_sessions
+from tatai.core.prompts import normalize_output_carrier, public_referenced_sessions
+
+_UNSET = object()
 
 ACTIVE_STATES = {'queued', 'delivered'}
 DISMISSABLE_STATES = {'failed', 'canceled'}
@@ -32,6 +34,7 @@ CREATE TABLE IF NOT EXISTS board_outbox(
   referenced_sessions_json TEXT NOT NULL DEFAULT '[]',
   model TEXT,
   effort TEXT,
+  output_carrier TEXT,
   state TEXT NOT NULL,
   stopped INTEGER NOT NULL DEFAULT 0,
   error TEXT,
@@ -61,12 +64,14 @@ _stamp_cache = {'fp': None, 'by_session': {}, 'items_by_session': {}, 'raw_by_se
 
 
 def _ensure_schema(db, *, include_workflow=False):
-    marker = 'followup_outbox_domains_v1'
+    marker = 'followup_outbox_domains_v2'
     if not session_hosts._is_schema_initialized(marker, session_hosts.DB, conn=db):
         db.executescript(_SCHEMA)
         columns = {row[1] for row in db.execute('PRAGMA table_info(board_outbox)')}
         if 'referenced_sessions_json' not in columns:
             db.execute("ALTER TABLE board_outbox ADD COLUMN referenced_sessions_json TEXT NOT NULL DEFAULT '[]'")
+        if 'output_carrier' not in columns:
+            db.execute('ALTER TABLE board_outbox ADD COLUMN output_carrier TEXT')
         db.execute('CREATE INDEX IF NOT EXISTS idx_board_outbox_unlanded '
                    'ON board_outbox(session_id, created_at, request_id) WHERE landed = 0')
         session_hosts.install_domain_triggers(
@@ -410,6 +415,7 @@ def upsert(
     referenced_sessions=None,
     model=None,
     effort=None,
+    output_carrier=None,
     state='delivered',
     stopped=False,
     error=None,
@@ -427,6 +433,7 @@ def upsert(
     image_ids_json = json.dumps(ids, ensure_ascii=False)
     quote_json = json.dumps(quote, ensure_ascii=False) if isinstance(quote, dict) else None
     refs_json = json.dumps(public_referenced_sessions(referenced_sessions), ensure_ascii=False)
+    carrier = normalize_output_carrier(output_carrier)
     stopped_int = 1 if stopped else 0
     err = str(error)[:800] if error else None
     with _write_transaction(include_workflow=workflow is not None) as db:
@@ -438,10 +445,11 @@ def upsert(
         db.execute(
             'INSERT INTO board_outbox('
             'request_id, session_id, provider, text, image_ids_json, quote_json, referenced_sessions_json, '
-            'model, effort, state, stopped, error, baseline_count, baseline_matches, '
+            'model, effort, output_carrier, state, stopped, error, baseline_count, baseline_matches, '
             'landed, created_at, updated_at) '
-            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?) '
+            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?) '
             'ON CONFLICT(request_id) DO UPDATE SET '
+            'output_carrier=COALESCE(excluded.output_carrier, board_outbox.output_carrier), '
             'state=excluded.state, stopped=excluded.stopped, error=excluded.error, '
             'landed=0, updated_at=excluded.updated_at',
             (
@@ -454,6 +462,7 @@ def upsert(
                 refs_json,
                 model or None,
                 effort or None,
+                carrier,
                 state,
                 stopped_int,
                 err,
@@ -483,15 +492,23 @@ def _row_references(row):
     return public_referenced_sessions(_parse_json(row.get('referenced_sessions_json'), []))
 
 
-def edit_queued(session_id, request_id, text, referenced_sessions):
-    """Update the display content and references together while the receipt is queued."""
+def edit_queued(session_id, request_id, text, referenced_sessions, *, output_carrier=_UNSET):
+    """Update the display content, references, and optional per-turn carrier while queued."""
     encoded = json.dumps(public_referenced_sessions(referenced_sessions), ensure_ascii=False)
     with _write_transaction() as db:
-        changed = db.execute(
-            "UPDATE board_outbox SET text=?, referenced_sessions_json=?, updated_at=? "
-            "WHERE session_id=? AND request_id=? AND state='queued' AND landed=0",
-            (text, encoded, time.time(), session_id, request_id),
-        ).rowcount
+        if output_carrier is _UNSET:
+            changed = db.execute(
+                "UPDATE board_outbox SET text=?, referenced_sessions_json=?, updated_at=? "
+                "WHERE session_id=? AND request_id=? AND state='queued' AND landed=0",
+                (text, encoded, time.time(), session_id, request_id),
+            ).rowcount
+        else:
+            carrier = normalize_output_carrier(output_carrier)
+            changed = db.execute(
+                "UPDATE board_outbox SET text=?, referenced_sessions_json=?, output_carrier=?, updated_at=? "
+                "WHERE session_id=? AND request_id=? AND state='queued' AND landed=0",
+                (text, encoded, carrier, time.time(), session_id, request_id),
+            ).rowcount
     if changed:
         _bump_cache()
     return bool(changed)
@@ -621,7 +638,13 @@ def list_unlanded_by_session(*, for_recovery=False):
     if for_recovery:
         return {
             sid: [
-                dict(format_public(row), text=row['text'], workflow_read_only=bool(row.get('read_only')))
+                dict(
+                    format_public(row),
+                    provider=row.get('provider'),
+                    text=row['text'],
+                    output_carrier=normalize_output_carrier(row.get('output_carrier')),
+                    workflow_read_only=bool(row.get('read_only')),
+                )
                 for row in rows
             ]
             for sid, rows in raw_by_session.items()

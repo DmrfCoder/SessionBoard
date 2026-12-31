@@ -842,6 +842,7 @@ def _dispatch_ready_team_followup(board, sid, task, head, *, send_now=False):
             quote=head.get('quote'), request_id=req_id,
             user_meta={**_followup_trigger_fields(head),
                        **({'guest_tool_policy': head['guest_tool_policy']} if head.get('guest_tool_policy') else {})},
+            output_carrier=head.get('output_carrier'),
         )
     except team_orchestrator.TeamBusyError:
         return

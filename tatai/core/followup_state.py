@@ -9,7 +9,15 @@ import followup_outbox
 
 from tatai import paths
 from tatai.core import teams
-from tatai.core.prompts import image_prompt, quoted_followup, with_reply_language, with_reply_style, with_visual_guidance
+from tatai.core.prompts import (
+    image_prompt,
+    normalize_output_carrier,
+    quoted_followup,
+    should_append_board_guidance,
+    with_reply_language,
+    with_reply_style,
+    with_visual_guidance,
+)
 from tatai.core.uploads import uploaded_image_path
 from tatai.hosts.antigravity import acp as agy_acp
 from tatai.hosts.antigravity.state import effective_antigravity_transport
@@ -103,16 +111,19 @@ def _rebuild_spec_from_outbox(board, sid, row):
             continue
     if not clean_prompt and not image_paths:
         return None
+    output_carrier = normalize_output_carrier(row.get('output_carrier'))
     quote = row.get('quote') if isinstance(row.get('quote'), dict) else None
     image_tool = 'Read' if provider == 'claude' else ('read_file' if provider == 'antigravity' else None)
     if image_tool:
         raw_prompt = with_reply_language(quoted_followup(image_prompt(clean_prompt, image_paths, tool=image_tool), quote))
     else:
         raw_prompt = with_reply_language(quoted_followup(image_prompt(clean_prompt, image_paths), quote))
-    if provider != 'team':
-        raw_prompt = with_visual_guidance(raw_prompt, host=provider, model=row.get('model') or task.get('model'))
+    if provider != 'team' and should_append_board_guidance(output_carrier):
+        raw_prompt = with_visual_guidance(
+            raw_prompt, host=provider, model=row.get('model') or task.get('model'), output_carrier=output_carrier,
+        )
         if not (task.get('is_team_worker') or teams.root_for_worker_session(sid)):
-            raw_prompt = with_reply_style(raw_prompt)
+            raw_prompt = with_reply_style(raw_prompt, output_carrier=output_carrier)
     spec = {
         'provider': provider,
         'request_id': req_id,
@@ -122,6 +133,7 @@ def _rebuild_spec_from_outbox(board, sid, row):
         'quote': quote,
         'model': row.get('model') or None,
         'effort': row.get('effort') or None,
+        'output_carrier': output_carrier,
         'stage': None,
         'image_paths': image_paths,
         'created_at': float(row.get('createdAt') or time.time()),

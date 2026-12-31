@@ -419,6 +419,7 @@ class TeamHandlers:
                 image_paths=adopted_paths,
                 image_ids=image_ids,
                 request_id=request_id,
+                output_carrier=payload.get('output_carrier'),
             )
         except Exception as exc:
             with self.server.lock:

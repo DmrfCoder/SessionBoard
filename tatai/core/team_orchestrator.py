@@ -79,8 +79,8 @@ from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.uploads import readable_upload_paths, attachment_descriptor, is_video_id
 from tatai.core.prompts import (
-    editable_prompt, extract_referenced_sessions, image_prompt, public_referenced_sessions,
-    strip_prompt_prefixes, with_reply_language,
+    editable_prompt, extract_referenced_sessions, image_prompt, normalize_output_carrier,
+    public_referenced_sessions, should_append_board_guidance, strip_prompt_prefixes, with_reply_language,
 )
 from tatai.core.transcript_cache import (
     FORMATTED_CACHE_MAX_BYTES, _session_transcript_lock, estimate_item_bytes,
@@ -349,6 +349,7 @@ class _TeamRunContext:
     subtasks: list = field(default_factory=list)
     delivered: dict = field(default_factory=dict)
     canceled_worker_sids: set = field(default_factory=set)
+    output_carrier: str | None = None
 
 
 _MID_TURN_UNSUPPORTED = '当前对话不支持运行中直接追问，请等待本轮结束或先手动停止当前任务'
@@ -544,7 +545,10 @@ def _record_mid_turn_followup(board, root_sid, spec, cfg, *, cwd):
         board, root_sid, spec.get('intent_text') or spec.get('clean_prompt') or spec.get('prompt'),
         request_id, cfg, turn_entry_seq=turn_entry_seq, cwd=cwd,
     )
-    followup_outbox.upsert(request_id, root_sid, 'team', text, image_ids=image_ids, quote=quote, state='delivered')
+    followup_outbox.upsert(
+        request_id, root_sid, 'team', text, image_ids=image_ids, quote=quote,
+        output_carrier=spec.get('output_carrier'), state='delivered',
+    )
     followup_outbox.reconcile(root_sid, [{'role': 'user', 'request_id': request_id}])
     board.record_followup_request(root_sid, request_id)
 
@@ -8691,6 +8695,14 @@ def _execute_role_attempt(
         review_prompt_kw['latest_user_instruction'] = latest_user_instruction
     if state.get('post_stop_turn') and (is_coordinator or direct_user_target or step_index == 1):
         review_prompt_kw['manual_stop_notice'] = _MANUAL_STOP_NOTICE
+    active_ctx = _active_run(root_sid)
+    effective_output_carrier = (
+        normalize_output_carrier(human_dispatch.get('output_carrier'))
+        if isinstance(human_dispatch, dict) and 'output_carrier' in human_dispatch
+        else normalize_output_carrier(active_ctx.output_carrier if active_ctx is not None else None)
+    )
+    if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'output_carrier'):
+        review_prompt_kw['output_carrier'] = effective_output_carrier
     is_entry = bool(initial_user_step or (step_index == 1 and original and instruction_text in {original, mentioned_prompt}))
     dispatch_intent = _step_dispatch_intent(board, root_sid, role, instruction_text, root_req_id, is_entry=is_entry)
     if human_dispatch is not None:
@@ -17941,7 +17953,11 @@ def _run_dynamic_flow(
                 "\n\n请检查上述结果：若还需要继续修改、补测或委派其他角色请按协议继续；"
                 "若全部任务已达成，请直接输出给用户的最终总结。"
             )
-        closing_hint += '\n\n交付给用户时请转译内部回执。' + teams._COORDINATOR_USER_REPLY_RULE
+        active_ctx = _active_run(root_sid)
+        if should_append_board_guidance(active_ctx.output_carrier if active_ctx is not None else None):
+            closing_hint += '\n\n交付给用户时请转译内部回执。' + teams._COORDINATOR_USER_REPLY_RULE
+        else:
+            closing_hint += '\n\n交付给用户时请转译内部回执。'
         if architect_active:
             nudge = teams.architect_first_principles_nudge('feedback', **architect_feedback)
             if nudge:
@@ -18166,6 +18182,7 @@ def start_team_turn(
     require_idle=False,
     workflow_actor_sid=None,
     override_checkpoint=None,
+    output_carrier=None,
 ):
     """Start an asynchronous Multi-Agent orchestration turn on `root_session_id`."""
     info = teams.get_team_session(root_session_id)
@@ -18176,6 +18193,7 @@ def start_team_turn(
     if not roles:
         raise RuntimeError('当前编队没有可用角色')
 
+    turn_output_carrier = normalize_output_carrier(output_carrier)
     with board.lock:
         current = teams.get_team_session(root_session_id)
         state = (current or {}).get('state') or {}
@@ -18207,7 +18225,9 @@ def start_team_turn(
                 raise TeamBusyError('当前协同编队正在执行中，请等待本轮完成或先点击停止')
             stop_event = threading.Event()
             _active_stop_events[root_session_id] = stop_event
-            _active_runs[root_session_id] = _TeamRunContext(stop_event, team_cfg.get('mode') or 'dynamic')
+            _active_runs[root_session_id] = _TeamRunContext(
+                stop_event, team_cfg.get('mode') or 'dynamic', output_carrier=turn_output_carrier,
+            )
 
     checkpoint = checkpoint or {}
     service_restart = resume_checkpoint and checkpoint.get('kind') == 'service_restart'
@@ -18649,6 +18669,7 @@ def start_team_turn(
                 user_text,
                 image_ids=image_ids or [],
                 quote=quote,
+                output_carrier=turn_output_carrier,
                 state='delivered',
                 baseline_count=0,
                 baseline_matches=0,

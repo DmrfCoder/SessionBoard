@@ -31,7 +31,15 @@ from tatai.core import hook_protocol
 from tatai.core.permissions import _scheduled_launch
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.runner_identity import validate_hook_runner_claims
-from tatai.core.prompts import with_reply_style, with_visual_guidance, append_referenced_sessions_prompt, clean_automatic_title, image_prompt
+from tatai.core.prompts import (
+    append_referenced_sessions_prompt,
+    clean_automatic_title,
+    image_prompt,
+    normalize_output_carrier,
+    should_append_board_guidance,
+    with_reply_style,
+    with_visual_guidance,
+)
 from tatai.core.session_refs import SessionRefError, build_referenced_sessions_context, resolve_launch_references
 from tatai.core.uploads import adopt_draft_images, draft_images
 from tatai.core.workspace import chat_folder
@@ -257,11 +265,12 @@ class CodexHandlers:
             if launch:
                 launch.bind(session_id, prompt=prompt)
             now = time.time()
+            output_carrier = normalize_output_carrier(payload.get('output_carrier'))
             paths = adopt_draft_images(images, session_id)
             question = append_referenced_sessions_prompt(image_prompt(prompt, paths), context_block)
-            if question:
-                question = with_visual_guidance(question, host='codex', model=model)
-                question = with_reply_style(question)
+            if question and should_append_board_guidance(output_carrier):
+                question = with_visual_guidance(question, host='codex', model=model, output_carrier=output_carrier)
+                question = with_reply_style(question, output_carrier=output_carrier)
             if question and launch:
                 question = worktree_deploy_prompt(question, launch.record, board=self.server)
             if readonly and question:

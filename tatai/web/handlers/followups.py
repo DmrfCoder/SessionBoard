@@ -47,7 +47,8 @@ from tatai.core.outbox import build_session_outbox
 from tatai.core.permissions import _scheduled_launch, board_approvals
 from tatai.core.prompts import (
     append_referenced_sessions_prompt, editable_prompt, extract_referenced_sessions, image_prompt,
-    public_referenced_sessions, quoted_followup, with_reply_language, with_reply_style, with_visual_guidance,
+    normalize_output_carrier, public_referenced_sessions, quoted_followup, should_append_board_guidance,
+    with_reply_language, with_reply_style, with_visual_guidance,
 )
 from tatai.core.session_refs import (
     SessionRefError, build_referenced_sessions_context, present_trae_reference_message, resolve_referenced_sessions,
@@ -941,6 +942,12 @@ class FollowupHandlers:
         if not cleaned and not img_paths:
             self.send_json(400, {'error': '追问内容不能为空'})
             return
+        has_carrier_override = 'output_carrier' in payload
+        effective_carrier = (
+            normalize_output_carrier(payload.get('output_carrier'))
+            if has_carrier_override
+            else normalize_output_carrier(snapshot.get('output_carrier'))
+        )
         quote = snapshot.get('quote')
         try:
             if provider == 'team':
@@ -954,10 +961,13 @@ class FollowupHandlers:
                 question = _GUEST_READONLY_GUIDANCE + question
             if len(question) > MAX_QUESTION_CHARS:
                 raise ValueError('追问内容过长')
-            if provider != 'team':
-                question = with_visual_guidance(question, host=provider, model=snapshot.get('model') or current_model)
+            if provider != 'team' and should_append_board_guidance(effective_carrier):
+                question = with_visual_guidance(
+                    question, host=provider, model=snapshot.get('model') or current_model,
+                    output_carrier=effective_carrier,
+                )
                 if not (task.get('is_team_worker') or teams.root_for_worker_session(session_id)):
-                    question = with_reply_style(question)
+                    question = with_reply_style(question, output_carrier=effective_carrier)
             if 'referenced_sessions' not in payload:
                 payload = {**payload, 'referenced_sessions': snapshot.get('referenced_sessions')}
             question, references = self._with_followup_references(
@@ -995,18 +1005,21 @@ class FollowupHandlers:
                 self.send_json(409, {'error': '该排队消息已变更或发出'})
                 return
             if followup_outbox.has_request(session_id, req_id):
-                if not followup_outbox.edit_queued(session_id, req_id, cleaned, references):
+                edit_kwargs = {'output_carrier': effective_carrier} if has_carrier_override else {}
+                if not followup_outbox.edit_queued(session_id, req_id, cleaned, references, **edit_kwargs):
                     self.send_json(409, {'error': '该排队消息已发出或不存在'})
                     return
             else:
                 image_ids = [Path(p).name for p in img_paths]
                 followup_outbox.upsert(
                     req_id, session_id, provider, cleaned, image_ids=image_ids, quote=quote,
-                    model=snapshot.get('model'), effort=snapshot.get('effort'), state='queued',
+                    model=snapshot.get('model'), effort=snapshot.get('effort'),
+                    output_carrier=effective_carrier, state='queued',
                     referenced_sessions=references, now=snapshot.get('created_at'),
                 )
             update_queued_cli_followup(self.server, session_id, req_id, lambda spec: spec.update(
-                clean_prompt=cleaned, intent_text=new_prompt.strip(), raw_prompt=req_prompt, prompt=send_prompt, referenced_sessions=references,
+                clean_prompt=cleaned, intent_text=new_prompt.strip(), raw_prompt=req_prompt, prompt=send_prompt,
+                referenced_sessions=references, output_carrier=effective_carrier,
             ))
             state = self.server.followups.get(session_id)
             if state and state.get('status') == 'waiting_session' and state.get('client_request_id') == req_id:
@@ -1326,10 +1339,13 @@ class FollowupHandlers:
             except ValueError:
                 self.send_json(400, {'error': '不支持的模型或思考深度'})
                 return
-        if provider != 'team':
-            question = with_visual_guidance(question, host=provider, model=model or task_snap.get('model'))
+        output_carrier = normalize_output_carrier(payload.get('output_carrier'))
+        if provider != 'team' and should_append_board_guidance(output_carrier):
+            question = with_visual_guidance(
+                question, host=provider, model=model or task_snap.get('model'), output_carrier=output_carrier,
+            )
             if not (task_snap.get('is_team_worker') or teams.root_for_worker_session(session_id)):
-                question = with_reply_style(question)
+                question = with_reply_style(question, output_carrier=output_carrier)
         messages = None
         if quote is not None:
             visible_sid = request_session_id or session_id
@@ -1560,6 +1576,7 @@ class FollowupHandlers:
                     'quote': quote,
                     'model': None,
                     'effort': None,
+                    'output_carrier': output_carrier,
                     'stage': stage,
                     'image_paths': image_paths,
                     'created_at': now,
@@ -1634,6 +1651,7 @@ class FollowupHandlers:
                     'quote': quote,
                     'model': model,
                     'effort': effort,
+                    'output_carrier': output_carrier,
                     'stage': stage,
                     'image_paths': image_paths,
                     'created_at': now,
@@ -1704,6 +1722,7 @@ class FollowupHandlers:
                 quote=quote,
                 model=model,
                 effort=effort,
+                output_carrier=output_carrier,
                 state=outbox_state,
                 baseline_count=baseline_count,
                 baseline_matches=baseline_matches,
@@ -1855,6 +1874,7 @@ class FollowupHandlers:
                 intent_text = prompt
                 if guest_ctx and prompt:
                     prompt = _decorate_guest_prompt(prompt, guest_ctx['guest_name'])
+                output_carrier = normalize_output_carrier(payload.get('output_carrier'))
                 request_id = payload.get('client_request_id') or str(uuid.uuid4())
                 if not isinstance(request_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{4,100}', request_id):
                     raise ValueError('请求标识格式无效')
@@ -1916,6 +1936,7 @@ class FollowupHandlers:
                                     user_meta=user_meta or None,
                                     image_paths=image_paths, image_ids=image_ids, quote=quote,
                                     request_id=request_id, resume_checkpoint=resume_cp,
+                                    output_carrier=output_carrier,
                                 )
                             except team_orchestrator.TeamBusyError:
                                 if resume_cp:
@@ -1939,6 +1960,7 @@ class FollowupHandlers:
                                 'image_paths': [str(p) for p in image_paths],
                                 'image_ids': list(image_ids),
                                 'quote': quote,
+                                'output_carrier': output_carrier,
                                 'created_at': now,
                                 **_provenance_spec(provenance),
                             }
@@ -1946,7 +1968,7 @@ class FollowupHandlers:
                                 spec.update(guest_name=guest_ctx['guest_name'], guest_tool_policy=guest_ctx['tool_policy'])
                             followup_outbox.upsert(
                                 request_id, session_id, 'team', prompt,
-                                image_ids=image_ids, quote=quote, state='queued', now=now,
+                                image_ids=image_ids, quote=quote, output_carrier=output_carrier, state='queued', now=now,
                                 referenced_sessions=references,
                             )
                             enqueue_cli_followup(self.server, session_id, spec)
@@ -2175,10 +2197,13 @@ class FollowupHandlers:
             if effort and effort not in selected['efforts']:
                 self.send_json(400, {'error': '该模型不支持所选思考深度'})
                 return
-        if provider != 'team':
-            request_question = with_visual_guidance(request_question, host=provider, model=model or current_model)
+        output_carrier = normalize_output_carrier(payload.get('output_carrier'))
+        if provider != 'team' and should_append_board_guidance(output_carrier):
+            request_question = with_visual_guidance(
+                request_question, host=provider, model=model or current_model, output_carrier=output_carrier,
+            )
             if not (task.get('is_team_worker') or teams.root_for_worker_session(session_id)):
-                request_question = with_reply_style(request_question)
+                request_question = with_reply_style(request_question, output_carrier=output_carrier)
         if messages is None:
             messages = read_transcript(self.server, session_id)['messages']
             if provider == 'trae':
@@ -2252,6 +2277,7 @@ class FollowupHandlers:
                     quote=quote,
                     model=model,
                     effort=effort,
+                    output_carrier=output_carrier,
                     state='delivered',
                     baseline_count=baseline_count,
                     baseline_matches=baseline_matches,
@@ -2423,6 +2449,7 @@ class FollowupHandlers:
                 'quote': quote,
                 'model': model,
                 'effort': effort,
+                'output_carrier': output_carrier,
                 'stage': confirmation_stage,
                 'image_paths': image_paths,
                 'created_at': now,
@@ -2494,6 +2521,7 @@ class FollowupHandlers:
                 quote=quote,
                 model=model,
                 effort=effort,
+                output_carrier=output_carrier,
                 state='delivered' if launch_now else 'queued',
                 baseline_count=baseline_count,
                 baseline_matches=baseline_matches,

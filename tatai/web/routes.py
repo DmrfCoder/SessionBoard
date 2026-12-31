@@ -57,7 +57,7 @@ from tatai.core.dispatch_provenance import (
 from tatai.core.mid_turn import session_followup_wait_reason, session_supports_mid_turn_followup
 from tatai.core.outbox import build_session_outbox, list_unlanded_by_session
 from tatai.core.permissions import board_approvals, board_permissions
-from tatai.core.prompts import editable_prompt
+from tatai.core.prompts import editable_prompt, normalize_output_carrier
 from tatai.core.quota_usage import HOSTS as QUOTA_HOSTS, WINDOWS as QUOTA_WINDOWS, valid_model_id
 from tatai.core.session_search import is_visible_session
 from tatai.core.transcripts import (
@@ -2753,6 +2753,8 @@ def post_threads(self, path, match):
         if not isinstance(payload, dict):
             raise ValueError('payload')
         strip_internal_dispatch_fields(payload)
+        if 'output_carrier' in payload:
+            payload['output_carrier'] = normalize_output_carrier(payload.get('output_carrier'))
         resolve_thread_dispatch(self, payload)
         mode = payload.get('worktree_mode', 'auto')
         if mode not in ('direct', 'worktree', 'wait_main', 'auto', 'readonly_main'):
