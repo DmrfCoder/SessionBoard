@@ -2521,6 +2521,23 @@ def _has_matching_revise_history(review_history, slice_label, scope_paths, actua
     return False
 
 
+def _dependency_protected_delegations(delegations):
+    referenced = set()
+    for item in delegations:
+        for meta in item[6:8]:
+            if isinstance(meta, dict):
+                referenced.update(meta.get('depends_on') or ())
+    protected = set()
+    for item in delegations:
+        meta = item[6] if len(item) > 6 and isinstance(item[6], dict) else {}
+        routing = item[7] if len(item) > 7 and isinstance(item[7], dict) else {}
+        if (item[0].get('_orch_dependency_graph') or meta.get('depends_on') or routing.get('depends_on') or
+                referenced.intersection(filter(None, (meta.get('task_id'), meta.get('slice'),
+                                                      item[0].get('_orch_node_id'))))):
+            protected.add(id(item))
+    return protected
+
+
 def _expand_oversized_review_delegations(
     delegations,
     *,
@@ -2535,6 +2552,7 @@ def _expand_oversized_review_delegations(
     if not delegations:
         return delegations
     writers = set(write_role_ids or ())
+    protected = _dependency_protected_delegations(delegations)
     expanded = []
     for item in delegations:
         target_role, brief, allow_cli_fallback, effort_override, force_fresh, explicit_verify, parallel_meta, routing_meta = item
@@ -2543,7 +2561,8 @@ def _expand_oversized_review_delegations(
         action_mode = r_meta.get('action_mode')
         is_review = (action_mode == 'review') or (not action_mode and bool((target_role or {}).get('review_gate')))
         if (
-            not is_review
+            id(item) in protected
+            or not is_review
             or p_meta.get('parallel') is False
             or r_meta.get('auto_sharded_review')
             or (target_role or {}).get('id') in writers
@@ -9408,6 +9427,15 @@ def _execute_role_attempt(
         env = runtime_bridge.current_control_env() or {}
         dag_nodes, delegations = _prune_discarded_dag_dispatch(
             env.get('TOWER_TEAM_RUN_ID'), dag_nodes, delegations)
+    if delegations and not dag_nodes:
+        graph = teams.resolve_delegation_dependency_graph(delegations)
+        if not graph['ok']:
+            delegation_diagnostics = [*delegation_diagnostics, *graph['diagnostics']]
+            env = runtime_bridge.current_control_env() or {}
+            runtime_bridge.cancel_dispatch_nodes(env.get('TOWER_TEAM_RUN_ID'),
+                [item[0].get('_orch_node_id') for item in delegations
+                 if item[0].get('_orch_node_id')], reason='invalid_dependency_graph')
+            delegations = []
     frontline = entry_id != coord_id and role['id'] == entry_id and effective_allow_escalation
     deferred_spec_seq = None
     invalid_dispatch_draft = dynamic_controller and defer_terminal_commit and delegation_diagnostics and not delegations
@@ -9910,6 +9938,8 @@ def _record_harness_pause_checkpoint(
         **({'force_fresh': True} if force_fresh or getattr(pause, 'force_rotate_reason', None) else {}),
         **({'force_rotate_reason': pause.force_rotate_reason} if getattr(pause, 'force_rotate_reason', None) else {}),
         **({'verify_mode': verify_mode} if verify_mode else {}),
+        **({'task_id': p_meta['task_id']} if p_meta.get('task_id') else {}),
+        **({'depends_on': list(p_meta['depends_on'])} if p_meta.get('depends_on') else {}),
         **({'slice': p_meta['slice']} if p_meta.get('slice') else {}),
         **({'scope': list(p_meta['scope'])} if p_meta.get('scope') else {}),
         **({'parallel': False} if p_meta.get('parallel') is False else {}),
@@ -10108,6 +10138,8 @@ def _build_dynamic_guard_checkpoint(
         'effort_override': effort_override,
         **({'force_fresh': True} if force_fresh else {}),
         **({'verify_mode': verify_mode} if verify_mode else {}),
+        **({'task_id': p_meta['task_id']} if p_meta.get('task_id') else {}),
+        **({'depends_on': list(p_meta['depends_on'])} if p_meta.get('depends_on') else {}),
         **({'slice': p_meta['slice']} if p_meta.get('slice') else {}),
         **({'scope': list(p_meta['scope'])} if p_meta.get('scope') else {}),
         **({'parallel': False} if p_meta.get('parallel') is False else {}),
@@ -10158,7 +10190,8 @@ def _record_dynamic_pause_checkpoint(board, root_sid, checkpoint, *, role_id, le
 
 
 def _delegation_failure_summary(diagnostics):
-    details = '；'.join(f'第 {item["line"]} 行：{item["reason"]}' for item in diagnostics[:8])
+    details = '；'.join((f'第 {item["line"]} 行：' if item.get('line') is not None else '')
+                       + item['reason'] for item in diagnostics[:8])
     return f'{len(diagnostics)} 条派单解析失败（{details}{"；其余见账本" if len(diagnostics) > 8 else ""}）'
 
 
@@ -12084,6 +12117,9 @@ def _normalize_parallel_meta(raw):
     if not isinstance(raw, dict):
         return {}
     out = {}
+    task_id = teams.normalize_delegate_task_id(raw.get('task_id'))
+    if task_id:
+        out['task_id'] = task_id
     slice_label = teams.normalize_delegate_slice(raw.get('slice'))
     if slice_label:
         out['slice'] = slice_label
@@ -12256,6 +12292,9 @@ def _serialize_delegation_item(item, *, handoff_logged=False):
     norm_verify = teams.normalize_verify_mode(verify_mode)
     if norm_verify:
         data['verify_mode'] = norm_verify
+    for key in ('task_id', 'depends_on', 'session_mode'):
+        if parallel_meta.get(key):
+            data[key] = parallel_meta[key]
     if parallel_meta.get('slice'):
         data['slice'] = parallel_meta['slice']
     if parallel_meta.get('scope'):
@@ -13849,10 +13888,11 @@ def _deflect_unsolicited_sync_reviews(root_sid, delegations, *, changed_files, c
     """Defer only reliably captured production diffs; preserve synchronous safety fallbacks."""
     from tatai.core import async_code_review
     kept, notices = [], []
+    protected = _dependency_protected_delegations(delegations)
     deferred = False
     for item in delegations:
         routing = item[7] or {}
-        if (routing.get('action_mode') != 'review' or routing.get('auto_chained_from')
+        if ((cancel_node and id(item) in protected) or routing.get('action_mode') != 'review' or routing.get('auto_chained_from')
                 or routing.get('force_sync_review')):
             kept.append(item)
             continue
@@ -14216,6 +14256,55 @@ def _run_dynamic_flow(
 
     redundant_design_confirm_count = 0
     probe_rejections = min(_PROBE_REJECTION_LIMIT, _safe_nonneg_int((frame or {}).get('probe_rejections')))
+
+    def reject_dependency_dispatch(diagnostics, active_override=None):
+        nonlocal unresolved_delegation_diagnostics, delegation_parse_rejects, budget_hops
+        nonlocal current_prompt, pending_coordinator_summary, step_harness_override
+        unresolved_delegation_diagnostics = list(diagnostics)
+        summary = _delegation_failure_summary(unresolved_delegation_diagnostics)
+        retry_prompt = (
+            f'上一条派单未生效。{summary}。'
+            '请按当前角色名册和原任务要求重新下发待执行工单。每条使用成对的 '
+            '<tower-delegate to="角色名册中的标识">具体任务</tower-delegate>，'
+            '正文不能为空，派单标签不要放在 Markdown 代码中。请直接重派，严禁口头宣称已开干或提前结单。'
+        )
+        stage_exhausted = _stage_budget_reached()
+        budget_exhausted = stage_exhausted or budget_hops >= hop_budget
+        paused = budget_exhausted or delegation_parse_rejects >= _DELEGATION_PARSE_REJECTION_LIMIT
+        teams.append_ledger_entry(
+            root_sid, 'system', f'{summary}。' + ('派单已暂停。' if paused else '已退回主控纠偏。'),
+            role_id=current_role['id'], meta={
+                'kind': 'delegation_parse_rejected',
+                'parse_diagnostics': unresolved_delegation_diagnostics,
+                'delegation_parse_rejects': delegation_parse_rejects + int(not paused),
+            },
+        )
+        if paused:
+            budget_reason = '本轮执行预算已用尽。' if budget_exhausted else '自动纠偏已达上限。'
+            reason = f'派单指令异常，本次未启动执行角色。{budget_reason}{summary}。'
+            checkpoint = _build_dynamic_guard_checkpoint(
+                kind='delegation_parse_error', target_role=current_role, reason=reason,
+                pending_instruction=retry_prompt, coordinator_role_id=None,
+                total_hops=total_hops, budget_hops=budget_hops, hop_budget=hop_budget,
+                escalated_to_coordinator=escalated_to_coordinator,
+                user_goal=user_goal, role_mandates=role_mandates,
+                extra_fields={
+                    **checkpoint_progress(), 'pending_coordinator_summary': True,
+                    **({'hop_limit_kind': 'stage_budget'} if stage_exhausted else {}),
+                },
+            )
+            return _record_dynamic_pause_checkpoint(
+                board, root_sid, checkpoint, role_id=current_role['id'], ledger_text=reason,
+            )
+        delegation_parse_rejects += 1
+        budget_hops += 1
+        current_prompt = retry_prompt
+        pending_coordinator_summary = True
+        step_harness_override = active_override
+        save_coordinator_checkpoint(current_prompt, closing=True)
+        teams.update_team_state(root_sid, budget_hop_count=budget_hops)
+        board.bump_event_seq()
+        return None
 
     def checkpoint_progress():
         return {
@@ -14628,7 +14717,7 @@ def _run_dynamic_flow(
         }
         # The restart frame stores its first worker separately from the rest of the batch.
         option_keys = ('allow_cli_fallback', 'effort_override', 'force_fresh', 'verify_mode',
-                       'slice', 'scope', 'parallel', 'routing_meta')
+                       'task_id', 'depends_on', 'session_mode', 'slice', 'scope', 'parallel', 'routing_meta')
         first = {key: original[key] for key in option_keys if key in original}
         first.update(role_id=original['dynamic_resume_role_id'], brief=original['pending_instruction'],
                      handoff_logged=original.get('dynamic_handoff_logged', True))
@@ -15115,49 +15204,9 @@ def _run_dynamic_flow(
             dispatch_warning = ''
             if not delegations and not auto_escalation_reason and (parse_diagnostics or unresolved_delegation_diagnostics):
                 unresolved_delegation_diagnostics = parse_diagnostics or unresolved_delegation_diagnostics
-                summary = _delegation_failure_summary(unresolved_delegation_diagnostics)
-                retry_prompt = (
-                    f'上一条派单未生效。{summary}。'
-                    '请按当前角色名册和原任务要求重新下发待执行工单。每条使用成对的 '
-                    '<tower-delegate to="角色名册中的标识">具体任务</tower-delegate>，'
-                    '正文不能为空，派单标签不要放在 Markdown 代码中。请直接重派，严禁口头宣称已开干或提前结单。'
-                )
-                stage_exhausted = _stage_budget_reached()
-                budget_exhausted = stage_exhausted or budget_hops >= hop_budget
-                paused = budget_exhausted or delegation_parse_rejects >= _DELEGATION_PARSE_REJECTION_LIMIT
-                teams.append_ledger_entry(
-                    root_sid, 'system', f'{summary}。' + ('派单已暂停。' if paused else '已退回主控纠偏。'),
-                    role_id=current_role['id'], meta={
-                        'kind': 'delegation_parse_rejected',
-                        'parse_diagnostics': unresolved_delegation_diagnostics,
-                        'delegation_parse_rejects': delegation_parse_rejects + int(not paused),
-                    },
-                )
-                if paused:
-                    budget_reason = '本轮执行预算已用尽。' if budget_exhausted else '自动纠偏已达上限。'
-                    reason = f'派单指令异常，本次未启动执行角色。{budget_reason}{summary}。'
-                    checkpoint = _build_dynamic_guard_checkpoint(
-                        kind='delegation_parse_error', target_role=current_role, reason=reason,
-                        pending_instruction=retry_prompt, coordinator_role_id=None,
-                        total_hops=total_hops, budget_hops=budget_hops, hop_budget=hop_budget,
-                        escalated_to_coordinator=escalated_to_coordinator,
-                        user_goal=user_goal, role_mandates=role_mandates,
-                        extra_fields={
-                            **checkpoint_progress(), 'pending_coordinator_summary': True,
-                            **({'hop_limit_kind': 'stage_budget'} if stage_exhausted else {}),
-                        },
-                    )
-                    return _record_dynamic_pause_checkpoint(
-                        board, root_sid, checkpoint, role_id=current_role['id'], ledger_text=reason,
-                    )
-                delegation_parse_rejects += 1
-                budget_hops += 1
-                current_prompt = retry_prompt
-                pending_coordinator_summary = True
-                step_harness_override = active_override
-                save_coordinator_checkpoint(current_prompt, closing=True)
-                teams.update_team_state(root_sid, budget_hop_count=budget_hops)
-                board.bump_event_seq()
+                paused_result = reject_dependency_dispatch(unresolved_delegation_diagnostics, active_override)
+                if paused_result is not None:
+                    return paused_result
                 continue
             unresolved_delegation_diagnostics = []
             if parse_diagnostics:
@@ -15771,7 +15820,7 @@ def _run_dynamic_flow(
                 label = (item[6] or {}).get('slice') or str(idx)
                 has_deps = bool(dag_deps.get(node_id) or (item[6] or {}).get('depends_on')
                                 or (item[7] or {}).get('depends_on'))
-                if has_deps or node_id in referenced or label in referenced:
+                if has_deps or node_id in referenced or label in referenced or (item[6] or {}).get('task_id') in referenced:
                     protected_items.append(item)
                 else:
                     wave_items.append(item)
@@ -16038,25 +16087,26 @@ def _run_dynamic_flow(
                         'session_mode': entry.get('session_mode') or 'auto',
                     })
             else:
-                id_by_label = {}
-                raw_specs = []
+                graph = teams.resolve_delegation_dependency_graph(delegations)
+                if not graph['ok']:
+                    runtime_bridge.cancel_dispatch_nodes(dag_run_id,
+                        [d[0]['_orch_node_id'] for d in delegations if d[0].get('_orch_node_id')],
+                        reason='invalid_dependency_graph')
+                    paused_result = reject_dependency_dispatch(graph['diagnostics'])
+                    if paused_result is not None:
+                        return paused_result
+                    continue
+                node_ids = [d[0].get('_orch_node_id') or uuid.uuid4().hex for d in delegations]
                 for idx, d_item in enumerate(delegations):
                     d_target = _route_item(idx)
-                    d_pmeta = _normalize_parallel_meta(d_item[6] if len(d_item) > 6 else {})
-                    d_rmeta = _normalize_routing_meta(d_item[7] if len(d_item) > 7 else {})
-                    tid = d_pmeta.get('slice') or str(idx)
-                    nid = d_target.get('_orch_node_id') or uuid.uuid4().hex
-                    id_by_label[tid] = nid
-                    raw_specs.append((nid, tid, (d_target, *d_item[1:]), d_pmeta, d_rmeta))
-                for nid, tid, d_item, d_pmeta, d_rmeta in raw_specs:
-                    d_target = d_item[0]
-                    raw_deps = d_pmeta.get('depends_on') or d_rmeta.get('depends_on') or ()
-                    dep_nids = [id_by_label.get(dep, dep) for dep in raw_deps]
+                    d_pmeta = _normalize_parallel_meta(d_item[6])
+                    d_rmeta = _normalize_routing_meta(d_item[7])
+                    nid, tid = node_ids[idx], graph['task_ids'][idx]
                     smode = d_rmeta.get('session_mode') or d_pmeta.get('session_mode') or ('fresh' if d_item[4] else 'auto')
-                    dag_item_map[nid] = (tid, d_item)
+                    dag_item_map[nid] = (tid, (d_target, *d_item[1:]))
                     nodes_spec.append({
                         'node_id': nid,
-                        'deps': dep_nids,
+                        'deps': [node_ids[i] for i in graph['deps_by_index'][idx]],
                         'task_kind': d_target.get('action_mode') or 'code',
                         'role_id': d_target['id'],
                         'scope': list(d_pmeta.get('scope') or ()),
@@ -16076,13 +16126,27 @@ def _run_dynamic_flow(
 
             # Topological checkpoint order also supports the sequential legacy recovery path.
             ordered_specs, pending_specs = [], list(nodes_spec)
+            satisfied = runtime_bridge.completed_node_ids(dag_run_id) if dag_nodes_from_res else set()
+            graph_error = []
             while pending_specs:
-                ready_specs = [s for s in pending_specs if all(
-                    d in {n['node_id'] for n in ordered_specs} for d in s['deps'])]
+                ready_specs = [spec for spec in pending_specs if set(spec['deps']) <= satisfied]
                 if not ready_specs:
-                    raise ValueError('Invalid task dependency graph')
+                    known = {spec['node_id'] for spec in nodes_spec} | satisfied
+                    missing = {dep for spec in pending_specs for dep in spec['deps'] if dep not in known}
+                    graph_error = [{'code': 'missing_dependency' if missing else 'dependency_cycle',
+                        'reason': ('前置依赖不存在：' + '、'.join(sorted(missing)) if missing else
+                                   '循环依赖涉及任务：' + '、'.join(dag_item_map[spec['node_id']][0] for spec in pending_specs))}]
+                    break
                 ordered_specs.extend(ready_specs)
-                pending_specs = [s for s in pending_specs if s not in ready_specs]
+                satisfied.update(spec['node_id'] for spec in ready_specs)
+                pending_specs = [spec for spec in pending_specs if spec not in ready_specs]
+            if graph_error:
+                runtime_bridge.cancel_dispatch_nodes(dag_run_id,
+                    [spec['node_id'] for spec in nodes_spec], reason='invalid_dependency_graph')
+                paused_result = reject_dependency_dispatch(graph_error)
+                if paused_result is not None:
+                    return paused_result
+                continue
             dag_sub_results = {}
             dag_canceled = set()
             dag_deflected = set()
@@ -16132,7 +16196,9 @@ def _run_dynamic_flow(
                     'dynamic_handoff_logged': active in dag_running,
                     'pending_instruction': item[1], 'allow_cli_fallback': bool(item[2]),
                     'effort_override': item[3], 'force_fresh': bool(item[4]),
-                    'verify_mode': item[5], 'slice': (item[6] or {}).get('slice'),
+                    'verify_mode': item[5], 'task_id': (item[6] or {}).get('task_id'),
+                    'depends_on': (item[6] or {}).get('depends_on'),
+                    'slice': (item[6] or {}).get('slice'),
                     'scope': list((item[6] or {}).get('scope') or ()), 'routing_meta': item[7],
                     'user_goal': user_goal, 'role_mandates': role_mandates or {},
                     'side_effect_class': item[0].get('side_effect_class'),
@@ -16408,6 +16474,8 @@ def _run_dynamic_flow(
                         'mention': k_routed['mention'],
                         'role_name': k_routed['name'],
                         'action_mode': k_action,
+                        'task_id': (k_pmeta or {}).get('task_id'),
+                        'depends_on': (k_pmeta or {}).get('depends_on'),
                         'slice': (k_pmeta or {}).get('slice') or '',
                         'scope': list((k_pmeta or {}).get('scope') or ()),
                         'brief': ' '.join((k_brief or '').split())[:220],
@@ -17130,6 +17198,8 @@ def _run_dynamic_flow(
                 'effort_override': b0_effort,
                 **({'force_fresh': True} if b0_fresh else {}),
                 **({'verify_mode': b0_eff_verify} if b0_eff_verify else {}),
+                **({'task_id': b0_pmeta['task_id']} if b0_pmeta.get('task_id') else {}),
+                **({'depends_on': list(b0_pmeta['depends_on'])} if b0_pmeta.get('depends_on') else {}),
                 **({'slice': b0_pmeta['slice']} if b0_pmeta.get('slice') else {}),
                 **({'scope': list(b0_pmeta['scope'])} if b0_pmeta.get('scope') else {}),
                 **({'parallel': False} if b0_pmeta.get('parallel') is False else {}),
