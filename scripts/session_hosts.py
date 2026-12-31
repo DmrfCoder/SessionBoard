@@ -651,6 +651,14 @@ def normalize_trae(raw):
     return event
 
 
+def _notify_trae_worker():
+    # Hooks may run in a separate process; never import or start a worker here.
+    module = sys.modules.get('trae_native_transport')
+    wake = getattr(module, 'wake_worker', None)
+    if callable(wake):
+        wake()
+
+
 def enqueue(session_id, request_id, prompt):
     if owner(session_id)['provider'] != 'trae' or not REQUEST_ID.fullmatch(request_id or ''):
         raise ValueError('TRAE 投递目标或正式请求 ID 无效')
@@ -668,6 +676,7 @@ def enqueue(session_id, request_id, prompt):
                        (request_id,session_id,prompt,digest,'queued',now,now))
         db.commit()
     _bump_read_cache(DOMAIN_TRAE_REQUESTS)
+    _notify_trae_worker()
     return request(request_id)
 
 
@@ -757,6 +766,7 @@ def enqueue_probe(session_id, request_id, prompt, expected_reply, report_dir=Non
         # Technical probes never use passive Hook fallback or a business event.
         db.commit()
     _bump_read_cache(DOMAIN_TRAE_REQUESTS)
+    _notify_trae_worker()
     return request(request_id)
 
 
@@ -804,6 +814,7 @@ def native_outcome(request_id, state, error=None, *, fallback=False):
                    "ELSE native_nonce END,updated_at=? WHERE request_id=? AND state IN ('queued','waking','uncertain')",
                    (state, error, fallback, time.time(), request_id))
     _bump_read_cache(DOMAIN_TRAE_REQUESTS)
+    _notify_trae_worker()
 
 
 def claim(event, eligible=None):

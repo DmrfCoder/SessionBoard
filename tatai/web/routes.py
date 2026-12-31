@@ -1404,7 +1404,7 @@ def _session_list_inputs(server, include_known_computers):
     # The SSE signature covers transcript/ledger changes. The list also exposes
     # metadata and runtime controls that may change without changing a transcript.
     fingerprint = sha256(repr((
-        signature, memory_stamp, cli_continuations.all_continuations(), questions, readonly,
+        signature, memory_stamp, cli_continuations.continuations_revision(), questions, readonly,
         generation[0], generation[-2:], db_and_wal_signature(paths.DATA_DIR / "goal-ledger.sqlite3"),
         project_roots, agy_bridge_ready, payload,
     )).encode('utf-8', errors='backslashreplace')).digest()

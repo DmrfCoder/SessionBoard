@@ -5,10 +5,23 @@ import os
 from pathlib import Path
 import socket
 import time
+import threading
 
 import session_hosts
 
 PROTOCOL = 1
+WORKER_MIN_INTERVAL = 1.0
+WORKER_MAX_INTERVAL = 15.0
+_wake_event = threading.Event()
+
+
+def wake_worker():
+    _wake_event.set()
+
+
+def _next_idle_interval(current, has_pending):
+    return (WORKER_MIN_INTERVAL if has_pending else
+            min(WORKER_MAX_INTERVAL, max(WORKER_MIN_INTERVAL, float(current)) * 2.0))
 
 
 class NotSent(Exception):
@@ -44,15 +57,9 @@ def rpc(workspace, payload):
 
 
 def health():
-    workspaces = {}
-    if session_hosts.DB.is_file():
-        from contextlib import closing
-        import sqlite3
-        with closing(sqlite3.connect(session_hosts.DB)) as db:
-            db.execute('PRAGMA query_only=ON')
-            workspaces = {row[0]:row[1] for row in db.execute(
-                "SELECT cwd,native_session_id FROM session_hosts WHERE provider='trae' AND cwd IS NOT NULL")}
-        session_hosts._ensure_wal_keeper(session_hosts.DB, harden_permissions=True)
+    workspaces = {row['cwd']: row['native_session_id']
+                  for row in session_hosts.observed_sessions(False, provider='trae')
+                  if row.get('cwd') is not None}
     results = []
     for workspace in sorted(workspaces):
         try:
@@ -65,7 +72,8 @@ def health():
 
 def tick(eligible):
     """Recover through the durable relay journal; ambiguous sends are never repeated."""
-    for row in session_hosts.pending_native():
+    pending = session_hosts.pending_native()
+    for row in pending:
         target = session_hosts.owner(row['session_id'])
         workspace = target.get('cwd')
         if not workspace:
@@ -100,15 +108,15 @@ def tick(eligible):
         except (OSError, ValueError, RuntimeError) as exc:
             session_hosts.native_outcome(row['request_id'], 'uncertain', str(exc))
 
+    return len(pending)
 
 
 _worker_started = False
-_worker_lock = __import__('threading').Lock()
+_worker_lock = threading.Lock()
 
 
 def start_worker(eligible=None):
     """Run only this board's TRAE queue; never consult another project's state."""
-    import threading
     global _worker_started
     if eligible is None:
         eligible = lambda row: (session_hosts.REQUEST_ID.fullmatch(row.get('request_id', '')) is not None
@@ -118,12 +126,17 @@ def start_worker(eligible=None):
             return
         _worker_started = True
     def run():
+        interval = WORKER_MIN_INTERVAL
         while True:
+            pending_count = 0
             try:
-                tick(eligible)
+                pending_count = tick(eligible)
             except Exception:
                 # Durable request states retain failures and uncertain sends.
                 # Failure of observation must never restart an executor.
                 pass
-            time.sleep(1)
+            interval = _next_idle_interval(interval, bool(pending_count))
+            if _wake_event.wait(interval):
+                _wake_event.clear()
+                interval = WORKER_MIN_INTERVAL
     threading.Thread(target=run, name='board-trae-dispatch', daemon=True).start()

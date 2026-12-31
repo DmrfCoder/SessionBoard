@@ -925,7 +925,7 @@ def reconcile_observed_status(board):
         closed_trae_sids = set()
         try:
             import session_hosts
-            for row in session_hosts.observed_sessions(include_prompt=False):
+            for row in session_hosts.observed_sessions(include_prompt=False, provider='trae'):
                 if row.get('provider') == 'trae' and row.get('open') == 0:
                     closed_trae_sids.add(row['session_id'])
         except Exception:
