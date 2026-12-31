@@ -9,10 +9,11 @@ import secrets
 import sqlite3
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Optional
 
-from .contracts import (ControlIntent, OrchestrationEvent, RunRecord, TaskNode)
+from .contracts import (ControlIntent, NodeStatus, OrchestrationEvent, RunRecord, TaskNode)
 
 
 _RUN_JSON = {"spec": "spec_json", "meta": "meta_json"}
@@ -172,6 +173,41 @@ class OrchestrationStore:
         with self.transaction():
             self._insert("orch_runs", _columns(run, _RUN_JSON))
         return run
+
+    def prepare_step_node(self, root_session_id, default_run_id, *, explicit_run_id=None,
+                          requested_node_id=None, role_id='', coordinator=False,
+                          turn_seq=0, task_kind='research', scope=(),
+                          side_effect_class='read_only_idempotent', idempotency_key='',
+                          session_mode='auto', cancel_stale_fn=None, **metadata):
+        """Allocate within this session/run without mutating historical nodes."""
+        with self.transaction():
+            explicit = self.get_run(explicit_run_id) if explicit_run_id else None
+            run_id = (explicit_run_id if explicit_run_id and
+                      (explicit is None or explicit.root_session_id == root_session_id)
+                      else default_run_id)
+            run = self.get_run(run_id)
+            if run is not None and run.root_session_id != root_session_id:
+                raise ValueError('invalid run scope')
+            if run is None:
+                if cancel_stale_fn:
+                    cancel_stale_fn(self, root_session_id, run_id)
+                self.create_run(RunRecord(run_id, root_session_id,
+                    coordinator_role=role_id if coordinator else '', meta={'turn_seq': turn_seq}))
+            existing = self.get_node(requested_node_id) if requested_node_id else None
+            reallocated = existing is not None and existing.run_id != run_id
+            node_id = uuid.uuid4().hex if reallocated else requested_node_id or uuid.uuid4().hex
+            if existing is None or reallocated:
+                self.add_nodes(run_id, [TaskNode(node_id, role_id=role_id, task_kind=task_kind,
+                    scope=list(scope), side_effect_class=side_effect_class,
+                    idempotency_key=idempotency_key or requested_node_id or node_id,
+                    session_mode=session_mode)])
+            self.update_node(node_id, status=NodeStatus.RUNNING, role_id=role_id,
+                             task_kind=task_kind, **metadata)
+            if reallocated:
+                self.append_event(run_id, 'node_scope_reallocated', {
+                    'requested_node_id': requested_node_id, 'previous_run_id': existing.run_id,
+                    'allocated_node_id': node_id}, node_id)
+            return run_id, node_id
 
     def get_run(self, run_id):
         with self._lock:

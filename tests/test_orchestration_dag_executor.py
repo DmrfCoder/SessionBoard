@@ -368,6 +368,46 @@ class DagExecutorTests(unittest.TestCase, _GitFixtureMixin):
         self.assertEqual(set(canceled), {"B", "C"})
         self.assertEqual(self.store.get_node("X").status, NodeStatus.PENDING)
 
+    def test_outer_failure_or_cancel_overrides_optimistic_receipt_and_cancels_child(self):
+        for status in (NodeStatus.FAILED, NodeStatus.CANCELED):
+            run = 'fail-closed-' + status.value
+            self._new_run(run)
+            parent, child = run + '-parent', run + '-child'
+            self.store.add_nodes(run, [TaskNode(parent), TaskNode(child, deps=[parent])])
+            calls = []
+            def runner(node, cwd=None):
+                calls.append(node.node_id)
+                self.store.update_node(node.node_id, status=NodeStatus.COMPLETED,
+                    receipt=StepReceipt(node.node_id, status=NodeStatus.COMPLETED,
+                        verdict='CLEAN', summary='inner', outputs={'shared': 'inner'}))
+                return {'status': status.value, 'error': 'outer failure',
+                        'outputs': {'shared': 'outer', 'result': {'evidence': 'kept'}}}
+            execute_dag(self.store, run, runner)
+            settled = self.store.get_node(parent)
+            self.assertEqual(settled.status, status)
+            self.assertEqual(settled.receipt.status, status)
+            self.assertEqual(settled.error, 'outer failure')
+            self.assertEqual(settled.receipt.verdict, 'CLEAN')
+            self.assertEqual(settled.receipt.summary, 'inner')
+            self.assertEqual(settled.receipt.outputs, {'shared': 'inner', 'result': {'evidence': 'kept'}})
+            self.assertEqual(self.store.get_node(child).status, NodeStatus.CANCELED)
+            self.assertEqual(calls, [parent])
+
+    def test_outer_success_cannot_override_inner_failure_or_cancel(self):
+        for status in (NodeStatus.FAILED, NodeStatus.CANCELED):
+            run = 'inner-closed-' + status.value
+            self._new_run(run)
+            self.store.add_nodes(run, [TaskNode(run)])
+            def runner(node, cwd=None):
+                self.store.update_node(node.node_id, status=status,
+                    receipt=StepReceipt(node.node_id, status=status, summary='inner failure'))
+                return {'status': 'completed', 'outputs': {'result': 'outer evidence'}}
+            execute_dag(self.store, run, runner)
+            settled = self.store.get_node(run)
+            self.assertEqual(settled.status, status)
+            self.assertEqual(settled.receipt.status, status)
+            self.assertEqual(settled.receipt.outputs, {'result': 'outer evidence'})
+
     def test_preserves_existing_review_receipt_verdict_clean(self):
         self._new_run("preserve-verdict")
         self.store.add_nodes("preserve-verdict", [
@@ -395,6 +435,7 @@ class DagExecutorTests(unittest.TestCase, _GitFixtureMixin):
             return {
                 "status": "completed",
                 "summary": "outer wrapper summary",
+                "outputs": {"result": "post-verify evidence"},
                 "telemetry": {
                     "output_tokens": 90,
                     "cached_input_tokens": 40,
@@ -410,6 +451,7 @@ class DagExecutorTests(unittest.TestCase, _GitFixtureMixin):
         self.assertIsNotNone(rev.receipt)
         self.assertEqual(rev.receipt.verdict, "CLEAN")
         self.assertEqual(rev.receipt.summary, "independent review passed")
+        self.assertEqual(rev.receipt.outputs, {"result": "post-verify evidence"})
         self.assertEqual(rev.input_tokens, 320)
         self.assertEqual(rev.output_tokens, 90)
         self.assertEqual(rev.cached_input_tokens, 40)

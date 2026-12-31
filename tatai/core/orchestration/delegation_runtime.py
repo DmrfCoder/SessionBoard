@@ -1,5 +1,6 @@
 """Bounded, host-neutral evidence handoffs and fail-closed delegation decisions."""
 import json
+import os
 import posixpath
 import uuid
 from .contracts import TaskNode
@@ -130,10 +131,24 @@ def build_post_deploy_verify_report_prompt(base_instruction, node_receipts, *, a
     return '\n\n'.join(blocks)
 
 
-def _path(value):
-    value = str(value).strip().strip('`\"\'').removesuffix(' (已删除/还原)')
-    if not value or value.startswith('/') or '\\' in value or ':' in value:
+def _path(value, *, workspace_roots=()):
+    value = str(value).strip().strip('`"\'').removesuffix(' (已删除/还原)').strip().strip('`"\'')
+    if not value or '\0' in value or '\\' in value or ':' in value:
         return ''
+    # Reject lexical escape before realpath can hide it, including test exemptions.
+    if '..' in value.split('/'):
+        return ''
+    if os.path.isabs(value):
+        target = os.path.realpath(value)
+        for root in workspace_roots:
+            if not root:
+                continue
+            base = os.path.realpath(root)
+            if os.path.commonpath((base, target)) == base and target != base:
+                value = os.path.relpath(target, base).replace(os.sep, '/')
+                break
+        else:
+            return ''
     normalized = posixpath.normpath(value)
     return '' if normalized in ('.', '..') or normalized.startswith('../') else normalized
 
@@ -177,13 +192,14 @@ def extract_spec_contract(spec_text):
     return {key: list(dict.fromkeys(values)) for key, values in contract.items()}
 
 
-def detect_steward_boundary_violation(changed_files, file_boundaries):
+def detect_steward_boundary_violation(changed_files, file_boundaries, *, cwd=None, workspace_roots=()):
     if not file_boundaries:
         return []
-    boundaries = [_path(p) for p in file_boundaries if _path(p)]
+    roots = tuple(dict.fromkeys(r for r in (cwd, *workspace_roots) if r))
+    boundaries = [_path(p, workspace_roots=roots) for p in file_boundaries if _path(p, workspace_roots=roots)]
     violations = []
     for raw in changed_files:
-        path = _path(raw)
+        path = _path(raw, workspace_roots=roots)
         name = posixpath.basename(path)
         if path.startswith('.ui-audit/') or path.startswith(('tests/', 'test/')) or '/tests/' in path or name.startswith('test_') or '_test.' in name or '.test.' in name or '.spec.' in name:
             continue

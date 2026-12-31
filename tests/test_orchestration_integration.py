@@ -1051,6 +1051,84 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         self.assertEqual(result['delegation_diagnostics'], [])
         self.assertEqual(result['control_intents'][0]['kind'], 'dispatch')
 
+    def _controlled_scope_step(self, role, request='scope'):
+        @bridge.controlled_step
+        def fake(board, root_sid, team_cfg, role, root_req_id=None):
+            return {'clean_reply': 'ok', 'reply_meta': {}, 'env': bridge.current_control_env()}
+        return fake(self.board, self.sid, dict(self.cfg, orchestration_control_enabled=True),
+                    dict(id='coder', action_mode='code', **role), root_req_id=request)
+
+    def test_controlled_step_explicit_run_same_session_and_same_node(self):
+        with closing(self.store()) as store:
+            store.add_nodes(self.run_id, [TaskNode('scope-node', role_id='coder')])
+        result = self._controlled_scope_step({'_orch_run_id': self.run_id, '_orch_node_id': 'scope-node'})
+        self.assertEqual(result['env']['TOWER_TEAM_RUN_ID'], self.run_id)
+        self.assertEqual(result['env']['TOWER_TEAM_NODE_ID'], 'scope-node')
+        with closing(self.store()) as store:
+            self.assertEqual(store.get_node('scope-node').status, NodeStatus.COMPLETED)
+
+    def test_controlled_step_rejects_forged_foreign_run_and_preserves_history(self):
+        with closing(self.store()) as store:
+            store.create_run(RunRecord('foreign-scope', 'foreign-session'))
+            store.add_nodes('foreign-scope', [TaskNode('foreign-node', role_id='old',
+                status=NodeStatus.COMPLETED)])
+            before_run = store.get_run('foreign-scope').to_dict()
+            before_node = store.get_node('foreign-node').to_dict()
+        result = self._controlled_scope_step({'_orch_run_id': 'foreign-scope', '_orch_node_id': 'foreign-node'})
+        self.assertEqual(result['env']['TOWER_TEAM_RUN_ID'], self.sid + ':scope')
+        self.assertNotEqual(result['env']['TOWER_TEAM_NODE_ID'], 'foreign-node')
+        with closing(self.store()) as store:
+            self.assertEqual(store.get_run('foreign-scope').to_dict(), before_run)
+            self.assertEqual(store.get_node('foreign-node').to_dict(), before_node)
+
+    def test_controlled_step_reallocates_historical_node_with_audit_and_strict_token(self):
+        for active in (False, True):
+            with self.subTest(active=active):
+                old_run = 'old-scope-' + str(active)
+                new_run = 'new-scope-' + str(active)
+                requested = 'historical-' + str(active)
+                pending = 'pending-' + str(active)
+                with closing(self.store()) as store:
+                    store.create_run(RunRecord(old_run, self.sid,
+                        status=RunStatus.RUNNING if active else RunStatus.COMPLETED))
+                    store.add_nodes(old_run, [TaskNode(requested, role_id='coder',
+                        status=NodeStatus.RUNNING if active else NodeStatus.COMPLETED,
+                        error='preserved', started_at=123.5), TaskNode(pending)])
+                    before = store.get_node(requested).to_dict()
+                    before_bytes = tuple(store._db.execute(
+                        'SELECT * FROM orch_nodes WHERE node_id=?', (requested,)).fetchone())
+                result = self._controlled_scope_step({
+                    '_orch_run_id': '  ' + new_run + '  ', '_orch_node_id': requested})
+                allocated = result['env']['TOWER_TEAM_NODE_ID']
+                self.assertEqual(result['env']['TOWER_TEAM_RUN_ID'], new_run)
+                self.assertNotEqual(allocated, requested)
+                with closing(self.store()) as store:
+                    old = store.get_node(requested)
+                    if active:
+                        self.assertEqual(store.get_run(old_run).status, RunStatus.CANCELED)
+                        self.assertEqual(old.status, NodeStatus.CANCELED)
+                        self.assertEqual(store.get_node(pending).status, NodeStatus.CANCELED)
+                        self.assertEqual(
+                            {k: v for k, v in old.to_dict().items() if k not in ('status', 'updated_at')},
+                            {k: v for k, v in before.items() if k not in ('status', 'updated_at')})
+                    else:
+                        self.assertEqual(old.to_dict(), before)
+                        self.assertEqual(tuple(store._db.execute(
+                            'SELECT * FROM orch_nodes WHERE node_id=?', (requested,)).fetchone()), before_bytes)
+                        self.assertEqual(store.get_run(old_run).status, RunStatus.COMPLETED)
+                    node = store.get_node(allocated)
+                    self.assertEqual(node.run_id, new_run)
+                    self.assertFalse(node.parent_node_id)
+                    self.assertEqual(node.idempotency_key, requested)
+                    events = [e for e in store.list_events(new_run) if e.event_kind == 'node_scope_reallocated']
+                    self.assertEqual(len(events), 1)
+                    self.assertEqual(events[0].payload, {'requested_node_id': requested,
+                        'previous_run_id': old_run, 'allocated_node_id': allocated})
+                    with self.assertRaisesRegex(ValueError, 'invalid node scope'):
+                        store.issue_step_token(new_run, node_id=requested, role_id='coder')
+                    with self.assertRaisesRegex(ValueError, 'invalid node scope'):
+                        store.issue_step_token(new_run, node_id=allocated, role_id='other')
+
     def test_controlled_step_revokes_on_error_and_transport_passes_env(self):
         captured = {}
 

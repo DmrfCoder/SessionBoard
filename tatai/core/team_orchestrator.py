@@ -14979,8 +14979,8 @@ def _run_dynamic_flow(
         def run_attempt(prompt, repair_round, **attempt_options):
             # MCP must settle the attempt, not the dependency parent: a failed attempt
             # cannot cancel the downstream DAG while the block still has repair budget.
-            parent_id = role.get('_orch_node_id') or key
-            attempt_role = dict(role, _orch_node_id=f'{parent_id}:repair:{repair_round}')
+            attempt_role = dict(role, _orch_node_id=uuid.uuid4().hex,
+                                idempotency_key=f'{key}:repair:{repair_round}')
             return _execute_role_step(board, root_sid, team_cfg, attempt_role, prompt, **attempt_options)
         saved = saved_state()
         repair_round = _safe_nonneg_int(saved.get('repair_round'))
@@ -14999,7 +14999,8 @@ def _run_dynamic_flow(
                         *((result.get('reply_meta') or {}).get('boundary_observed_files') or ())]
             if exclusive:
                 observed.extend(_diff_workspace_snapshots(before_chunk, _snapshot_workspace_files(repair_cwd)))
-            violations = delegation_runtime.detect_steward_boundary_violation(observed, boundaries)
+            violations = delegation_runtime.detect_steward_boundary_violation(
+                observed, boundaries, cwd=repair_cwd, workspace_roots=(repair_cwd, gate_cwd))
             if violations:
                 result.setdefault('reply_meta', {}).update(step_status='failed', chunk_boundary_violation=list(dict.fromkeys(violations)))
             outcome = _objective_verification_outcome(result)
@@ -15216,7 +15217,7 @@ def _run_dynamic_flow(
                 ], cwd=gate_cwd))
             if steward_state.get('active') and current_role['id'] == steward_state.get('role_id'):
                 violations = delegation_runtime.detect_steward_boundary_violation(
-                    res.get('changed_files') or step_meta.get('changed_files') or [], steward_state.get('file_boundaries') or [])
+                    res.get('changed_files') or step_meta.get('changed_files') or [], steward_state.get('file_boundaries') or [], cwd=gate_cwd)
                 explicit_up = any((item[7] or {}).get('escalate') for item in res.get('delegations') or [] if len(item) > 7)
                 failed_step = bool(step_meta.get('worker_error') or step_meta.get('step_status') in ('failed', 'blocked') or res.get('verdict') == 'REVISE' or verify_outcome == 'failed')
                 failures = (int(steward_state.get('rework_failures') or 0) + 1 if failed_step else
@@ -16117,7 +16118,7 @@ def _run_dynamic_flow(
             )
 
             routed.update({key: item[0][key] for key in
-                ('_orch_node_id', 'side_effect_class', '_orch_session_mode') if key in item[0]})
+                ('_orch_node_id', '_orch_run_id', 'side_effect_class', '_orch_session_mode') if key in item[0]})
             if item[0].get('_orch_force_rotate_reason'):
                 routed = dict(routed, _orch_force_rotate_reason=item[0]['_orch_force_rotate_reason'])
             return routed
@@ -16277,7 +16278,7 @@ def _run_dynamic_flow(
                     d_item = entry['delegation']
                     d_target = _route_item(None, d_item)
                     d_target.update({key: d_item[0][key] for key in
-                        ('_orch_node_id', 'side_effect_class', '_orch_session_mode') if key in d_item[0]})
+                        ('_orch_node_id', '_orch_run_id', 'side_effect_class', '_orch_session_mode') if key in d_item[0]})
                     d_item = (d_target, *d_item[1:])
                     d_pmeta = d_item[6] if len(d_item) > 6 and isinstance(d_item[6], dict) else {}
                     dag_item_map[nid] = (entry.get('task_id') or nid, d_item)
@@ -16442,7 +16443,7 @@ def _run_dynamic_flow(
                 d_target, d_brief, d_fallback, d_effort, d_fresh, d_verify, d_pmeta, d_rmeta = d_item
                 d_pmeta = _normalize_parallel_meta(d_pmeta)
                 d_rmeta = _normalize_routing_meta(d_rmeta)
-                step_role = dict(d_target, _orch_node_id=node.node_id)
+                step_role = dict(d_target, _orch_node_id=node.node_id, _orch_run_id=dag_run_id)
                 if cwd and cwd != gate_cwd:
                     step_role['_orch_cwd'] = cwd
                 d_smode = d_rmeta.get('session_mode') or d_pmeta.get('session_mode')
@@ -17754,7 +17755,7 @@ def _run_dynamic_flow(
         critical_chunks = [e for e in wave_entries if any((e.get('meta') or {}).get(k) for k in
                            ('chunk_boundary_violation', 'chunk_repair_exhausted', 'chunk_contract_conflict', 'contract_conflict'))]
         if saved.get('active') and current_role['id'] == saved.get('role_id'):
-            violations = delegation_runtime.detect_steward_boundary_violation(list(set(turn_written_files) - set(saved.get('baseline_written_files') or [])), saved.get('file_boundaries') or [])
+            violations = delegation_runtime.detect_steward_boundary_violation(list(set(turn_written_files) - set(saved.get('baseline_written_files') or [])), saved.get('file_boundaries') or [], cwd=gate_cwd)
             failed_wave = wave_failed or _receipts_have_failure_signal([{'text': text, 'meta': {}} for text in feedback_blocks])
             failures = int(saved.get('rework_failures') or 0) + 1 if failed_wave else 0
             integration_failed = saved.get('integration_required') and failed_wave
@@ -17975,7 +17976,7 @@ def _run_post_deploy_verify_chain(board, root_sid, cfg, roles, instruction, payl
         def execute(node, *, cwd=None):
             nonlocal passed
             label, item = item_map[node.node_id]
-            role = dict(item['role'], _orch_node_id=node.node_id)
+            role = dict(item['role'], _orch_node_id=node.node_id, _orch_run_id=run_id)
             with lock:
                 handoff = delegation_runtime.build_dag_upstream_handoff_block(node.deps, completed, set(), item_map)
             try:

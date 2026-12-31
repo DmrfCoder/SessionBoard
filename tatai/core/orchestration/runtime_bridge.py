@@ -228,20 +228,17 @@ def controlled_step(function):
         if bound.get('dynamic_controller') and cfg.get('mode') != 'pipeline' and teams.is_execution_steward_role(cfg, team_info.get('state'), role['id']): coordinator = True
         turn_seq = bound.get('turn_start_seq') or team_info.get('state', {}).get('turn_start_seq', 0)
         started_at = time.time()
-        with _lock, closing(_store()) as store, store.transaction():
-            if not store.get_run(run_id):
-                _cancel_stale_runs(store, sid, run_id, 'superseded')
-                store.create_run(RunRecord(run_id, sid, coordinator_role=role['id'] if coordinator else '',
-                    meta={'turn_seq': turn_seq}))
-            if not store.get_node(node_id):
-                store.add_nodes(run_id, [TaskNode(node_id, role_id=role['id'],
-                    task_kind=task_kind, scope=list(bound.get('scope_paths') or []),
-                    side_effect_class=classify_checkpoint_side_effect({}, role),
-                    idempotency_key=role.get('idempotency_key') or node_id,
-                    session_mode=str(bound.get('session_mode') or role.get('_orch_session_mode') or 'auto'))])
-            store.update_node(node_id, status=NodeStatus.RUNNING, role_id=role['id'], task_kind=task_kind,
-                              started_at=started_at, model=str(role.get('model') or ''), host=str(role.get('host') or ''),
-                              handoff_id=str(role.get('_orch_handoff_id') or ''))
+        with _lock, closing(_store()) as store:
+            run_id, node_id = store.prepare_step_node(sid, run_id,
+                explicit_run_id=str(role.get('_orch_run_id') or '').strip(), requested_node_id=node_id,
+                role_id=role['id'], coordinator=coordinator, turn_seq=turn_seq,
+                task_kind=task_kind, scope=bound.get('scope_paths') or (),
+                side_effect_class=classify_checkpoint_side_effect({}, role),
+                idempotency_key=role.get('idempotency_key') or node_id,
+                session_mode=str(bound.get('session_mode') or role.get('_orch_session_mode') or 'auto'),
+                cancel_stale_fn=lambda st, root, run: _cancel_stale_runs(st, root, run, 'superseded'),
+                started_at=started_at, model=str(role.get('model') or ''),
+                host=str(role.get('host') or ''), handoff_id=str(role.get('_orch_handoff_id') or ''))
         previous = dict(_local.__dict__)
         _local.__dict__.clear()
         conv_ids = _step_conversation_ids(board, sid, role, bound, team_info, is_coordinator=coordinator)
@@ -332,7 +329,7 @@ def project_control_intents(intents, cfg):
                     canceled.add(nid)
                     canceled.update(cancel_dispatch_nodes(intent.run_id, [nid], reason='no_capable_role'))
                     continue
-                target = dict(target, _orch_node_id=nid, action_mode=task['task_kind'],
+                target = dict(target, _orch_node_id=nid, _orch_run_id=intent.run_id, action_mode=task['task_kind'],
                               side_effect_class=task['side_effect_class'], _orch_session_mode=smode,
                               _orch_dependency_graph=bool(deps or tid in referenced))
                 pmeta = {'task_id': tid, 'slice': tid, 'scope': task.get('scope_paths', []),

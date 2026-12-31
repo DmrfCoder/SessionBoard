@@ -20,6 +20,30 @@ def role(key, **extra):
 
 
 class UniversalDelegationTests(unittest.TestCase):
+    def test_boundary_absolute_paths_workspace_roots_and_symlink_are_safe(self):
+        from tatai.core.orchestration.delegation_runtime import detect_steward_boundary_violation as check
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'workspace'
+            root.mkdir()
+            slice_root = Path(tmp) / 'slice'
+            slice_root.mkdir()
+            alias = Path(tmp) / 'alias'
+            alias.symlink_to(root, target_is_directory=True)
+            allowed = [str(root / 'src/target.py'), str(root / 'tests/test_other.py'),
+                str(root / 'src/target.py') + ' (已删除/还原)',
+                '`' + str(alias / 'src/target.py') + '`', str(slice_root / 'src/target.py')]
+            self.assertEqual(check(allowed, ['src/target.py'], cwd=str(alias),
+                                   workspace_roots=(str(slice_root), str(root))), [])
+            denied = [str(root / 'src/other.py'), str(Path(tmp) / 'tests/test_outside.py'),
+                str(root / '../tests/test_escape.py'), '../tests/test_escape.py',
+                str(root / 'src/target.py') + '\0', 'src/target.py\0']
+            self.assertEqual(check(denied, ['src/target.py'], cwd=str(root)), denied)
+            self.assertEqual(check([str(root / 'src/target.py')], ['src/target.py']),
+                             [str(root / 'src/target.py')])
+            (root / 'linked').symlink_to(Path(tmp), target_is_directory=True)
+            escaped = str(root / 'linked/tests/test_outside.py')
+            self.assertEqual(check([escaped], ['src'], cwd=str(root)), [escaped])
+
     def test_catalogs_and_flat_rosters(self):
         catalog = json.loads(teams.DEFAULT_TEAM_CATALOG_PATH.read_text())
         configs = catalog['presets'] + [teams.daily_dev_preset()]

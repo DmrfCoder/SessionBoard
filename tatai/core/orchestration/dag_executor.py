@@ -277,10 +277,17 @@ def _settle_node(store, node_id: str, out: Any, t0: float, t1: float) -> NodeSta
         telem_updates = _merge_missing_telemetry(existing, telem, t0, t1)
         if existing.receipt is not None:
             final_status = existing.status if existing.status in _TERMINAL else status
-            if existing.status not in _TERMINAL:
+            if existing.status == NodeStatus.COMPLETED and status in (NodeStatus.FAILED, NodeStatus.CANCELED):
+                final_status = status
+            if final_status != existing.status or existing.status not in _TERMINAL:
                 telem_updates["status"] = final_status
                 if error and not existing.error:
                     telem_updates["error"] = error
+            merged_receipt = existing.receipt
+            merged_receipt.status = final_status
+            if receipt is not None:
+                merged_receipt.outputs = dict(receipt.outputs, **merged_receipt.outputs)
+            telem_updates["receipt"] = merged_receipt
             if telem_updates:
                 store.update_node(node_id, **telem_updates)
             return final_status

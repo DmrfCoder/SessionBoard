@@ -1,8 +1,10 @@
 """Isolated end-to-end checks for generic control transfers and evidence chains."""
+from contextlib import closing
 from copy import deepcopy
 import json
 from pathlib import Path
 import sys
+import subprocess
 import threading
 import unittest
 import uuid
@@ -708,3 +710,239 @@ class MilestoneEngineE2ETests(RuntimeSandbox, unittest.TestCase):
             self.assertFalse((self.workspace / 'outside.py').exists())
             self.assertEqual(sum(c.args[0].get('action_mode') == 'ops' for c in calls.call_args_list), 1 if variant == 'green' else 0)
             if (self.workspace / 'src/a.py').exists(): (self.workspace / 'src/a.py').unlink()
+
+
+class ControlledScopeE2ETests(RuntimeSandbox, unittest.TestCase):
+    """Production control wrapper, SQLite, DAG and CoW; only host execution is fake."""
+
+    def install_controlled(self, **options):
+        cfg = RuntimeE2ETests.flat_runtime_config(self)
+        cfg.update(orchestration_control_enabled=True, entry_role_pinned=True,
+                   auto_steward_handoff=False, **options)
+        self.install_config(cfg)
+        self.assertTrue(self.cfg['orchestration_control_enabled'])
+
+    def flow(self, worker, request):
+        return engine._run_dynamic_flow(self.board, self.sid, self.cfg,
+            next(r for r in teams.active_roles(self.cfg) if r['id'] == 'lead'),
+            '完成功能块', user_goal='完成功能块', turn_start_seq=0,
+            root_req_id=request, stop_event=threading.Event(), worker_executor=worker)
+
+    def assert_control(self, role):
+        env = engine.runtime_bridge.current_control_env()
+        self.assertTrue(env['TOWER_TEAM_STEP_TOKEN'])
+        self.assertTrue(env['TOWER_TEAM_RUN_ID'])
+        with closing(engine.runtime_bridge._store()) as store:
+            node = store.get_node(env['TOWER_TEAM_NODE_ID'])
+            self.assertEqual(node.run_id, env['TOWER_TEAM_RUN_ID'])
+            self.assertEqual(node.role_id, role['id'])
+        return node
+
+    def test_repair_restart_and_same_turn_retry_keep_budget_and_isolate_nodes(self):
+        for dag in (False, True):
+            for interrupted_round in (1, 2):
+                with self.subTest(dag=dag, interrupted_round=interrupted_round):
+                    self.install_controlled()
+                    issued, resumed, attempts = False, False, []
+                    old_nodes = []
+                    def worker(role, prompt, instruction):
+                        nonlocal issued
+                        node = self.assert_control(role)
+                        if role['id'] == 'lead':
+                            if issued:
+                                return '完成收口。<tower-no-proposal/>', None
+                            issued = True
+                            return ('<tower-delegate to="builder" ' + ('id="build" ' if dag else '') +
+                                'mode="code" scope="src/a.py">实现并测试</tower-delegate>' +
+                                ('<tower-delegate to="sensor" id="check" mode="ops" depends_on="build">检查产物</tower-delegate>' if dag else ''), None)
+                        if role['id'] == 'sensor':
+                            return '检查通过。', None
+                        state = self.state().get('chunk_repair_state') or {}
+                        reserved = next(iter(state.values()), {}).get('repair_round', 0)
+                        attempts.append((resumed, reserved, node))
+                        if not resumed and reserved == interrupted_round:
+                            raise engine._ServiceShutdownInterrupt('模拟重启')
+                        if resumed:
+                            self.assertIn('块内有界自修', prompt)
+                            return ('Ran 3 tests in 0.01s OK' if interrupted_round == 1 else
+                                    '测试失败 FAILED (failures=1)'), None
+                        return '测试失败 FAILED (failures=1)', None
+                    with self.assertRaises(engine._ServiceShutdownInterrupt):
+                        self.flow(worker, 'before-restart')
+                    saved = deepcopy(self.state()['chunk_repair_state'])
+                    self.assertEqual(len(saved), 1)
+                    key, budget = next(iter(saved.items()))
+                    self.assertTrue(budget['pending'])
+                    self.assertEqual(budget['repair_round'], interrupted_round)
+                    with closing(engine.runtime_bridge._store()) as store:
+                        old_nodes = [store.get_node(n.node_id).to_dict() for _, _, n in attempts]
+                    resumed, issued = True, False
+                    self.flow(worker, 'after-restart')
+                    final = self.state()['chunk_repair_state'][key]
+                    self.assertEqual(final['repair_round'], interrupted_round)
+                    self.assertFalse(final['pending'])
+                    self.assertEqual(final['result']['reply_meta']['chunk_repair_exhausted'], interrupted_round == 2)
+                    retry_nodes = [n for is_retry, _, n in attempts if is_retry]
+                    self.assertEqual(len(retry_nodes), 1)
+                    retry = retry_nodes[0]
+                    self.assertNotIn(retry.node_id, [n['node_id'] for n in old_nodes])
+                    self.assertNotEqual(retry.run_id, old_nodes[-1]['run_id'])
+                    self.assertEqual(retry.idempotency_key, f'{key}:repair:{interrupted_round}')
+                    self.assertEqual(retry.idempotency_key, old_nodes[-1]['idempotency_key'])
+                    with closing(engine.runtime_bridge._store()) as store:
+                        for old in old_nodes:
+                            current = store.get_node(old['node_id']).to_dict()
+                            # Supersession may cancel interrupted work, never rerun or complete it.
+                            self.assertEqual(current['started_at'], old['started_at'])
+                            self.assertEqual(current['run_id'], old['run_id'])
+                            self.assertEqual(current['receipt'], old['receipt'])
+                            if old['status'] != 'running':
+                                self.assertEqual(current['status'], old['status'])
+                            else:
+                                self.assertIn(current['status'], ('running', 'canceled'))
+                    self.assertNotIn('invalid node scope', json.dumps(teams.list_ledger_entries(self.sid)))
+
+    def test_controlled_post_verify_green_and_failures_cancel_and_wake_owner(self):
+        for variant in ('green', 'revise', 'write'):
+            with self.subTest(variant=variant):
+                self.install_controlled()
+                calls = []
+                def worker(role, prompt, instruction):
+                    self.assert_control(role)
+                    calls.append(role['id'])
+                    if role['id'] == 'sensor':
+                        if variant == 'write':
+                            (self.workspace / 'outside.py').write_text('value = 1')
+                        if variant == 'revise':
+                            return '<tower-verdict status="REVISE">核验失败</tower-verdict>', None
+                    return '核验通过，完成收口。<tower-no-proposal/>', None
+                self.run_inline(worker, prompt='部署回执', record_user_entry=False, request_id='controlled-post-' + variant,
+                    user_meta=dict(internal_worktree_task='post_deploy_continue', batch_state='settled',
+                        handoff_role_id='lead', post_verify_auto_close=True, post_verify=[
+                            dict(id='a', to='sensor', mode='review' if variant == 'revise' else 'ops', brief='接口验收'),
+                            dict(id='b', to='sensor', mode='ops', brief='下游验收', depends_on=['a'])]))
+                stats = [e['meta'] for e in teams.list_ledger_entries(self.sid)
+                         if e['meta'].get('kind') == 'post_deploy_verify_chain'][-1]
+                self.assertEqual(stats['all_green'], variant == 'green')
+                self.assertEqual(stats['auto_closed'], variant == 'green')
+                self.assertEqual(calls.count('sensor'), 2 if variant == 'green' else 1)
+                self.assertEqual(calls[-1], 'builder' if variant == 'green' else 'lead')
+                run_id = self.sid + ':post-verify:controlled-post-' + variant
+                with closing(engine.runtime_bridge._store()) as store:
+                    self.assertEqual(store.get_node(run_id + ':b').status.value,
+                                     'completed' if variant == 'green' else 'canceled')
+                    self.assertIn('result', store.get_node(run_id + ':a').receipt.outputs)
+                self.assertNotIn('invalid node scope', json.dumps(teams.list_ledger_entries(self.sid)))
+                (self.workspace / 'outside.py').unlink(missing_ok=True)
+
+    def test_post_verify_restart_reuses_exact_prior_outputs_for_downstream(self):
+        self.install_controlled()
+        payload = dict(batch_state='settled', handoff_role_id='lead', post_verify_auto_close=True,
+            post_verify=[dict(id='a', to='sensor', mode='ops', brief='先验'),
+                         dict(id='b', to='sensor', mode='ops', brief='后验', depends_on=['a'])])
+        restarted, calls = False, []
+        def worker(role, prompt, instruction):
+            self.assert_control(role)
+            calls.append(instruction)
+            if instruction == '后验':
+                if not restarted:
+                    raise engine._ServiceShutdownInterrupt('模拟重启')
+                self.assertIn('先验独有原始证据', prompt)
+                self.assertIn('node_receipt', prompt)
+            return '先验独有原始证据，核验通过。', None
+        def run():
+            return engine._run_post_deploy_verify_chain(self.board, self.sid, self.cfg,
+                teams.active_roles(self.cfg), '部署回执', payload, request_id='same-request',
+                turn_start_seq=0, stop_event=threading.Event(), worker_executor=worker)
+        with self.assertRaises(engine._ServiceShutdownInterrupt):
+            run()
+        nid = self.sid + ':post-verify:same-request:a'
+        with closing(engine.runtime_bridge._store()) as store:
+            before = store.get_node(nid).to_dict()
+            self.assertIn('先验独有原始证据', before['receipt']['outputs']['result']['clean_reply'])
+        recovery = engine.runtime_bridge.evaluate_restart_recovery(self.sid, {},
+            dict(id='sensor', permission_mode='read_only'))
+        self.assertTrue(recovery['safe_to_resume'])
+        restarted = True
+        outcome = run()
+        self.assertTrue(outcome[0], outcome)
+        self.assertEqual(calls.count('先验'), 1)
+        self.assertEqual(calls.count('后验'), 2)
+        with closing(engine.runtime_bridge._store()) as store:
+            self.assertEqual(store.get_node(nid).to_dict(), before)
+
+    def test_parallel_cow_absolute_evidence_accepts_inside_and_cancels_outside(self):
+        for variant in ('workspace', 'slice', 'observed_workspace', 'observed_slice', 'outside_scope', 'outside_workspace', 'temporary_log'):
+            with self.subTest(variant=variant):
+                self.install_controlled(orchestration_cow_enabled=True)
+                for name in ('src', 'tests'):
+                    (self.workspace / name).mkdir(exist_ok=True)
+                for name in ('a', 'b'):
+                    (self.workspace / f'src/{name}.py').write_text('value = 0\n')
+                def git(*args):
+                    subprocess.run(['git', '-C', str(self.workspace), *args], check=True, capture_output=True)
+                git('init', '-q')
+                git('add', '.')
+                git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'baseline')
+                issued, calls, results, slice_dirs = False, [], [], []
+                def worker(role, prompt, instruction):
+                    nonlocal issued
+                    self.assert_control(role)
+                    calls.append((role['id'], role.get('action_mode')))
+                    if role['id'] == 'lead':
+                        if issued:
+                            return '已核对回执。<tower-no-proposal/>', None
+                        issued = True
+                        return ('<tower-delegate to="builder" id="a" mode="code" scope="src/a.py">块一</tower-delegate>'
+                            '<tower-delegate to="sensor" id="b" mode="code" scope="src/b.py">块二</tower-delegate>'
+                            '<tower-delegate to="sensor" id="c" mode="ops" depends_on="a,b">合龙检查</tower-delegate>'), None
+                    if role.get('action_mode') == 'code':
+                        cwd = Path(role['_orch_cwd'])
+                        slice_dirs.append(str(cwd))
+                        self.assertNotEqual(cwd, self.workspace)
+                        name = 'a' if role['id'] == 'builder' else 'b'
+                        (cwd / f'src/{name}.py').write_text('value = 1\n')
+                        (cwd / 'tests').mkdir(exist_ok=True)
+                        (cwd / f'tests/test_{name}.py').write_text('pass\n')
+                    return 'Ran 3 tests in 0.01s OK', None
+                original = engine._execute_role_step
+                def evidence(*args, **kwargs):
+                    result = original(*args, **kwargs)
+                    role = args[3]
+                    if role.get('action_mode') == 'code':
+                        name = 'a' if role['id'] == 'builder' else 'b'
+                        root = Path(role['_orch_cwd']) if 'slice' in variant else self.workspace
+                        paths = [str(root / f'src/{name}.py'), str(root / f'tests/test_{name}.py')]
+                        if role['id'] == 'builder' and variant == 'outside_scope':
+                            paths.append(str(self.workspace / 'src/forbidden.py'))
+                        if role['id'] == 'builder' and variant == 'outside_workspace':
+                            paths.append('/outside-workspace/forbidden.py')
+                        if variant == 'temporary_log':
+                            paths.append('/tmp/tower-debug.log')
+                        # This fixture root lives under tmp: explicit boundary evidence
+                        # must remain visible even when ordinary temporary paths are filtered.
+                        if variant.startswith('observed') or variant == 'outside_scope':
+                            result['reply_meta']['boundary_observed_files'] = paths
+                        else:
+                            result['changed_files'] = paths
+                        results.append(result)
+                    return result
+                with patch.object(engine, '_execute_role_step', side_effect=evidence):
+                    self.flow(worker, 'cow-' + variant)
+                bad = variant.startswith('outside')
+                self.assertEqual(sum(mode == 'ops' for _, mode in calls), 0 if bad else 1, (calls, [r['reply_meta'] for r in results]))
+                violations = [r['reply_meta'].get('chunk_boundary_violation') for r in results]
+                self.assertEqual(any(violations), bad, violations)
+                if variant == 'temporary_log':
+                    self.assertTrue(any('/tmp/tower-debug.log' in r.get('changed_files', []) for r in results))
+                    self.assertFalse(any(violations), violations)
+                if bad:
+                    self.assertTrue(any('forbidden.py' in str(v) for v in violations))
+                self.assertEqual(len(slice_dirs), 2)
+                self.assertTrue(all(not Path(p).exists() for p in slice_dirs))
+                stats = [e['meta'] for e in teams.list_ledger_entries(self.sid)
+                         if e['meta'].get('kind') == 'dag_execution_summary'][-1]
+                self.assertEqual(stats['canceled_count'], 1 if bad else 0)
+                self.assertNotIn('invalid node scope', json.dumps(teams.list_ledger_entries(self.sid)))
+                for p in (self.workspace / 'tests').glob('test_*.py'):
+                    p.unlink()
