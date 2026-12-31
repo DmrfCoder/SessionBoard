@@ -3,6 +3,21 @@ from app_server_bridge import AppServerBridge
 
 from tatai.core.transcripts import is_worktree_conflict_request
 from tatai.hosts.antigravity.state import effective_antigravity_transport
+from tatai.hosts.origins import ENDPOINT_PROVIDER
+
+
+def _effective_mid_turn_provider(task):
+    provider = task.get('provider')
+    if isinstance(provider, str):
+        provider = provider.strip()
+        if provider:
+            return provider
+    elif provider is not None:
+        return provider
+    endpoint = task.get('endpoint')
+    if endpoint == 'codex_cli':
+        return ENDPOINT_PROVIDER.get(endpoint)
+    return None
 
 
 def codex_supports_mid_turn_followup(board, session_id) -> bool:
@@ -104,9 +119,9 @@ def single_session_supports_mid_turn_followup(
 ) -> bool:
     if task is None:
         task = getattr(board, 'sessions', {}).get(session_id) or {}
-    provider = task.get('provider')
     if task.get('needs_approval') or task.get('needs_input') or task.get('desktop_awaiting_question'):
         return False
+    provider = _effective_mid_turn_provider(task)
     if provider == 'codex':
         return not task.get('stop_requested') and codex_supports_mid_turn_followup(board, session_id)
     if provider == 'antigravity':

@@ -579,7 +579,7 @@ def launch_codex_main_readonly(launch):
         question = image_prompt(prompt, adopt_draft_images(images, sid))
         with board.lock:
             board.sessions[sid] = {
-                'session_id': sid, 'cwd': root, 'title': title, 'project_name': project_name or Path(root).name,
+                'session_id': sid, 'provider': 'codex', 'cwd': root, 'title': title, 'project_name': project_name or Path(root).name,
                 'status': 'running' if bridge else 'completed', 'main_readonly': True,
                 'created_at': now, 'updated_at': now, 'last_activity_at': now, 'prompt_at': now,
                 'last_event': 'board_created', 'created_by_board': True, 'observed_by_board': True,

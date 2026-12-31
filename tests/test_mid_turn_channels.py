@@ -132,6 +132,30 @@ class CodexMidTurnTests(unittest.TestCase):
         board.followups['thread']['waiting_on_approval'] = True
         self.assertFalse(mid_turn.codex_supports_mid_turn_followup(board, 'thread'))
 
+    def test_legacy_missing_provider_fallback_is_scoped_to_codex_cli(self):
+        board = SimpleNamespace(
+            sessions={},
+            followups={'thread': {'status': 'running', 'bridge': self.bridge}},
+        )
+        for task in (
+            {'endpoint': 'codex_cli', 'status': 'running'},
+            {'provider': None, 'endpoint': 'codex_cli', 'status': 'running'},
+            {'provider': '', 'endpoint': 'codex_cli', 'status': 'running'},
+        ):
+            with self.subTest(allowed=task):
+                self.assertTrue(mid_turn.single_session_supports_mid_turn_followup(board, 'thread', task=task))
+        for task in (
+            {'endpoint': 'codex_cli', 'status': 'running', 'needs_approval': True},
+            {'endpoint': 'codex_cli', 'status': 'running', 'needs_input': True},
+            {'endpoint': 'codex_cli', 'status': 'running', 'desktop_awaiting_question': True},
+            {'endpoint': 'codex_cli', 'status': 'running', 'stop_requested': True},
+            {'endpoint': 'codex_app', 'status': 'running'},
+            {'status': 'running'},
+            {'provider': 'claude', 'endpoint': 'codex_cli', 'status': 'running'},
+        ):
+            with self.subTest(rejected=task):
+                self.assertFalse(mid_turn.single_session_supports_mid_turn_followup(board, 'thread', task=task))
+
 
 class AntigravityMidTurnTests(unittest.TestCase):
     def setUp(self):

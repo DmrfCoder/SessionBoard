@@ -277,6 +277,7 @@ class CodexHandlers:
                                       dedupe_key=f'thread:{session_id}')
             session_row = {
                 'session_id': session_id,
+                'provider': 'codex',
                 'title': prompt[:120] or ('查看图片' if paths else '未命名任务'),
                 'created_at': now,
                 'updated_at': now,
@@ -495,7 +496,7 @@ class CodexHandlers:
                 if current is None:
                     prompt_title = clean_automatic_title(payload.get('prompt'))
                     title = prompt_title.splitlines()[0][:120] if prompt_title else 'Untitled task'
-                    current = {'session_id': sid, 'title': title, 'created_at': now}
+                    current = {'session_id': sid, 'provider': 'codex', 'title': title, 'created_at': now}
                     self.server.sessions[sid] = current
                 if payload.get('provider') != 'trae':
                     cwd_val = payload.get('cwd')
@@ -561,7 +562,7 @@ class CodexHandlers:
                 if event == 'UserPromptSubmit':
                     title = clean_automatic_title(payload.get('title')) or 'Untitled task'
                     if current is None:
-                        current = {'session_id': session_id, 'title': title[:120], 'created_at': now}
+                        current = {'session_id': session_id, 'provider': 'codex', 'title': title[:120], 'created_at': now}
                         self.server.sessions[session_id] = current
                     current.update(observed_by_board=True, status_pending=False, status='running', turn_id=turn_id, updated_at=now, last_activity_at=now, last_event=event, prompt_at=now)
                     _clear_settled_followup(self.server, session_id)

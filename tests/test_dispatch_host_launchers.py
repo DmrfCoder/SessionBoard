@@ -132,6 +132,8 @@ class DispatchHostLauncherTests(unittest.TestCase):
                 self.assertEqual(factory.call_args.kwargs['model_provider'], 'aiden_gw')
                 self.assertEqual(factory.call_args.kwargs['codex_profile'], 'test-profile')
                 self.assertTrue(factory.call_args.kwargs['read_only'])
+                self.assertEqual(self.board.sessions[TARGET]['provider'], 'codex')
+                self.assertEqual(self.board.sessions[TARGET]['endpoint'], 'codex_cli')
                 self.assertEqual(self.board.sessions[TARGET]['model'], supplied_model or 'gpt-6.2-sol')
                 self.assertEqual(self.board.sessions[TARGET]['effort'], 'high')
                 self.assertEqual(provenance.load_session_dispatch_sources(self.board)[TARGET], SOURCE)
