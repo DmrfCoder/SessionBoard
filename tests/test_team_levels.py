@@ -133,13 +133,15 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual(teams.resolve_default_role_id(self.cfg, proposal), '3-1')
         self.assertEqual(teams.resolve_default_role_id(self.cfg, dict(proposal, sticky_role_id='2-1')), '2-1')
         self.assertEqual(teams.resolve_default_role_id(self.cfg, dict(proposal, sticky_role_id='unknown')), '3-1')
-        self.assertEqual(teams.resolve_default_role_id(self.cfg, dict(proposal, last_turn_was_proposal=False)), '2-1')
-        self.assertEqual(teams.resolve_default_role_id(self.cfg, dict(proposal, last_design_coordinator_role_id='x')), '2-1')
-        self.assertEqual(teams.resolve_default_role_id(self.cfg), '2-1')
+        self.assertEqual(teams.resolve_default_role_id(self.cfg, dict(proposal, last_turn_was_proposal=False)), '2-2')
+        self.assertEqual(teams.resolve_default_role_id(self.cfg, dict(proposal, last_design_coordinator_role_id='x')), '2-2')
+        self.assertEqual(teams.resolve_default_role_id(self.cfg), '2-2')
+        self.assertTrue(teams.is_independent_single_agent_entry(self.cfg, '2-2'))
         pipeline = dict(self.cfg, mode='pipeline')
         self.assertEqual(teams.resolve_default_role_id(pipeline, dict(proposal, sticky_role_id='2-1')), '2-2')
         rollback = dict(self.cfg, single_agent_default_entry=False)
         self.assertEqual(teams.resolve_default_role_id(rollback), '2-2')
+        self.assertFalse(teams.is_independent_single_agent_entry(rollback, '2-2'))
         self.roles['3-1']['enabled'] = False
         self.assertEqual(teams.resolve_default_role_id(self.cfg, proposal), '2-2')
 
@@ -771,6 +773,8 @@ class TeamLevelTests(unittest.TestCase):
                 self.assertEqual(resolved['3-1'], arch['prompt'] if custom_arch else self.roles['3-1']['prompt'])
 
     def test_tiered_dev_frontline_routing_prompts(self):
+        # The legacy delegation protocol remains available with independent entry disabled.
+        self.cfg = dict(self.cfg, single_agent_default_entry=False)
         teams.reset_seed_catalog()
         conn = teams._open_db()
         try:
@@ -813,6 +817,17 @@ class TeamLevelTests(unittest.TestCase):
                 self.assertEqual(rules, [])
 
     def test_coordinator_prompt_compactness_and_auto_chain_contract(self):
+        prompt, _ = teams.build_worker_prompt_with_delta(
+            self.sid, self.cfg, self.roles['2-2'], '', allow_delegation=True, is_coordinator=True,
+        )
+        self.assertLessEqual(len(prompt), 3736)
+        self.assertIn('独立首接：', prompt)
+        self.assertIn('常规单线查证→改码→自测→收口', prompt)
+        self.assertIn('escalate="true"', prompt)
+        self.assertNotIn('一线首接协议：', prompt)
+        self.assertNotIn('禁止主控代跑终验取证', prompt)
+        # The legacy delegation protocol remains available with independent entry disabled.
+        self.cfg = dict(self.cfg, single_agent_default_entry=False)
         # Explicit Aiden model prefixes (+36) and cross-session dispatch hint (+91 on tatai-v1).
         for rid, max_len in (('2-2', 3736), ('3-1', 3636)):
             with self.subTest(role=rid):
@@ -828,6 +843,8 @@ class TeamLevelTests(unittest.TestCase):
                 self.assertEqual(prompt.count('主控拆解与委派协议'), 1)
 
     def test_tiered_coordinator_prompts_remove_long_duplicate_protocols(self):
+        # The legacy delegation protocol remains available with independent entry disabled.
+        self.cfg = dict(self.cfg, single_agent_default_entry=False)
         for rid, title, minimum_reduction in (
             ('2-2', '一线首接协议', 900), ('3-1', '架构总控协议', 550),
         ):
@@ -843,6 +860,8 @@ class TeamLevelTests(unittest.TestCase):
                 self.assertLess(overlap.size, 50)
 
     def test_role_ladder_prompt_delegates_research_heavy_operations_and_slice_review(self):
+        # The legacy delegation protocol remains available with independent entry disabled.
+        self.cfg = dict(self.cfg, single_agent_default_entry=False)
         triage = self.roles['2-2']
         prompt, _ = teams.build_worker_prompt_with_delta(
             self.sid, self.cfg, triage, '审查外部会话的部署日志', allow_delegation=True, is_coordinator=True,
@@ -871,6 +890,8 @@ class TeamLevelTests(unittest.TestCase):
         self.assertNotIn('一线首接协议', reviewer_prompt)
 
     def test_first_line_prompt_requires_escalation_for_multi_stage_work(self):
+        # The legacy delegation protocol remains available with independent entry disabled.
+        self.cfg = dict(self.cfg, single_agent_default_entry=False)
         triage = self.roles['2-2']
         prompt, _ = teams.build_worker_prompt_with_delta(
             self.sid, self.cfg, triage, '规划配置校验模块', allow_delegation=True, is_coordinator=True,
@@ -1194,7 +1215,7 @@ class TeamLevelTests(unittest.TestCase):
         teams.upsert_acceptance_items(self.sid, [criterion])
 
         def worker(role, prompt, instruction):
-            if role['id'] == '2-1':
+            if role['id'] == '2-2':
                 return '<tower-delegate to="3-1" escalate="true">解释两种接口边界的取舍</tower-delegate>', None
             self.assertEqual(role['id'], '3-1')
             return '方案 A 集中维护规则，方案 B 便于各组件独立演进。', None
@@ -1205,7 +1226,7 @@ class TeamLevelTests(unittest.TestCase):
             self._start_turn(board, worker, prompt='请解释两种接口边界各自有什么优缺点？')
         gate.assert_not_called()
         replies = [e for e in teams.list_ledger_entries(self.sid) if e['entry_kind'] == 'role_reply']
-        self.assertEqual([(e['role_id'], e['meta']['is_coordinator']) for e in replies], [('2-1', True), ('3-1', True)])
+        self.assertEqual([(e['role_id'], e['meta']['is_coordinator']) for e in replies], [('2-2', True), ('3-1', True)])
         item = next(it for it in teams.list_acceptance_items(self.sid) if it['text'] == criterion)
         self.assertEqual(item['status'], 'pending')
 
@@ -2013,7 +2034,7 @@ class TeamLevelTests(unittest.TestCase):
 
         # Default independent entry and rollback entry both retain direct write capability
         self._start_turn(board, lambda role, fp, _ins: (seen.append((role['id'], bool(role.get('coordinator_delegate_only')))) or ('小修完成', 'w-22')), prompt='修一下文案')
-        self.assertEqual(seen, [('2-1', False)])
+        self.assertEqual(seen, [('2-2', False)])
         seen.clear()
         self.cfg['single_agent_default_entry'] = False
         teams.update_team_session_config(self.sid, self.cfg)

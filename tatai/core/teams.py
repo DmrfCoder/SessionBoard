@@ -3893,29 +3893,11 @@ def _same_role_quota_bucket(role, senior):
 
 
 def resolve_single_agent_entry_role(config):
-    """Resolve a writable independent entry without altering the user's roster."""
-    roles = [r for r in config.get('roles') or [] if r.get('enabled', True)]
-    coord = _explicit_delegation_role(roles, coordinator_role_id(config))
-    explicit_entry = _explicit_delegation_role(roles, config.get('entry_role'))
-    if explicit_entry and coord and explicit_entry['id'] == coord['id']:
-        return explicit_entry
-    entry = explicit_entry or coord
-    if (config.get('mode', 'dynamic') != 'dynamic'
-            or config.get('single_agent_default_entry') is False
-            or config.get('entry_role_pinned') is True or not entry or not coord
-            or not _same_role_quota_bucket(entry, coord)):
-        return entry
-    candidates = [(idx, role) for idx, role in enumerate(roles)
-                  if role['id'] != coord['id'] and not is_manual_only_role(role)
-                  and not role.get('review_gate') and not is_operator_role(role)
-                  and base_role_id(role['id']) not in {'qa', 'designer', 'ui-reviewer'}
-                  and role.get('permission_mode') == 'write'
-                  and _role_level_rank(role) < _role_level_rank(coord)
-                  and not _same_role_quota_bucket(role, coord)
-                  and _company_delegation_allowed(config, role)]
-    candidates.sort(key=lambda item: (-_role_level_rank(item[1]),
-        0 if item[1].get('model_provider') else 1, _role_effort_rank(item[1]), item[0]))
-    return candidates[0][1] if candidates else entry
+    """Respect the configured enabled entry, falling back to the coordinator."""
+    cfg = config or {}
+    roles = [r for r in cfg.get('roles') or [] if r.get('enabled', True)]
+    return (_explicit_delegation_role(roles, cfg.get('entry_role'))
+            or _explicit_delegation_role(roles, coordinator_role_id(cfg)))
 
 
 def is_independent_single_agent_entry(config, role_id):
@@ -8887,7 +8869,7 @@ def build_worker_prompt_with_delta(
         coord = next((r for r in roles if r['id'] == coord_id), None)
         parts.append(_COMPACT_FRONTLINE_BOUNDARY_RULE)
         if coord and allow_escalation and allow_delegation:
-            parts.append(f'复杂任务带齐一手证据与边界，单发 <tower-delegate to="{coord["mention"]}" escalate="true">升级交接</tower-delegate>。')
+            parts.append(f'复杂任务带齐一手证据与边界，单发 <tower-delegate to="{coord["mention"]}" escalate="true">升级交接</tower-delegate>（仅用户明确要求先审方案或永久不可逆风险时附 confirm_design="true" 与 escalation_reason="..."；常规任务勿令用户确认）。')
         elif not allow_escalation:
             parts.append('本轮禁止升级交棒；超界说明阻塞。')
 

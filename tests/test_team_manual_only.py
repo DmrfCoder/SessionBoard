@@ -241,6 +241,11 @@ class SingleAgentEntryTests(unittest.TestCase):
 
     def test_generic_entry_and_opt_out(self):
         cfg = self.config()
+        self.assertEqual(teams.resolve_single_agent_entry_role(cfg)['id'], 'triage')
+        self.assertEqual(teams.entry_role_id(cfg), 'triage')
+        self.assertFalse(teams.is_independent_single_agent_entry(cfg, 'triage'))
+        cfg['entry_role'] = 'builder'
+        self.assertEqual(teams.resolve_single_agent_entry_role(cfg)['id'], 'builder')
         self.assertEqual(teams.entry_role_id(cfg), 'builder')
         self.assertFalse(cfg['roles'][2]['can_delegate'])
         self.assertFalse(teams.resolve_single_agent_entry_role(cfg)['can_delegate'])
@@ -248,18 +253,34 @@ class SingleAgentEntryTests(unittest.TestCase):
         self.assertEqual(teams.resolve_default_role_id(cfg), 'builder')
         self.assertEqual(teams.resolve_active_controller_state(cfg, {})[0], 'builder')
         for options in ({'single_agent_default_entry': False}, {'entry_role_pinned': True}, {'mode': 'pipeline'}):
-            self.assertEqual(teams.entry_role_id(dict(cfg, **options)), 'triage')
+            updated = dict(cfg, **options)
+            self.assertEqual(teams.entry_role_id(updated), 'builder')
+            self.assertEqual(teams.is_independent_single_agent_entry(updated, 'builder'),
+                             options == {'entry_role_pinned': True})
+        for restriction in ({'manual_only': True}, {'review_gate': True}, {'permission_mode': 'read_only'}):
+            restricted = deepcopy(cfg)
+            restricted['roles'][2].update(restriction)
+            self.assertEqual(teams.entry_role_id(restricted), 'builder')
+            self.assertFalse(teams.is_independent_single_agent_entry(restricted, 'builder'))
         cfg['roles'][2]['enabled'] = False
         cfg['roles'][3]['manual_only'] = True
-        self.assertEqual(teams.entry_role_id(cfg), 'triage')
+        self.assertEqual(teams.entry_role_id(cfg), 'boss')
+        self.assertEqual(teams.resolve_single_agent_entry_role(cfg)['id'], 'boss')
+        cfg['roles'][0]['enabled'] = False
+        self.assertIsNone(teams.resolve_single_agent_entry_role(cfg))
+        self.assertIsNone(teams.resolve_single_agent_entry_role(None))
 
     def test_dynamic_presets_and_prompt_preservation(self):
         for cfg in teams.default_seed_presets():
             if cfg['id'] in ('tiered-dev', 'tiered-dev-company', 'tiered-dev-claude'):
                 self.assertEqual(cfg['entry_role'], '2-2')
                 self.assertEqual(teams.entry_role_id(dict(cfg, single_agent_default_entry=False)), '2-2')
-                self.assertEqual(teams.entry_role_id(cfg), '2-1')
-                self.assertTrue(teams.is_independent_single_agent_entry(cfg, '2-1'))
+                self.assertEqual(teams.entry_role_id(cfg), '2-2')
+                self.assertEqual(teams.resolve_default_role_id(cfg), '2-2')
+                self.assertTrue(teams.is_independent_single_agent_entry(cfg, '2-2'))
+                self.assertFalse(teams.is_independent_single_agent_entry(
+                    dict(cfg, single_agent_default_entry=False), '2-2'))
+                self.assertEqual(teams.resolve_execution_steward_role(cfg, '3-1')['id'], '2-1')
                 self.assertEqual(cfg['native_readonly_subagent_hosts'], [])
         cfg = self.config()
         original = deepcopy(cfg)
@@ -280,10 +301,13 @@ class SingleAgentEntryTests(unittest.TestCase):
                 self.assertEqual(explicit, original)
         implicit = self.config()
         implicit.pop('entry_role')
-        self.assertEqual(teams.entry_role_id(implicit), 'builder')
+        self.assertEqual(teams.entry_role_id(implicit), 'boss')
+        self.assertEqual(teams.resolve_single_agent_entry_role(implicit)['id'], 'boss')
+        self.assertEqual(teams.entry_role_id(dict(implicit, entry_role='missing')), 'boss')
 
     def test_policy_normalization_and_archive_permissions(self):
         cfg = self.config()
+        cfg['entry_role'] = 'builder'
         for value, expected in ((-3, 0), (8, 2), ('1', 1), ('bad', 2)):
             normalized = teams.validate_team_config(dict(cfg, chunk_self_repair_max_rounds=value,
                 native_readonly_subagent_hosts=['Codex', ' codex ', '', None, 'CLAUDE']))
@@ -298,6 +322,10 @@ class SingleAgentEntryTests(unittest.TestCase):
                 with self.subTest(explicit=explicit, context=context):
                     self.assertEqual(teams.resolve_role_archive_mode(cfg, dict(role, archive_mode=explicit), **context), explicit)
         self.assertEqual(teams.resolve_role_archive_mode(cfg, dict(cfg['roles'][1], archive_mode='read_only'), is_root_worker=True), 'read_only')
+        self.assertEqual(teams.resolve_role_archive_mode(dict(cfg, entry_role='triage'), role,
+                                                       is_root_worker=True), 'read_only')
+        self.assertEqual(teams.resolve_role_archive_mode(dict(cfg, single_agent_default_entry=False), role,
+                                                       is_root_worker=True), 'read_only')
         for explicit in ('auto', None):
             self.assertEqual(teams.resolve_role_archive_mode(cfg, dict(role, archive_mode=explicit), is_root_worker=True), 'coordinator_write')
             self.assertEqual(teams.resolve_role_archive_mode(cfg, dict(role, archive_mode=explicit)), 'read_only')
@@ -319,6 +347,7 @@ class SingleAgentEntryTests(unittest.TestCase):
 
     def test_independent_entry_runs_and_escalates_without_delegate_flag(self):
         cfg = self.config()
+        cfg['entry_role'] = 'builder'
         role = teams.resolve_single_agent_entry_role(cfg)
         self.assertFalse(role['can_delegate'])
         with patch.object(teams, 'list_ledger_entries', return_value=[]):
@@ -326,6 +355,8 @@ class SingleAgentEntryTests(unittest.TestCase):
                 '执行授权任务', is_coordinator=True, allow_delegation=True)
         self.assertIn('常规单线查证→改码→自测→收口', prompt)
         self.assertIn('escalate="true"', prompt)
+        self.assertIn('confirm_design="true"', prompt)
+        self.assertIn('escalation_reason=', prompt)
         self.assertNotIn('禁止主控代跑终验取证', prompt)
         self.assertFalse(any('仅做局部只读调研' in line for line in prompt.splitlines()))
 
@@ -336,10 +367,10 @@ class SingleAgentEntryConfigUpdateTests(TeamTurnSandbox, unittest.TestCase):
         for target in ('3-1', '2-1'):
             with self.subTest(entry=target):
                 teams.enable_team_session(self.sid, cfg, virtual_root=True)
-                self.assertEqual(teams.entry_role_id(cfg), '2-1')
-                teams.update_team_state(self.sid, sticky_role_id='2-2',
+                self.assertEqual(teams.entry_role_id(cfg), '2-2')
+                teams.update_team_state(self.sid, sticky_role_id=target,
                                         sticky_role_source='user_mention')
-                self.assertEqual(self.state()['sticky_role_id'], '2-2')
+                self.assertEqual(self.state()['sticky_role_id'], target)
                 self.assertEqual(self.state()['sticky_role_source'], 'user_mention')
                 teams.update_team_session_config(self.sid, dict(cfg, entry_role=target))
                 self.assertEqual(teams.get_team_session(self.sid)['config']['entry_role'], target)
