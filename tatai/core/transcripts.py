@@ -658,7 +658,28 @@ def _timeline_messages(rows, session_id, image_sources):
                     image_sources[index, image_index] = (source, int(match[2]), int(match[3]))
                 image = dict(image, url=f'/api/sessions/{session_id}/images/{index}/{image_index}')
             images.append(image)
-        messages.append(dict(message, images=images) if images else message)
+        inline_images = []
+        inline_offset = len(images)
+        for inline_index, ref in enumerate(message.get('inline_images') or []):
+            if not isinstance(ref, dict):
+                inline_images.append(ref)
+                continue
+            slot_index = inline_offset + inline_index
+            match = re.fullmatch(r'/api/sessions/([0-9a-f-]{36})/images/(\d+)/(\d+)', ref.get('url', ''))
+            if match and match[1] == source:
+                if image_sources is not None:
+                    image_sources[index, slot_index] = (source, int(match[2]), int(match[3]))
+                ref = dict(ref, url=f'/api/sessions/{session_id}/images/{index}/{slot_index}')
+            inline_images.append(ref)
+        if images or inline_images:
+            updated = dict(message)
+            if images:
+                updated['images'] = images
+            if inline_images:
+                updated['inline_images'] = inline_images
+            messages.append(updated)
+        else:
+            messages.append(message)
     return messages
 
 
@@ -1306,6 +1327,8 @@ def read_transcript_image(board, session_id, message_index, image_index, *, incl
         entry = native_images.get((message_index, image_index))
         if entry is None:
             return None
+        if isinstance(entry, dict) and entry.get('kind') == 'file':
+            return read_saved_image(entry)
         session_id, message_index, image_index = entry
     with _session_transcript_lock(board, session_id):
         read_raw_host_transcript(board, session_id)

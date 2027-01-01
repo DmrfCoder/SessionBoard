@@ -1632,3 +1632,64 @@ test('CSS specificity: #messages .markdown img does NOT override .attachment img
   assert.equal(previewDesktop.styles.height, 'auto');
   assert.equal(previewDesktop.styles['max-height'], undefined);
 });
+
+test('chat markdown resolves mapped file:// inline_images without exposing unmapped file:// URIs', () => {
+  const requested = [];
+  const h = createImageLoadingHarness({
+    imageHandler(url, apply) {
+      requested.push(url);
+      apply('blob:mapped-file-img');
+      return Promise.resolve('blob:mapped-file-img');
+    },
+  });
+  // Simulate real DOMPurify stripping disallowed file:// src between before/after hooks.
+  const hooks = new Map();
+  h.scope.DOMPurify = {
+    addHook(name, fn) { if (!hooks.has(name)) hooks.set(name, []); hooks.get(name).push(fn); },
+    removeHook(name) { hooks.delete(name); },
+    sanitize(markup) {
+      const root = makeEl('root');
+      root.innerHTML = markup;
+      const walk = node => {
+        for (const child of [...(node.children || [])]) {
+          if (child.tagName === '#TEXT') continue;
+          for (const fn of hooks.get('beforeSanitizeAttributes') || []) fn(child);
+          if (child.tagName === 'IMG' && /^file:/i.test(child.getAttribute('src') || '')) {
+            child.removeAttribute('src');
+          }
+          for (const fn of hooks.get('afterSanitizeAttributes') || []) fn(child);
+          walk(child);
+        }
+      };
+      walk(root);
+      return root.innerHTML;
+    },
+  };
+
+  const mappedWrap = makeEl('div');
+  const fileUri = 'file:///Users/test/.gemini/antigravity/brain/abc/shot.png';
+  const apiUrl = `/api/sessions/${SID_A}/images/5/0`;
+  h.scope.renderMarkdown(
+    mappedWrap,
+    `![实拍](${fileUri})`,
+    [{source: fileUri, url: apiUrl}],
+    {sessionId: SID_A},
+  );
+  const mappedImg = mappedWrap.querySelector('img');
+  assert.ok(mappedImg);
+  assert.equal(mappedImg.getAttribute('src'), 'blob:mapped-file-img');
+  assert.deepEqual(requested, [apiUrl]);
+
+  // Unmapped file:// URI must NOT be passed through as img src.
+  const unmappedWrap = makeEl('div');
+  h.scope.renderMarkdown(
+    unmappedWrap,
+    '![未授权](file:///Users/test/secret.png)',
+    [],
+    {sessionId: SID_A},
+  );
+  const unmappedImg = unmappedWrap.querySelector('img');
+  assert.ok(unmappedImg);
+  assert.equal(unmappedImg.getAttribute('src'), null);
+  assert.deepEqual(requested, [apiUrl]);
+});

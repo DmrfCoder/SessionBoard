@@ -328,6 +328,167 @@ class InlineImageTest(unittest.TestCase):
                 self.assertIn((100 + i, 0), locs)
             self.assertEqual(len(calls), 1, f"_find_repo_root must be memoized per cwd, got {len(calls)} calls")
 
+    def test_team_ledger_inline_images_capture_incremental_cache_and_serve(self):
+        from tatai.core import team_orchestrator, teams
+        from tatai.storage.wal_keeper import close_wal_keeper
+
+        root_sid = "33333333-3333-4333-8333-333333333333"
+        fake_home = self.folder / "team_home"
+        workspace = fake_home / "cdProjects" / "PersonalAI"
+        rel_shot = workspace / "shots" / "rel.png"
+        rel_shot.parent.mkdir(parents=True)
+        rel_shot.write_bytes(PNG)
+        abs_shot = fake_home / ".gemini" / "antigravity" / "brain" / "72c59377-01e8-4561-923e-d66034db903c" / "01-1440.png"
+        abs_shot.parent.mkdir(parents=True)
+        abs_shot.write_bytes(PNG)
+        cp_shot = fake_home / ".gemini" / "antigravity" / "brain" / "72c59377-01e8-4561-923e-d66034db903c" / "02-cp.png"
+        cp_shot.write_bytes(PNG)
+        later_shot = fake_home / ".gemini" / "antigravity" / "brain" / "72c59377-01e8-4561-923e-d66034db903c" / "03-later.png"
+        later_shot.write_bytes(PNG)
+
+        self.addCleanup(teams._invalidate_cache)
+        self.addCleanup(close_wal_keeper, self.cache)
+        with patch.object(paths, "DATA_DIR", self.cache), \
+             patch.object(Path, "home", return_value=fake_home):
+            teams.ensure_seeded()
+            cfg = teams.daily_dev_preset()
+            teams.enable_team_session(root_sid, team_config=cfg)
+            teams.append_ledger_entry(root_sid, "user", "看下实拍效果", role_id=None)
+            teams.append_ledger_entry(
+                root_sid,
+                "role_reply",
+                f"上线后实拍效果\n\n![绝对路径]({abs_shot})\n\n![相对路径](shots/rel.png)",
+                role_id=cfg["roles"][0]["id"],
+            )
+            teams.append_ledger_entry(
+                root_sid,
+                "checkpoint",
+                "待确认方案",
+                role_id=cfg["roles"][0]["id"],
+                meta={"checkpoint_kind": "design_confirm", "design_proposal": f"### 方案图\n![方案图]({cp_shot})"},
+            )
+            board = SimpleNamespace(
+                lock=threading.Lock(),
+                transcript_lock=threading.Lock(),
+                sessions={root_sid: {"session_id": root_sid, "cwd": str(workspace), "status": "completed", "is_team_root": True}},
+                transcripts={},
+            )
+
+            tr = team_orchestrator.read_team_transcript(board, root_sid)
+            msgs = tr["messages"]
+            reply_idx = next(i for i, m in enumerate(msgs) if (m.get("team_meta") or {}).get("kind") == "role_reply")
+            cp_idx = next(i for i, m in enumerate(msgs) if (m.get("team_meta") or {}).get("kind") == "checkpoint")
+            self.assertEqual(
+                msgs[reply_idx].get("inline_images"),
+                [
+                    {"source": str(abs_shot), "url": f"/api/sessions/{root_sid}/images/{reply_idx}/0"},
+                    {"source": "shots/rel.png", "url": f"/api/sessions/{root_sid}/images/{reply_idx}/1"},
+                ],
+            )
+            self.assertEqual(
+                msgs[cp_idx].get("inline_images"),
+                [{"source": str(cp_shot), "url": f"/api/sessions/{root_sid}/images/{cp_idx}/0"}],
+            )
+            self.assertEqual(core_transcripts.read_transcript_image(board, root_sid, reply_idx, 0), ("image/png", PNG))
+            self.assertEqual(core_transcripts.read_transcript_image(board, root_sid, reply_idx, 1), ("image/png", PNG))
+            self.assertEqual(core_transcripts.read_transcript_image(board, root_sid, cp_idx, 0), ("image/png", PNG))
+
+            # Cached copies must keep serving even if the original files are removed.
+            abs_shot.unlink()
+            rel_shot.unlink()
+            self.assertEqual(core_transcripts.read_transcript_image(board, root_sid, reply_idx, 0), ("image/png", PNG))
+            self.assertEqual(core_transcripts.read_transcript_image(board, root_sid, reply_idx, 1), ("image/png", PNG))
+
+            # Incremental ledger append (message_offset > 0) must keep both old and new inline image indices valid.
+            teams.append_ledger_entry(root_sid, "user", "再发一张新图", role_id=None)
+            teams.append_ledger_entry(root_sid, "role_reply", f"新实拍：\n![新图]({later_shot})", role_id=cfg["roles"][0]["id"])
+            tr2 = team_orchestrator.read_team_transcript(board, root_sid)
+            msgs2 = tr2["messages"]
+            later_idx = len(msgs2) - 1
+            self.assertEqual(
+                msgs2[later_idx].get("inline_images"),
+                [{"source": str(later_shot), "url": f"/api/sessions/{root_sid}/images/{later_idx}/0"}],
+            )
+            self.assertEqual(core_transcripts.read_transcript_image(board, root_sid, reply_idx, 0), ("image/png", PNG))
+            self.assertEqual(core_transcripts.read_transcript_image(board, root_sid, later_idx, 0), ("image/png", PNG))
+
+    def test_team_live_worker_and_timeline_remap_inline_images(self):
+        import cli_continuations
+        from tatai.core import team_orchestrator, teams
+        from tatai.storage.wal_keeper import close_wal_keeper
+
+        root_sid = "44444444-4444-4444-8444-444444444444"
+        worker_sid = "55555555-5555-4555-8555-555555555555"
+        parent_sid = "66666666-6666-4666-8666-666666666666"
+        worker_jsonl = self.folder / "worker.jsonl"
+        worker_jsonl.write_text(
+            json.dumps(dict(
+                type="response_item",
+                timestamp="2026-11-26T01:00:00Z",
+                payload=dict(
+                    type="message",
+                    role="assistant",
+                    phase="final_answer",
+                    content=[dict(type="output_text", text=f"实时截图：\n![live]({self.source})")],
+                ),
+            )) + "\n",
+            encoding="utf-8",
+        )
+        self.addCleanup(teams._invalidate_cache)
+        self.addCleanup(close_wal_keeper, self.cache)
+        with patch.object(paths, "DATA_DIR", self.cache), \
+             patch.object(cli_continuations, "get", return_value=None):
+            teams.ensure_seeded()
+            cfg = teams.daily_dev_preset()
+            role_id = cfg["roles"][0]["id"]
+            teams.enable_team_session(root_sid, team_config=cfg)
+            teams.update_team_state(
+                root_sid,
+                status="running",
+                active_role_id=role_id,
+                active_worker_sid=worker_sid,
+                active_worker_baseline=0,
+            )
+            teams.append_ledger_entry(root_sid, "user", "截个图", role_id=None)
+            board = SimpleNamespace(
+                lock=threading.Lock(),
+                transcript_lock=threading.Lock(),
+                sessions={
+                    root_sid: {"session_id": root_sid, "cwd": str(self.folder), "status": "running", "is_team_root": True},
+                    worker_sid: {"session_id": worker_sid, "cwd": str(self.folder), "status": "running", "provider": "codex"},
+                },
+                rollout_paths={worker_sid: worker_jsonl},
+                transcripts={},
+            )
+            tr = team_orchestrator.read_team_transcript(board, root_sid)
+            live_idx = next(i for i, m in enumerate(tr["messages"]) if (m.get("team_meta") or {}).get("kind") == "role_live")
+            self.assertEqual(
+                tr["messages"][live_idx].get("inline_images"),
+                [{"source": str(self.source), "url": f"/api/sessions/{root_sid}/images/{live_idx}/0"}],
+            )
+            self.assertEqual(core_transcripts.read_transcript_image(board, root_sid, live_idx, 0), ("image/png", PNG))
+
+        # Worktree merged timeline must remap both attachment images and inline_images without slot collision.
+        sources = {}
+        merged = core_transcripts._timeline_messages(
+            [(
+                1.0,
+                worker_sid,
+                {
+                    "role": "assistant",
+                    "text": f"![live]({self.source})",
+                    "images": [{"url": f"/api/sessions/{worker_sid}/images/3/0", "alt": "att"}],
+                    "inline_images": [{"source": str(self.source), "url": f"/api/sessions/{worker_sid}/images/3/1"}],
+                },
+            )],
+            parent_sid,
+            sources,
+        )
+        self.assertEqual(merged[0]["images"][0]["url"], f"/api/sessions/{parent_sid}/images/0/0")
+        self.assertEqual(merged[0]["inline_images"][0]["url"], f"/api/sessions/{parent_sid}/images/0/1")
+        self.assertEqual(sources[(0, 0)], (worker_sid, 3, 0))
+        self.assertEqual(sources[(0, 1)], (worker_sid, 3, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

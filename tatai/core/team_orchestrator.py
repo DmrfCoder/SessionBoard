@@ -44,6 +44,7 @@ from app_server_bridge import AppServerBridge, BridgeError, query_app_server, re
 import claude_launch
 import cli_turn_runner
 import followup_outbox
+from inline_images import capture_images
 import project_groups
 import session_hosts
 
@@ -20345,11 +20346,62 @@ def _ledger_turn_boundary(entry):
             or (kind == 'user' and teams.sanitize_team_user_message(entry['text']) is not None))
 
 
-def _format_team_ledger(root_session_id, entries, team_cfg, include_question_cards, *, last_boundary=None):
+def _attach_ledger_inline_images(msg, *, root_session_id, timestamp, msg_index, cwd, inline_locations=None, extra_texts=()):
+    parts = [text for text in (msg.get('text'), *extra_texts) if isinstance(text, str) and '![' in text]
+    if not parts:
+        return msg
+    existing = [ref for ref in (msg.get('inline_images') or []) if isinstance(ref, dict)]
+    existing_sources = {ref.get('source') for ref in existing if ref.get('source')}
+    first_index = len(msg.get('images') or []) + len(existing)
+    combined = parts[0] if len(parts) == 1 else '\n\n'.join(parts)
+    refs, locations = capture_images(
+        combined, root_session_id, timestamp, msg_index, first_index, paths.DATA_DIR, cwd=cwd,
+    )
+    if not refs:
+        return msg
+    new_refs = []
+    saved_map = {}
+    next_slot = first_index
+    for idx_offset, ref in enumerate(refs):
+        source = ref.get('source')
+        if not source or source in existing_sources:
+            continue
+        existing_sources.add(source)
+        loc = locations.get((msg_index, first_index + idx_offset))
+        if loc is None:
+            continue
+        new_refs.append({'source': source, 'url': f'/api/sessions/{root_session_id}/images/{msg_index}/{next_slot}'})
+        saved_map[source] = loc
+        next_slot += 1
+    if not new_refs:
+        return msg
+    updated = dict(msg, inline_images=existing + new_refs)
+    if inline_locations is not None:
+        inline_locations.setdefault(msg_index, {}).update(saved_map)
+    return updated
+
+
+def _format_team_ledger(root_session_id, entries, team_cfg, include_question_cards, *,
+                        last_boundary=None, cwd=None, inline_locations=None, message_offset=0):
     messages = []
     image_sources = {}
+    local_inline = {} if inline_locations is not None else None
     boundary = next((idx for idx in range(len(entries) - 1, -1, -1)
                      if _ledger_turn_boundary(entries[idx])), None) if last_boundary is not None else None
+
+    def _append_msg(msg, ts, *, extra_texts=()):
+        local_idx = len(messages)
+        abs_idx = message_offset + local_idx
+        captured = {} if local_inline is not None else None
+        msg = _attach_ledger_inline_images(
+            msg, root_session_id=root_session_id, timestamp=ts, msg_index=abs_idx,
+            cwd=cwd, inline_locations=captured, extra_texts=extra_texts,
+        )
+        if local_inline is not None and abs_idx in captured:
+            local_inline[local_idx] = captured[abs_idx]
+        messages.append(msg)
+        return local_idx
+
     for entry_idx, e in enumerate(entries):
         kind = e['entry_kind']
         if entry_idx == boundary:
@@ -20373,8 +20425,9 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                     imported['referenced_sessions'] = refs
             if 'timestamp' in imported:
                 imported = dict(imported, timestamp=_iso_utc_timestamp(imported['timestamp']))
-            messages.append(imported)
-            image_sources[len(messages) - 1] = meta.get('native_session_id')
+            msg_ts = imported.get('timestamp') or timestamp
+            local_idx = _append_msg(imported, msg_ts)
+            image_sources[local_idx] = meta.get('native_session_id')
         elif kind == 'user':
             cleaned_user = teams.sanitize_team_user_message(e['text'])
             if cleaned_user is None:
@@ -20411,7 +20464,7 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                     for i, iid in enumerate(img_ids)
                     if isinstance(iid, str) and iid
                 ]
-            messages.append(msg)
+            _append_msg(msg, timestamp)
         elif kind == 'system_trigger':
             trigger = meta.get('trigger')
             if isinstance(trigger, dict) and trigger.get('kind'):
@@ -20419,7 +20472,7 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                     trigger, timestamp=timestamp, request_id=meta.get('request_id'), text=e['text'],
                 ))
         elif kind in {'plan', 'gate'}:
-            messages.append({
+            _append_msg({
                 'role': 'assistant',
                 'phase': 'final_answer',
                 'text': e['text'],
@@ -20428,9 +20481,9 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                     **meta,
                     'kind': kind,
                 },
-            })
+            }, timestamp)
         elif kind == 'handoff':
-            messages.append({
+            _append_msg({
                 'role': 'assistant',
                 'phase': 'final_answer',
                 'text': e['text'],
@@ -20439,13 +20492,13 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                     **meta,
                     'kind': 'handoff',
                 },
-            })
+            }, timestamp)
         elif kind == 'checkpoint':
             meta = dict(meta)
             for field in ('design_proposal', 'summary', 'feishu_summary'):
                 if isinstance(meta.get(field), str):
                     meta[field] = teams.clean_display_reply(meta[field])
-            messages.append({
+            _append_msg({
                 'role': 'assistant',
                 'phase': 'final_answer',
                 'text': teams.clean_display_reply(e['text']),
@@ -20455,7 +20508,7 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                     'kind': 'checkpoint',
                     'checkpoint_kind': meta.get('checkpoint_kind') or meta.get('kind') or 'stage_confirm',
                 },
-            })
+            }, timestamp, extra_texts=(meta.get('design_proposal'), meta.get('summary')))
         elif kind == 'role_reply':
             is_intermediate, delegated_to = _resolve_reply_intermediate(entries, entry_idx, e, team_cfg)
             reply_msg = {
@@ -20474,16 +20527,16 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
             }
             if isinstance(meta.get('turn_metrics'), dict):
                 reply_msg['turn_metrics'] = dict(meta['turn_metrics'])
-            messages.append(reply_msg)
+            _append_msg(reply_msg, timestamp)
         elif kind == 'user_confirmation' and include_question_cards:
-            messages.append({
+            _append_msg({
                 'role': 'user',
                 'text': e['text'],
                 'timestamp': timestamp,
                 'team_meta': {**meta, 'kind': kind, 'role_id': e['role_id']},
-            })
+            }, timestamp)
         elif kind == 'system':
-            messages.append({
+            _append_msg({
                 'role': 'assistant',
                 'phase': 'final_answer',
                 'text': e['text'],
@@ -20493,8 +20546,10 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                     'kind': meta.get('kind') or 'system',
                     'role_id': e['role_id'],
                 },
-            })
+            }, timestamp)
 
+    if inline_locations is not None and local_inline:
+        inline_locations.update(local_inline)
     return messages, image_sources
 
 
@@ -20524,13 +20579,14 @@ def _measure_ledger_messages(messages, image_sources, immutable_digest, immutabl
 
 
 def _team_ledger_prefix(root_session_id, config, include_question_cards, prefix_key, previous):
-    stamp, _, formatting, async_review_rev, basis = prefix_key
+    stamp, _, formatting, async_review_rev, basis, cwd = prefix_key
     parts = stamp.split(':')
     last_seq, count = map(int, parts[1:]) if len(parts) == 3 else (0, 0)
     added = None
     if (previous is not None and basis is not None and basis[1] is not None
             and previous['basis'] == basis and previous['formatting'] == formatting
             and previous['async_review_rev'] == async_review_rev
+            and previous.get('cwd') == cwd
             and last_seq > previous['last_seq'] and count > previous['entry_count']):
         added = teams.list_ledger_entries(root_session_id, after_seq=previous['last_seq'])
         if (len(added) != count - previous['entry_count'] or added[-1]['seq'] != last_seq
@@ -20554,8 +20610,10 @@ def _team_ledger_prefix(root_session_id, config, include_question_cards, prefix_
         max_created_at = previous['max_created_at'] if previous['entry_count'] else None
         new_entries = added
     boundary = [0, 0]
+    inline_locations = {}
     formatted, image_sources = _format_team_ledger(
-        root_session_id, tail_entries, config, include_question_cards, last_boundary=boundary,
+        root_session_id, tail_entries, config, include_question_cards,
+        last_boundary=boundary, cwd=cwd or None, inline_locations=inline_locations, message_offset=message_offset,
     )
     immutable_digest, immutable_bytes, digest, messages_bytes = _measure_ledger_messages(
         formatted, image_sources, immutable_digest, immutable_bytes, boundary[1],
@@ -20564,6 +20622,9 @@ def _team_ledger_prefix(root_session_id, config, include_question_cards, prefix_
         formatted = previous['messages'][:message_offset] + formatted
         image_sources = {**{idx: sid for idx, sid in previous['image_sources'].items() if idx < message_offset},
                          **{idx + message_offset: sid for idx, sid in image_sources.items()}}
+        prev_inline = previous.get('inline_locations') or {}
+        inline_locations = {**{idx: locs for idx, locs in prev_inline.items() if idx < message_offset},
+                            **{idx + message_offset: locs for idx, locs in inline_locations.items()}}
     baseline_at = max(baseline_at, max(
         (_timestamp_epoch(entry['created_at']) for entry in new_entries if (entry.get('meta') or {}).get('imported_baseline')),
         default=0,
@@ -20575,18 +20636,19 @@ def _team_ledger_prefix(root_session_id, config, include_question_cards, prefix_
         'snapshots': {}, 'tail_entries': tail_entries[boundary[0]:], 'baseline_at': baseline_at,
         'max_created_at': max_created_at if max_created_at is not None else 0.0,
         'last_seq': last_seq, 'entry_count': count,
-        'formatting': formatting, 'async_review_rev': async_review_rev, 'basis': basis,
+        'formatting': formatting, 'async_review_rev': async_review_rev, 'basis': basis, 'cwd': cwd,
         'last_user_entry_idx': entry_offset + boundary[0], 'last_user_msg_idx': message_offset + boundary[1],
         'immutable_digest': immutable_digest, 'immutable_bytes': immutable_bytes,
         'prefix_digest': f"{last_seq}:{count}:{digest}", 'messages_bytes': messages_bytes,
     }
     overhead = estimate_item_bytes(
         (('team_ledger', root_session_id, include_question_cards),
-         dict(prefix, key=prefix_key, messages=None, image_sources=None, prefix_bytes=0)),
+         dict(prefix, key=prefix_key, messages=None, image_sources=None, inline_locations=None, prefix_bytes=0)),
         FORMATTED_CACHE_MAX_BYTES,
     )
-    return dict(prefix, messages=formatted, image_sources=image_sources,
-                prefix_bytes=256 + overhead + messages_bytes + sys.getsizeof(formatted) + sys.getsizeof(image_sources))
+    return dict(prefix, messages=formatted, image_sources=image_sources, inline_locations=inline_locations,
+                prefix_bytes=256 + overhead + messages_bytes + sys.getsizeof(formatted)
+                + sys.getsizeof(image_sources) + sys.getsizeof(inline_locations))
 
 
 def _team_raw_cache_stamp(board, task):
@@ -20645,9 +20707,10 @@ def _team_transcript_context(board, root_session_id, ledger_only, include_questi
     virtual = root_task.get('is_team_root') or state.get('virtual_root')
     project_root = not ledger_only and root_task.get('provider') == 'antigravity' and not virtual
     has_delta = not (ledger_only or enabled or (target == root_session_id and virtual))
+    effective_cwd = root_task.get('worktree_path') or root_task.get('cwd') or target_task.get('cwd') or ''
     prefix_key = (
         _team_ledger_content_stamp(ledger_stamp), include_question_cards, config,
-        int(state.get('async_review_rev') or 0), basis,
+        int(state.get('async_review_rev') or 0), basis, effective_cwd,
     )
     projection_stamp = _team_raw_cache_stamp(board, root_task) if project_root else None
     delta_stamp = _team_raw_cache_stamp(board, target_task) if has_delta else None
@@ -20750,6 +20813,7 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
         prefix = _team_ledger_prefix(root_session_id, team_cfg, include_question_cards, prefix_key, prefix)
     messages = list(prefix['messages'])
     image_sources = {id(messages[index]): sid for index, sid in prefix['image_sources'].items()}
+    inline_locations_by_id = {id(messages[index]): locs for index, locs in (prefix.get('inline_locations') or {}).items()}
     extra_tail = []
 
     # External system messages bypass orchestration. Project these turns from
@@ -20842,7 +20906,7 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
                     else:
                         if not lm.get('tool_steps'):
                             continue
-                        copied.update(text='', phase='commentary', images=[])
+                        copied.update(text='', phase='commentary', images=[], inline_images=[])
                 if copied.get('text'):
                     copied['text'] = teams.clean_display_reply(_CANCEL_TASK_RE.sub('', copied['text']))
                 if asks_question and (copied.get('text') or copied.get('images')):
@@ -20890,22 +20954,57 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
     resolved_images = {}
     image_copy_bytes = 0
     for index, message in enumerate(messages):
-        if not message.get('images'):
+        raw_images = message.get('images') or []
+        raw_inline = message.get('inline_images') or []
+        if not raw_images and not raw_inline:
             continue
+        msg_source_sid = image_sources.get(id(message))
         images = None
-        for image_index, image in enumerate(message['images']):
+        for image_index, image in enumerate(raw_images):
             url = image.get('url', '')
             match = re.fullmatch(r'/api/sessions/([0-9a-f-]{36})/images/(\d+)/(\d+)', url)
-            if match and match[1] == image_sources.get(id(message)):
+            if match and match[1] == msg_source_sid:
                 resolved_images[index, image_index] = (match[1], int(match[2]), int(match[3]))
                 image = dict(image, url=f'/api/sessions/{root_session_id}/images/{index}/{image_index}')
                 if images is None:
-                    images = list(message['images'])
+                    images = list(raw_images)
                 images[image_index] = image
                 image_copy_bytes += sys.getsizeof(image) + sys.getsizeof(image['url'])
-        if images is not None:
-            mapped = dict(message, images=images)
-            image_copy_bytes += sys.getsizeof(images) + sys.getsizeof(mapped)
+        inline_images = None
+        inline_offset = len(raw_images)
+        saved_inline = inline_locations_by_id.get(id(message)) or {}
+        for inline_index, ref in enumerate(raw_inline):
+            if not isinstance(ref, dict):
+                continue
+            slot_index = inline_offset + inline_index
+            url = ref.get('url', '')
+            source_ref = ref.get('source', '')
+            expected_url = f'/api/sessions/{root_session_id}/images/{index}/{slot_index}'
+            remapped_ref = None
+            if source_ref in saved_inline:
+                resolved_images[index, slot_index] = saved_inline[source_ref]
+                if url != expected_url:
+                    remapped_ref = dict(ref, url=expected_url)
+            else:
+                match = re.fullmatch(r'/api/sessions/([0-9a-f-]{36})/images/(\d+)/(\d+)', url)
+                if match and match[1] == msg_source_sid:
+                    resolved_images[index, slot_index] = (match[1], int(match[2]), int(match[3]))
+                    if url != expected_url:
+                        remapped_ref = dict(ref, url=expected_url)
+            if remapped_ref is not None:
+                if inline_images is None:
+                    inline_images = list(raw_inline)
+                inline_images[inline_index] = remapped_ref
+                image_copy_bytes += sys.getsizeof(remapped_ref) + sys.getsizeof(remapped_ref['url'])
+        if images is not None or inline_images is not None:
+            mapped = dict(message)
+            if images is not None:
+                mapped['images'] = images
+                image_copy_bytes += sys.getsizeof(images)
+            if inline_images is not None:
+                mapped['inline_images'] = inline_images
+                image_copy_bytes += sys.getsizeof(inline_images)
+            image_copy_bytes += sys.getsizeof(mapped)
             messages[index] = mapped
     if native_images is not None:
         native_images.update(resolved_images)
