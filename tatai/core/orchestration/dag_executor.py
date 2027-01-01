@@ -77,6 +77,11 @@ class _CowContext:
     slice_changed_files: dict[str, list[str]] = field(default_factory=dict)
     merged: bool = False
     integration: Optional[cow_worktree.IntegrationOutcome] = None
+    pending_layers: list[list[str]] = field(default_factory=list)
+    managed_ids: set[str] = field(default_factory=set)
+    retired: list[tuple[cow_worktree.BaselineSnapshot, list[cow_worktree.IsolatedSlice]]] = field(default_factory=list)
+    merged_files: list[str] = field(default_factory=list)
+    serial_layer: bool = False
 
 
 def _invoke_executor(fn: Callable[..., Any], node: TaskNode, work_dir: str) -> Any:
@@ -113,43 +118,63 @@ def _setup_cow_context(
     if not enable_cow_parallel_write or not workspace_cwd:
         return ctx
     nodes = store.list_nodes(run_id)
-    write_nodes = [
-        n for n in nodes
+    by_id = {n.node_id: n for n in nodes}
+    ctx.managed_ids = {
+        n.node_id for n in nodes
         if n.side_effect_class == SideEffectClass.LOCAL_ISOLATED_WRITE and n.status not in _TERMINAL
         and (target_set is None or n.node_id in target_set)
-    ]
-    if len(write_nodes) < 2:
-        return ctx
-    plan = cow_worktree.plan_write_execution(workspace_cwd, len(write_nodes))
-    if plan.get("mode") != "cow_isolated_slices":
-        return ctx
+    }
+    remaining = set(ctx.managed_ids)
+    while remaining:
+        layer = [n.node_id for n in nodes if n.node_id in remaining
+                 and not _write_ancestors(n.node_id, by_id, remaining)]
+        if not layer:
+            raise ValueError("Cyclic write dependencies")
+        ctx.pending_layers.append(layer)
+        remaining.difference_update(layer)
     ctx.owned_root = slices_root is None
-    ctx.slices_root = slices_root or tempfile.mkdtemp(prefix="tower-dag-cow-")
-    try:
-        ctx.baseline = cow_worktree.capture_anonymous_baseline(workspace_cwd)
-        for idx, node in enumerate(write_nodes):
-            isolated = cow_worktree.spawn_isolated_slice(
-                ctx.baseline,
-                slices_root=ctx.slices_root,
-                slice_id="slice-" + str(idx),
-                shared_readonly_dirs=("node_modules", ".venv"),
-            )
-            ctx.write_order.append(node.node_id)
-            ctx.write_slices[node.node_id] = isolated
-            store.update_node(
-                node.node_id,
-                work_dir=isolated.slice_dir,
-                base_tree_sha=ctx.baseline.baseline_tree,
-            )
-    except BaseException:
-        _cleanup_cow_context(ctx)
-        raise
+    ctx.slices_root = slices_root or ""
     return ctx
 
 
+def _start_write_layer(store, ctx: _CowContext, workspace_cwd: str) -> None:
+    if ctx.baseline is not None:
+        ctx.retired.append((ctx.baseline, list(ctx.write_slices.values())))
+    ctx.baseline = None
+    ctx.write_slices = {}
+    ctx.slice_results = {}
+    ctx.merged = False
+    ctx.serial_layer = False
+    ctx.write_order = ctx.pending_layers.pop(0)
+    writers = [nid for nid in ctx.write_order if store.get_node(nid).status not in _TERMINAL]
+    if not writers:
+        return
+    for nid in writers:
+        store.update_node(nid, work_dir=workspace_cwd, base_tree_sha="")
+    if len(writers) < 2:
+        return
+    plan = cow_worktree.plan_write_execution(workspace_cwd, len(writers))
+    if plan.get("mode") != "cow_isolated_slices":
+        ctx.serial_layer = True
+        return
+    if not ctx.slices_root:
+        ctx.slices_root = tempfile.mkdtemp(prefix="tower-dag-cow-")
+    ctx.baseline = cow_worktree.capture_anonymous_baseline(workspace_cwd)
+    for idx, nid in enumerate(writers):
+        isolated = cow_worktree.spawn_isolated_slice(
+            ctx.baseline, slices_root=ctx.slices_root,
+            slice_id="slice-" + str(len(ctx.retired)) + "-" + str(idx),
+            shared_readonly_dirs=("node_modules", ".venv"),
+        )
+        ctx.write_slices[nid] = isolated
+        store.update_node(nid, work_dir=isolated.slice_dir, base_tree_sha=ctx.baseline.baseline_tree)
+
+
 def _cleanup_cow_context(ctx: _CowContext) -> None:
-    if ctx.baseline is not None and ctx.write_slices:
-        cow_worktree.cleanup_slices(ctx.baseline, list(ctx.write_slices.values()))
+    batches = ctx.retired + ([(ctx.baseline, list(ctx.write_slices.values()))]
+                             if ctx.baseline is not None else [])
+    for baseline, slices in batches:
+        cow_worktree.cleanup_slices(baseline, slices)
     if ctx.owned_root and ctx.slices_root:
         try:
             Path(ctx.slices_root).rmdir()
@@ -180,6 +205,13 @@ def _resolve_node_cwd(
     workspace_cwd: str,
 ) -> tuple[bool, str]:
     """Return (can_launch_now, cwd) for a ready node."""
+    if node.node_id in ctx.managed_ids:
+        if node.node_id not in ctx.write_order:
+            return False, workspace_cwd
+        if ctx.serial_layer and any(by_id[nid].status == NodeStatus.RUNNING
+                                    for nid in ctx.write_order):
+            return False, workspace_cwd
+        return True, node.work_dir or workspace_cwd
     if ctx.baseline is None:
         return True, node.work_dir or workspace_cwd
     if node.node_id in ctx.write_slices:
@@ -346,15 +378,23 @@ def _record_upstream_cancellations(store, run_id, canceled_ids, target_set):
 
 def _maybe_integrate_slices(store, run_id: str, ctx: _CowContext, canceled_ids: list[str],
                             target_set: Optional[set[str]] = None) -> None:
-    if ctx.baseline is None or ctx.merged:
+    if not ctx.write_order or ctx.merged:
         return
     nodes = store.list_nodes(run_id)
     by_id = {n.node_id: n for n in nodes}
     if any(by_id[nid].status not in _TERMINAL for nid in ctx.write_order if nid in by_id):
         return
+    if ctx.baseline is None:
+        ctx.merged = True
+        return
+    if any(by_id[nid].status == NodeStatus.COMPLETED and nid not in ctx.slice_results
+           for nid in ctx.write_slices):
+        return  # A worker may publish its receipt before its future is drained.
     ordered = [ctx.slice_results[nid] for nid in ctx.write_order if nid in ctx.slice_results]
     ctx.integration = cow_worktree.integrate_slices(ctx.baseline, ordered, apply_to_workspace=True)
     ctx.merged = True
+    if ctx.integration.ok:
+        _append_unique(ctx.merged_files, ctx.integration.merged_files)
     if not ctx.integration.ok:
         write_set = set(ctx.write_slices)
         blocked = {
@@ -364,6 +404,16 @@ def _maybe_integrate_slices(store, run_id: str, ctx: _CowContext, canceled_ids: 
         }
         if blocked:
             _cancel_pending_nodes(store, run_id, "merge_conflict", canceled_ids, only_ids=blocked)
+
+
+def _advance_write_layers(store, run_id, ctx, workspace_cwd, canceled_ids, target_set):
+    _maybe_integrate_slices(store, run_id, ctx, canceled_ids, target_set)
+    if ctx.integration is not None and not ctx.integration.ok:
+        return
+    # Canceled layers can be skipped without creating snapshots or launching workers.
+    while ctx.pending_layers and (not ctx.write_order or ctx.merged):
+        _start_write_layer(store, ctx, workspace_cwd)
+        _maybe_integrate_slices(store, run_id, ctx, canceled_ids, target_set)
 
 
 def _append_unique(target: list[str], items: list[str]) -> None:
@@ -401,8 +451,7 @@ def execute_dag(
     target_set = None if target_node_ids is None else set(target_node_ids)
     if target_set is not None:
         _cancel_superseded_pending(store, run_id, target_set)
-    completed_ids: list[str] = []
-    failed_ids: list[str] = []
+    completed_ids, failed_ids = [], []
     canceled_ids: list[str] = []
     node_results: dict[str, Any] = {}
     timeline: list[dict[str, Any]] = []
@@ -421,7 +470,7 @@ def execute_dag(
                     cancel_triggered = True
                     _cancel_pending_nodes(store, run_id, "canceled", canceled_ids, only_ids=target_set)
                 if not cancel_triggered:
-                    _maybe_integrate_slices(store, run_id, ctx, canceled_ids, target_set)
+                    _advance_write_layers(store, run_id, ctx, workspace_cwd, canceled_ids, target_set)
                     nodes = store.list_nodes(run_id)
                     by_id = {n.node_id: n for n in nodes}
                     running_ids = {nid for nid, _, _ in inflight.values()}
@@ -444,6 +493,7 @@ def execute_dag(
                             raise
                         inflight[fut] = (ready.node_id, t0, node_cwd)
                         running_ids.add(ready.node_id)
+                        by_id[ready.node_id].status = NodeStatus.RUNNING
                 if not inflight:
                     break
                 done, _ = concurrent.futures.wait(
@@ -497,7 +547,7 @@ def execute_dag(
         completed_node_ids=completed_ids,
         failed_node_ids=failed_ids,
         canceled_node_ids=canceled_ids,
-        merged_files=list(integration.merged_files) if integration and integration.ok else [],
+        merged_files=list(ctx.merged_files),
         conflicts=list(integration.conflicts) if integration and not integration.ok else [],
         conflicting_slice_id=integration.conflicting_slice_id if integration else "",
         slice_changed_files=dict(ctx.slice_changed_files),

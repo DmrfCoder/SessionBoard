@@ -4,11 +4,14 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from tatai.core.orchestration.contracts import (
     DeliveryState,
@@ -227,6 +230,7 @@ class DagExecutorTests(unittest.TestCase, _GitFixtureMixin):
                      side_effect_class=SideEffectClass.READ_ONLY_IDEMPOTENT),
         ])
         observed = {}
+        early_verified = threading.Event()
 
         def runner(node: TaskNode, cwd: str = ""):
             work = Path(cwd)
@@ -235,13 +239,15 @@ class DagExecutorTests(unittest.TestCase, _GitFixtureMixin):
                 (work / "a.txt").write_text("from A\n")
                 return {"status": "completed", "summary": "A wrote"}
             if node.node_id == "B":
-                time.sleep(0.35)
+                if not early_verified.wait(timeout=10):
+                    raise AssertionError("early verification did not stream")
                 (work / "b.txt").write_text("from B\n")
                 return {"status": "completed", "summary": "B wrote"}
             if node.node_id == "T_A":
                 observed["T_A_cwd"] = str(work.resolve())
                 observed["T_A_saw_a"] = (work / "a.txt").read_text() if (work / "a.txt").exists() else ""
                 observed["main_has_b_during_T_A"] = (repo / "b.txt").exists()
+                early_verified.set()
                 return {"status": "completed", "summary": "T_A verified"}
             if node.node_id == "join":
                 observed["join_cwd"] = str(work.resolve())
@@ -498,8 +504,187 @@ class DagExecutorTests(unittest.TestCase, _GitFixtureMixin):
         self.assertEqual(self.store.get_node("W1").status, NodeStatus.COMPLETED)
         self.assertEqual(self.store.get_node("W2").status, NodeStatus.CANCELED)
         self.assertEqual(self.store.get_node("W3").status, NodeStatus.CANCELED)
-        self.assertFalse((repo / "w1.txt").exists())
+        self.assertEqual((repo / "w1.txt").read_text(), "partial\n")
         self.assertFalse(slices_root.exists() and any(slices_root.iterdir()))
+
+    def _writer(self, node_id, deps=()):
+        return TaskNode(node_id, deps=list(deps), task_kind=TaskKind.CODE,
+                        side_effect_class=SideEffectClass.LOCAL_ISOLATED_WRITE)
+
+    def test_sequential_writers_read_actual_disk_and_reuse_same_path(self):
+        repo = self._init_repo(self.root)
+        self._new_run("sequential")
+        self.store.add_nodes("sequential", [self._writer("W1"), self._writer("W2", ["W1"]),
+                                           self._writer("W3", ["W2"])])
+        seen = []
+
+        def runner(node, cwd):
+            self.assertEqual(Path(cwd), repo)
+            seen.append((node.node_id, (Path(cwd) / "shared.txt").read_text()))
+            (Path(cwd) / "shared.txt").write_text(node.node_id)
+            return {"status": "completed", "input_tokens": 7}
+
+        with patch("tatai.core.orchestration.dag_executor.cow_worktree.spawn_isolated_slice") as spawn:
+            result = execute_dag(self.store, "sequential", runner, workspace_cwd=str(repo))
+        spawn.assert_not_called()
+        self.assertEqual(seen, [("W1", "base\n"), ("W2", "W1"), ("W3", "W2")])
+        self.assertEqual(result.completed_node_ids, ["W1", "W2", "W3"])
+        self.assertEqual(sum(n.input_tokens for n in self.store.list_nodes("sequential")), 21)
+        self.assertEqual((repo / "shared.txt").read_text(), "W3")
+
+    def test_parallel_layers_fanin_through_read_nodes_and_fresh_baselines(self):
+        repo = self._init_repo(self.root)
+        self._new_run("layers")
+        self.store.add_nodes("layers", [
+            self._writer("A"), self._writer("B"), TaskNode("RA", deps=["A"]),
+            TaskNode("RB", deps=["B"]), self._writer("C", ["RA", "RB"]),
+            self._writer("D", ["RA", "RB"]), self._writer("E", ["C", "D"])])
+        barriers = {0: threading.Barrier(2), 1: threading.Barrier(2)}
+        seen = {}
+        slices_root = self.root / "layers-slices"
+
+        def runner(node, cwd):
+            work = Path(cwd)
+            seen[node.node_id] = cwd
+            if node.node_id in ("A", "B"):
+                barriers[0].wait(timeout=5)
+                (work / (node.node_id + ".txt")).write_text(node.node_id)
+            elif node.node_id in ("C", "D"):
+                barriers[1].wait(timeout=5)
+                self.assertEqual((work / "A.txt").read_text(), "A")
+                self.assertEqual((work / "B.txt").read_text(), "B")
+                (work / ("A.txt" if node.node_id == "C" else "B.txt")).write_text(node.node_id)
+            elif node.node_id == "E":
+                self.assertEqual(work, repo)
+                self.assertEqual((work / "A.txt").read_text(), "C")
+                self.assertEqual((work / "B.txt").read_text(), "D")
+            return {"status": "completed"}
+
+        result = execute_dag(self.store, "layers", runner, workspace_cwd=str(repo),
+                             slices_root=str(slices_root), max_workers=4)
+        self.assertEqual(result.failed_node_ids, [])
+        self.assertEqual(set(result.completed_node_ids), {"A", "B", "RA", "RB", "C", "D", "E"})
+        self.assertEqual(result.merged_files, ["A.txt", "B.txt"])
+        self.assertEqual(result.slice_changed_files, {"A": ["A.txt"], "B": ["B.txt"],
+                                                     "C": ["A.txt"], "D": ["B.txt"]})
+        self.assertNotEqual(seen["A"], seen["B"])
+        self.assertNotEqual(seen["C"], seen["D"])
+        self.assertNotEqual(seen["A"], seen["C"])
+        self.assertEqual(self.store.get_node("C").base_tree_sha,
+                         self.store.get_node("D").base_tree_sha)
+        self.assertNotEqual(self.store.get_node("A").base_tree_sha,
+                            self.store.get_node("C").base_tree_sha)
+        self.assertFalse(slices_root.exists() and any(slices_root.iterdir()))
+        self.assertEqual(self._git(repo, "worktree", "list", "--porcelain").count("worktree "), 1)
+
+    def test_failed_writer_prunes_write_descendants_before_snapshot(self):
+        repo = self._init_repo(self.root)
+        self._new_run("layer-fail")
+        self.store.add_nodes("layer-fail", [self._writer("A"), self._writer("B"),
+                                           TaskNode("R", deps=["A"]), self._writer("C", ["R", "B"])])
+        called = []
+
+        def runner(node, cwd):
+            called.append(node.node_id)
+            (Path(cwd) / (node.node_id + ".txt")).write_text(node.node_id)
+            return {"status": "failed" if node.node_id == "A" else "completed"}
+
+        result = execute_dag(self.store, "layer-fail", runner, workspace_cwd=str(repo))
+        self.assertEqual(set(called), {"A", "B"})
+        self.assertEqual(result.failed_node_ids, ["A"])
+        self.assertEqual(set(result.canceled_node_ids), {"R", "C"})
+        self.assertFalse((repo / "A.txt").exists())
+        self.assertEqual((repo / "B.txt").read_text(), "B")
+        self.assertEqual(self.store.get_node("C").work_dir, "")
+
+    def test_later_layer_conflict_preserves_prior_merge_and_cancels_next_writer(self):
+        repo = self._init_repo(self.root)
+        self._new_run("later-conflict")
+        self.store.add_nodes("later-conflict", [self._writer("A"), self._writer("B"),
+            self._writer("C", ["A", "B"]), self._writer("D", ["A", "B"]),
+            TaskNode("R", deps=["C", "D"]), self._writer("E", ["R"])])
+        called = []
+
+        def runner(node, cwd):
+            called.append(node.node_id)
+            path = node.node_id + ".txt" if node.node_id in ("A", "B") else "shared.txt"
+            (Path(cwd) / path).write_text(node.node_id)
+            return {"status": "completed"}
+
+        result = execute_dag(self.store, "later-conflict", runner, workspace_cwd=str(repo))
+        self.assertEqual(set(called), {"A", "B", "C", "D"})
+        self.assertEqual(result.conflicts, ["shared.txt"])
+        self.assertEqual(set(result.canceled_node_ids), {"R", "E"})
+        self.assertEqual(result.merged_files, ["A.txt", "B.txt"])
+        self.assertEqual((repo / "shared.txt").read_text(), "base\n")
+        self.assertEqual((repo / "A.txt").read_text(), "A")
+        self.assertEqual(self._git(repo, "worktree", "list", "--porcelain").count("worktree "), 1)
+
+    def test_failed_branch_does_not_block_successful_next_layer(self):
+        repo = self._init_repo(self.root)
+        self._new_run("independent")
+        self.store.add_nodes("independent", [self._writer("A"), self._writer("B"),
+            self._writer("bad", ["A"]), self._writer("C", ["B"])])
+        called = []
+
+        def runner(node, cwd):
+            called.append(node.node_id)
+            if node.node_id == "C":
+                self.assertEqual(Path(cwd), repo)
+                self.assertEqual((Path(cwd) / "B.txt").read_text(), "B")
+            (Path(cwd) / (node.node_id + ".txt")).write_text(node.node_id)
+            return {"status": "failed" if node.node_id == "A" else "completed", "input_tokens": 4}
+
+        result = execute_dag(self.store, "independent", runner, workspace_cwd=str(repo))
+        self.assertEqual(set(called), {"A", "B", "C"})
+        self.assertEqual(result.canceled_node_ids, ["bad"])
+        retry = execute_dag(self.store, "independent", lambda n: self.fail("terminal node rerun"),
+                            workspace_cwd=str(repo))
+        self.assertEqual(retry.completed_node_ids, [])
+        self.assertEqual(sum(n.input_tokens for n in self.store.list_nodes("independent")), 12)
+
+    def test_non_git_parallel_writers_are_serial_without_changing_dependencies(self):
+        repo = self.root / "plain"
+        repo.mkdir()
+        self._new_run("serial-fallback")
+        self.store.add_nodes("serial-fallback", [self._writer("A"), self._writer("B"),
+                                                self._writer("C", ["A", "B"])])
+        active = 0
+        lock = threading.Lock()
+
+        def runner(node, cwd):
+            nonlocal active
+            with lock:
+                active += 1
+                self.assertEqual(active, 1)
+            time.sleep(0.01)
+            (Path(cwd) / (node.node_id + ".txt")).write_text(node.node_id)
+            with lock:
+                active -= 1
+            return {"status": "completed"}
+
+        result = execute_dag(self.store, "serial-fallback", runner, workspace_cwd=str(repo))
+        self.assertEqual(result.failed_node_ids, [])
+        self.assertEqual(set(result.completed_node_ids), {"A", "B", "C"})
+
+    def test_partial_slice_creation_failure_cleans_all_registered_worktrees(self):
+        repo = self._init_repo(self.root)
+        self._new_run("setup-fail")
+        self.store.add_nodes("setup-fail", [self._writer("A"), self._writer("B")])
+        original = spawn_isolated_slice
+        calls = 0
+
+        def spawn(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("fixture spawn failed")
+            return original(*args, **kwargs)
+
+        with patch("tatai.core.orchestration.dag_executor.cow_worktree.spawn_isolated_slice", side_effect=spawn):
+            with self.assertRaisesRegex(RuntimeError, "fixture spawn failed"):
+                execute_dag(self.store, "setup-fail", lambda n: None, workspace_cwd=str(repo))
+        self.assertEqual(self._git(repo, "worktree", "list", "--porcelain").count("worktree "), 1)
 
     def test_worker_fn_alias_and_step_receipt_return(self):
         self._new_run("alias-run")

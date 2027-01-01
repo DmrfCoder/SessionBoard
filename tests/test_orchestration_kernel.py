@@ -11,7 +11,7 @@ from tatai.core.orchestration.contracts import *
 from tatai.core.orchestration.store import OrchestrationStore
 from tatai.core.orchestration.state_machine import (
     advance_run, apply_control_intent, can_auto_merge_or_deploy,
-    on_async_review_result, plan_recovery, select_ready_nodes)
+    on_async_review_result, plan_recovery, select_ready_nodes, sync_async_review_state)
 
 
 class KernelTests(unittest.TestCase):
@@ -34,6 +34,187 @@ class KernelTests(unittest.TestCase):
     def finish(self, node_id, **receipt):
         return self.intent(ControlIntentKind.SUBMIT_RESULT,
                            {'receipt': StepReceipt(node_id=node_id, **receipt).to_dict()})
+
+    def settled_run(self, rid, outcome='completed', *, delivery=DeliveryState.IN_PROGRESS,
+                    tier='fast_path_exempt', nodes=True, **meta):
+        status = {'completed': RunStatus.COMPLETED, 'failed': RunStatus.FAILED,
+                  'stopped': RunStatus.CANCELED, 'awaiting_async': RunStatus.AWAITING_ASYNC,
+                  'paused_checkpoint': RunStatus.PAUSED}[outcome]
+        self.store.create_run(RunRecord(rid, 'root', status=status, delivery_state=delivery,
+            meta=dict(turn_lifecycle_managed=True, turn_settled=True, turn_outcome=outcome,
+                      review_tier=tier, **meta)))
+        if nodes:
+            self.store.add_nodes(rid, [TaskNode(rid + '-old', role_id='prior', scope=['old.py'],
+                status=NodeStatus.FAILED), TaskNode(rid + '-final', role_id='steward',
+                scope=['new.py'], status=NodeStatus.COMPLETED)])
+        return status
+
+    def test_settled_authority_ignores_cross_role_scope_historical_failures(self):
+        for outcome in ('completed', 'failed', 'stopped', 'awaiting_async', 'paused_checkpoint'):
+            rid = 'settled-' + outcome
+            expected = self.settled_run(rid, outcome)
+            for _ in range(3):
+                result = advance_run(self.store, rid)
+                self.assertEqual(result.status, expected)
+                self.assertEqual(result.delivery_state, DeliveryState.VERIFIED_DELIVERABLE
+                                 if outcome == 'completed' else DeliveryState.IN_PROGRESS)
+                self.assertEqual(self.store.get_node(rid + '-old').status, NodeStatus.FAILED)
+            self.assertEqual(self.store.get_run(rid).meta['turn_outcome'], outcome)
+        self.store.create_run(RunRecord('unknown', 'root', status=RunStatus.CANCELED,
+            meta=dict(turn_settled=True, turn_outcome='unrecognized')))
+        self.assertEqual(advance_run(self.store, 'unknown').status, RunStatus.CANCELED)
+
+    def test_settled_review_event_matrix_preserves_execution_authority(self):
+        events = ('cancelled', 'canceled', 'skipped', 'skipped_unavailable', 'error', 'failed',
+                  'clean', 'resolved', 'dismissed', 'running', 'pending', 'queued')
+        for outcome in ('completed', 'failed', 'stopped', 'awaiting_async', 'paused_checkpoint'):
+            for nodes in (False, True):
+                for event in events:
+                    rid = f'matrix-{outcome}-{nodes}-{event}'
+                    expected = self.settled_run(rid, outcome, nodes=nodes,
+                        delivery=DeliveryState.VERIFIED_DELIVERABLE if outcome == 'completed'
+                                 else DeliveryState.IN_PROGRESS)
+                    with self.subTest(outcome=outcome, nodes=nodes, event=event):
+                        run = sync_async_review_state(self.store, rid, status=event, verdict='CLEAN')
+                        self.assertEqual(run.status, expected)
+                        delivery = (DeliveryState.PREVIEW_PENDING_REVIEW if event in ('running', 'pending', 'queued')
+                                    else DeliveryState.VERIFIED_DELIVERABLE) if outcome == 'completed' else DeliveryState.IN_PROGRESS
+                        self.assertEqual(run.delivery_state, delivery)
+                        self.assertEqual(run.meta['async_review_status'], event)
+                        if nodes:
+                            self.assertEqual(self.store.get_node(rid + '-old').status, NodeStatus.FAILED)
+
+    def test_alert_bypass_and_explicit_release_are_asymmetric(self):
+        for outcome in ('completed', 'failed', 'stopped', 'awaiting_async', 'paused_checkpoint'):
+            for release in ('clean', 'resolved', 'dismissed'):
+                rid = f'alert-{outcome}-{release}'
+                expected = self.settled_run(rid, outcome)
+                run = sync_async_review_state(self.store, rid, status='alert', findings=[{'severity': 'P1'}])
+                alert_status = expected if outcome in ('failed', 'stopped') else RunStatus.PAUSED
+                self.assertEqual((run.status, run.delivery_state), (alert_status, DeliveryState.BLOCKED_BY_REVIEW))
+                for event in ('cancelled', 'canceled', 'skipped', 'skipped_missing', 'error', 'failed',
+                              'running', 'pending', 'queued'):
+                    run = sync_async_review_state(self.store, rid, status=event)
+                    self.assertEqual((run.status, run.delivery_state), (alert_status, DeliveryState.BLOCKED_BY_REVIEW))
+                    self.assertEqual(run.meta['async_review_verdict'], 'ALERT')
+                    self.assertFalse(run.meta.get('async_review_bypassed'))
+                run = sync_async_review_state(self.store, rid, status='clean', verdict='CLEAN',
+                                              findings=[{'severity': 'P0'}])
+                self.assertEqual(run.delivery_state, DeliveryState.BLOCKED_BY_REVIEW)
+                run = sync_async_review_state(self.store, rid, status=release, verdict='CLEAN')
+                self.assertEqual(run.status, expected)
+                self.assertEqual(run.delivery_state, DeliveryState.VERIFIED_DELIVERABLE
+                                 if outcome == 'completed' else DeliveryState.IN_PROGRESS)
+                self.assertEqual(self.store.get_node(rid + '-old').status, NodeStatus.FAILED)
+
+    def test_zero_node_human_pause_survives_every_review_event(self):
+        for settled in (False, True):
+            for event in ('alert', 'cancelled', 'skipped', 'error', 'failed', 'clean', 'resolved',
+                          'dismissed', 'running', 'pending', 'queued'):
+                rid = f'human-review-{settled}-{event}'
+                self.store.create_run(RunRecord(rid, 'root', status=RunStatus.AWAITING_HUMAN,
+                    delivery_state=DeliveryState.PAUSED_NEEDS_HUMAN,
+                    meta=dict(turn_settled=settled, turn_outcome='completed')))
+                run = sync_async_review_state(self.store, rid, status=event, verdict='CLEAN')
+                self.assertEqual((run.status, run.delivery_state),
+                                 (RunStatus.AWAITING_HUMAN, DeliveryState.PAUSED_NEEDS_HUMAN))
+                self.assertFalse(can_auto_merge_or_deploy(run)[0])
+
+    def test_review_bypass_is_limited_to_explicit_review_wait(self):
+        for status in (RunStatus.RUNNING, RunStatus.AWAITING_ASYNC, RunStatus.COMPLETED):
+            for delivery in (DeliveryState.IN_PROGRESS, DeliveryState.VERIFIED_DELIVERABLE):
+                rid = f'not-review-wait-{status}-{delivery}'
+                self.store.create_run(RunRecord(rid, 'root', status=status, delivery_state=delivery,
+                    meta=dict(review_tier='async_gated_merge')))
+                for event in ('cancelled', 'skipped', 'error', 'failed'):
+                    run = sync_async_review_state(self.store, rid, status=event)
+                    self.assertEqual((run.status, run.delivery_state), (status, delivery))
+                    self.assertNotIn('async_review_bypassed', run.meta)
+        self.store.create_run(RunRecord('latent-alert', 'root', status=RunStatus.COMPLETED,
+            delivery_state=DeliveryState.PREVIEW_PENDING_REVIEW, meta=dict(async_review_verdict='ALERT')))
+        run = sync_async_review_state(self.store, 'latent-alert', status='cancelled')
+        self.assertEqual(run.delivery_state, DeliveryState.PREVIEW_PENDING_REVIEW)
+        self.assertEqual(run.meta['async_review_verdict'], 'ALERT')
+
+    def test_watch_wait_cannot_be_claimed_by_review_start_or_completion(self):
+        for settled in (False, True):
+            for pending in (False, True):
+                # A settled watch outcome alone also identifies a machine wait.
+                if not settled and not pending:
+                    continue
+                rid = f'watch-review-{settled}-{pending}'
+                meta = dict(review_tier='sync_blocking', turn_settled=settled, turn_outcome='awaiting_async')
+                if pending:
+                    meta['pending_async_wait'] = dict(kind='async_watch', watch_id='watch')
+                self.store.create_run(RunRecord(rid, 'root', status=RunStatus.AWAITING_ASYNC, meta=meta))
+                for event in ('clean', 'resolved', 'dismissed', 'cancelled', 'running', 'queued', 'pending'):
+                    run = sync_async_review_state(self.store, rid, status=event, verdict='CLEAN')
+                    self.assertEqual((run.status, run.delivery_state),
+                                     (RunStatus.AWAITING_ASYNC, DeliveryState.IN_PROGRESS))
+                    self.assertNotIn('async_review_bypassed', run.meta)
+                    if pending:
+                        self.assertEqual(run.meta['pending_async_wait']['watch_id'], 'watch')
+
+    def test_high_tier_bypass_does_not_rebound_and_new_activity_resets_it(self):
+        for tier in ('async_gated_merge', 'sync_blocking'):
+            rid = 'tier-bypass-' + tier
+            self.store.create_run(RunRecord(rid, 'root',
+                status=RunStatus.AWAITING_ASYNC if tier == 'sync_blocking' else RunStatus.COMPLETED,
+                delivery_state=DeliveryState.IN_PROGRESS if tier == 'sync_blocking'
+                               else DeliveryState.PREVIEW_PENDING_REVIEW,
+                meta=dict(review_tier=tier)))
+            self.store.add_nodes(rid, [TaskNode(rid + '-code', status=NodeStatus.COMPLETED, review_tier=tier)])
+            run = sync_async_review_state(self.store, rid, status='cancelled')
+            self.assertTrue(run.meta['async_review_bypassed'])
+            for _ in range(3):
+                self.assertEqual(advance_run(self.store, rid).delivery_state, DeliveryState.VERIFIED_DELIVERABLE)
+            run = sync_async_review_state(self.store, rid, status='running')
+            self.assertNotIn('async_review_bypassed', run.meta)
+            self.assertEqual(run.delivery_state, DeliveryState.PREVIEW_PENDING_REVIEW)
+            sync_async_review_state(self.store, rid, status='skipped')
+            run = on_async_review_result(self.store, rid, verdict='CLEAN', findings=[])
+            self.assertNotIn('async_review_bypassed', run.meta)
+            sync_async_review_state(self.store, rid, status='running')
+            sync_async_review_state(self.store, rid, status='skipped')
+            apply_control_intent(self.store, rid, ControlIntent('dispatch',
+                {'nodes': [TaskNode(rid + '-new').to_dict()]}))
+            self.assertNotIn('async_review_bypassed', self.store.get_run(rid).meta)
+            self.assertNotIn('async_review_verdict', self.store.get_run(rid).meta)
+        self.store.create_run(RunRecord('explicit-tier', 'root', status=RunStatus.COMPLETED,
+            meta=dict(review_tier='fast_path_exempt', async_review_bypassed=True)))
+        self.store.add_nodes('explicit-tier', [TaskNode('explicit-code', status=NodeStatus.COMPLETED)])
+        self.assertEqual(advance_run(self.store, 'explicit-tier', review_tier='sync_blocking').status,
+                         RunStatus.AWAITING_ASYNC)
+
+    def test_settled_preview_release_and_node_free_legacy_review_wait(self):
+        for outcome in ('completed', 'failed', 'stopped', 'awaiting_async', 'paused_checkpoint'):
+            for release in ('cancelled', 'clean', 'resolved', 'dismissed'):
+                rid = f'preview-release-{outcome}-{release}'
+                expected = self.settled_run(rid, outcome, nodes=False,
+                    delivery=DeliveryState.PREVIEW_PENDING_REVIEW, tier='async_gated_merge')
+                run = sync_async_review_state(self.store, rid, status=release, verdict='CLEAN')
+                self.assertEqual(run.status, expected)
+                self.assertEqual(run.delivery_state, DeliveryState.VERIFIED_DELIVERABLE
+                                 if outcome == 'completed' else DeliveryState.IN_PROGRESS)
+        for managed in (False, True):
+            rid = f'legacy-review-{managed}'
+            self.store.create_run(RunRecord(rid, 'root', status=RunStatus.AWAITING_ASYNC,
+                meta=dict(review_tier='sync_blocking', turn_lifecycle_managed=managed)))
+            run = sync_async_review_state(self.store, rid, status='clean', verdict='CLEAN')
+            self.assertEqual(run.status, RunStatus.RUNNING if managed else RunStatus.COMPLETED)
+        self.settled_run('keep-preview', delivery=DeliveryState.PREVIEW_PENDING_REVIEW, tier='async_gated_merge')
+        self.assertEqual(advance_run(self.store, 'keep-preview').delivery_state, DeliveryState.PREVIEW_PENDING_REVIEW)
+        self.settled_run('watch-preview', 'awaiting_async', delivery=DeliveryState.PREVIEW_PENDING_REVIEW)
+        self.assertEqual(advance_run(self.store, 'watch-preview').delivery_state, DeliveryState.PREVIEW_PENDING_REVIEW)
+
+    def test_terminal_authority_modules_respect_locked_size(self):
+        from tatai.core.orchestration import runtime_bridge, state_machine
+        for module, limit in ((state_machine, 550), (runtime_bridge, 600)):
+            source = Path(module.__file__).read_text()
+            self.assertLessEqual(len(source.splitlines()), limit)
+            for node in ast.walk(ast.parse(source)):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    self.assertLessEqual(node.end_lineno - node.lineno + 1, 120, node.name)
 
     def test_machine_wait_dispatch_exchange_and_idempotence(self):
         for kind in ('async_watch', 'probe'):

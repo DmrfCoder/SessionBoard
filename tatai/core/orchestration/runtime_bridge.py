@@ -251,6 +251,7 @@ def controlled_step(function):
                     run = store.get_run(run_id)
                     meta = dict(run.meta)
                     meta.pop('async_review_verdict', None)
+                    meta.pop('async_review_bypassed', None)
                     store.update_run(run_id, meta=meta)
                 from tatai.core import team_policy
                 original = (teams.get_team_session(sid) or {}).get('state', {}).get('last_user_prompt') or ''
@@ -509,44 +510,13 @@ def evaluate_restart_recovery(root_sid, checkpoint, role_spec, *, probe_fn=None,
 def _review_bypassed(status): return status in ('cancelled', 'canceled', 'skipped', 'error', 'failed') or str(status or '').startswith('skipped_')
 def sync_async_review_result(root_sid, state, *, data_dir=None, run_id=None):
     if not _db_path(data_dir).exists(): return
-    status = state.get('status')
     with closing(_store(data_dir)) as store, store.transaction():
         run = store.get_run(run_id) if run_id else _latest_run(store, root_sid)
         if not run or (state.get('turn_seq') and run.meta.get('turn_seq') != state.get('turn_seq')):
             return
-        human_resolved = status in ('resolved', 'dismissed')
-        if human_resolved or _review_bypassed(status):
-            meta = dict(run.meta, async_review_status=status)
-            if human_resolved:
-                meta.update(async_review_verdict='CLEAN', review_findings=[], review_human_resolved=True)
-            else:
-                meta.pop('async_review_verdict', None)
-                meta['review_tier'] = 'fast_path_exempt'
-            changes = {'meta': meta}
-            if run.delivery_state in (DeliveryState.BLOCKED_BY_REVIEW, DeliveryState.PREVIEW_PENDING_REVIEW):
-                changes.update(delivery_state=DeliveryState.IN_PROGRESS, status=RunStatus.RUNNING)
-            elif run.status == RunStatus.AWAITING_ASYNC:
-                changes.update(status=RunStatus.RUNNING)
-            store.update_run(run.run_id, **changes)
-            state_machine.advance_run(store, run.run_id)
-            if not store.list_nodes(run.run_id) and run.status in (RunStatus.COMPLETED, RunStatus.PAUSED, RunStatus.AWAITING_ASYNC):
-                store.update_run(run.run_id, status=RunStatus.COMPLETED, delivery_state=DeliveryState.VERIFIED_DELIVERABLE)
-            return
-        verdict = ('CLEAN' if status == 'clean' and state.get('verdict') == 'CLEAN'
-                   else 'ALERT' if status == 'alert' else None)
-        findings = state.get('findings') or []
-        if verdict == 'CLEAN' and any(f.get('severity') in ('P0', 'P1') and not f.get('resolved') for f in findings):
-            verdict = 'ALERT'
-        if verdict and (run.meta.get('async_review_verdict') != verdict or run.meta.get('review_findings') != findings):
-            state_machine.on_async_review_result(store, run.run_id, verdict=verdict,
-                                                   findings=[] if verdict == 'CLEAN' else findings)
-            if verdict == 'CLEAN':
-                state_machine.advance_run(store, run.run_id)
-        elif status in ('running', 'pending', 'queued'):
-            changes = {'meta': dict(run.meta, async_review_status=status, review_tier='async_gated_merge')}
-            if run.delivery_state == DeliveryState.VERIFIED_DELIVERABLE or run.status == RunStatus.AWAITING_ASYNC:
-                changes.update(status=RunStatus.COMPLETED, delivery_state=DeliveryState.PREVIEW_PENDING_REVIEW)
-            store.update_run(run.run_id, **changes)
+        return state_machine.sync_async_review_state(store, run.run_id,
+            status=state.get('status'), verdict=state.get('verdict'), findings=state.get('findings') or [])
+
 def settle_review_schedule(root_sid, result):
     from tatai.core import teams
     run_id = result.get('orchestration_run_id')

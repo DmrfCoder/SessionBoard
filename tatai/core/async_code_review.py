@@ -584,6 +584,7 @@ def cancel_async_review(root_session_id: str, *, reason: str = 'superseded') -> 
                 root_session_id,
                 async_review_state={
                     'job_id': entry['job_id'],
+                    **({'turn_seq': entry['turn_seq']} if entry.get('turn_seq') else {}),
                     'status': 'cancelled',
                     'cancel_reason': reason,
                     'updated_at': time.time(),
@@ -940,6 +941,7 @@ def schedule_async_code_review(
     with _jobs_lock:
         _active_jobs[root_session_id] = {
             'job_id': job_id,
+            'turn_seq': turn_seq,
             'stop_event': stop_event,
             'emit_lock': emit_lock,
             'thread': thread,

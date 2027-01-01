@@ -1,4 +1,5 @@
 """Comprehensive tests for non-blocking heterogeneous async code review."""
+from contextlib import closing
 from pathlib import Path
 import subprocess
 import sys
@@ -783,11 +784,22 @@ class AsyncReviewLifecycleTests(unittest.TestCase):
                 user_goal='测试取消',
                 writer_models=[('gpt-6.2-sol', 'codex')],
                 trigger_reason='large_file_count',
+                turn_seq=100,
                 runner=slow_runner,
             )
         self.assertIsNotNone(job_id)
         self.assertTrue(entered.wait(timeout=2.0))
         self.assertTrue(async_code_review.is_async_review_active(self.root_sid))
+        from tatai.core.orchestration import runtime_bridge as bridge
+        from tatai.core.orchestration.contracts import DeliveryState, RunRecord, RunStatus
+        from tatai.core.orchestration.store import OrchestrationStore
+        rid = self.root_sid + ':new-turn'
+        with async_code_review._jobs_lock:
+            self.assertEqual(async_code_review._active_jobs[self.root_sid]['turn_seq'], 100)
+        with closing(OrchestrationStore(str(bridge._db_path(self.data_dir)))) as store:
+            store.create_run(RunRecord(rid, self.root_sid, status=RunStatus.COMPLETED,
+                delivery_state=DeliveryState.PREVIEW_PENDING_REVIEW,
+                meta=dict(turn_seq=200, review_tier='async_gated_merge')))
         self.assertTrue(async_code_review.cancel_async_review(self.root_sid, reason='new_turn'))
         self.assertFalse(async_code_review.is_async_review_active(self.root_sid))
         release.set()
@@ -795,6 +807,12 @@ class AsyncReviewLifecycleTests(unittest.TestCase):
         time.sleep(0.05)
 
         state = teams.get_team_session(self.root_sid, data_dir=self.data_dir)['state']
+        self.assertEqual(state['async_review_state']['turn_seq'], 100)
+        with closing(OrchestrationStore(str(bridge._db_path(self.data_dir)))) as store:
+            run = store.get_run(rid)
+            self.assertEqual((run.status, run.delivery_state),
+                             (RunStatus.COMPLETED, DeliveryState.PREVIEW_PENDING_REVIEW))
+            self.assertNotIn('async_review_status', run.meta)
         self.assertEqual(state['async_review_state']['status'], 'cancelled')
         self.assertEqual(state['async_review_state']['cancel_reason'], 'new_turn')
         self.assertEqual(teams.list_ledger_entries(self.root_sid, data_dir=self.data_dir), [])

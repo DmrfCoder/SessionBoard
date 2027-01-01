@@ -7,6 +7,9 @@ from .contracts import (AdvanceOutcome, ControlIntent, ControlIntentKind, Delive
 
 
 _TERMINAL = {NodeStatus.COMPLETED, NodeStatus.FAILED, NodeStatus.CANCELED}
+_SETTLED_OUTCOME_STATUS = {"failed": RunStatus.FAILED, "stopped": RunStatus.CANCELED,
+                           "awaiting_async": RunStatus.AWAITING_ASYNC,
+                           "paused_checkpoint": RunStatus.PAUSED}
 _MACHINE_ASYNC_WAIT_KINDS = frozenset({"async_watch", "probe"})
 _ACTIVE_NODE_STATUSES = frozenset({NodeStatus.PENDING, NodeStatus.RUNNING, NodeStatus.INTEGRATING})
 
@@ -118,6 +121,7 @@ def _dispatch(store, run_id, payload):
     store.add_nodes(run_id, nodes)
     meta = dict(run.meta)
     meta.pop("async_review_verdict", None)
+    meta.pop("async_review_bypassed", None)
     meta.pop("review_findings", None)
     if isinstance(meta.get("pending_async_wait"), dict):
         meta["pending_async_wait"] = dict(meta["pending_async_wait"], deferred=True)
@@ -242,8 +246,11 @@ def advance_run(store, run_id, *, review_tier=ReviewPolicyTier.FAST_PATH_EXEMPT)
         nodes = store.list_nodes(run_id)
         tiers = [ReviewPolicyTier.FAST_PATH_EXEMPT, ReviewPolicyTier.ASYNC_GATED_MERGE,
                  ReviewPolicyTier.SYNC_BLOCKING]
-        strongest = max([tier, ReviewPolicyTier(run.meta.get("review_tier", tier.value))] +
-                        [n.review_tier for n in nodes], key=tiers.index)
+        if run.meta.get("async_review_bypassed") and tier == ReviewPolicyTier.FAST_PATH_EXEMPT:
+            strongest = ReviewPolicyTier(run.meta.get("review_tier", tier.value))
+        else:
+            strongest = max([tier, ReviewPolicyTier(run.meta.get("review_tier", tier.value))] +
+                            [n.review_tier for n in nodes], key=tiers.index)
         run = store.update_run(run_id, meta=dict(run.meta, review_tier=strongest.value))
         if run.delivery_state in {DeliveryState.PAUSED_NEEDS_HUMAN, DeliveryState.BLOCKED_BY_REVIEW}:
             return _outcome(store, run_id, reason="human or review gate")
@@ -251,6 +258,9 @@ def advance_run(store, run_id, *, review_tier=ReviewPolicyTier.FAST_PATH_EXEMPT)
             store.update_run(run_id, status=RunStatus.PAUSED,
                              delivery_state=DeliveryState.PAUSED_NEEDS_HUMAN)
             return _outcome(store, run_id, reason="paused node")
+        if bool(run.meta.get("turn_settled")):
+            _advance_settled(store, run_id, run, nodes, tier)
+            return _outcome(store, run_id, reason="authoritative turn outcome")
         active_local = any(n.status in _ACTIVE_NODE_STATUSES for n in nodes)
         pending_wait = run.meta.get("pending_async_wait") if isinstance(run.meta.get("pending_async_wait"), dict) else None
         awaiting_async = (run.status == RunStatus.AWAITING_ASYNC or bool(pending_wait and not pending_wait.get("deferred"))) and not active_local
@@ -285,28 +295,107 @@ def _finish(store, run_id, run, nodes, tier):
     store.update_run(run_id, status=status, delivery_state=delivery, meta=meta)
 
 
+def _is_review_awaiting_async(run):
+    return (run.status == RunStatus.AWAITING_ASYNC
+            and run.meta.get("review_tier") == ReviewPolicyTier.SYNC_BLOCKING.value
+            and not run.meta.get("pending_async_wait")
+            and not (run.meta.get("turn_settled") and run.meta.get("turn_outcome") == "awaiting_async"))
+
+
+def _advance_settled(store, run_id, run, nodes, tier):
+    outcome = run.meta.get("turn_outcome")
+    if outcome == "completed":
+        if run.delivery_state == DeliveryState.PREVIEW_PENDING_REVIEW:
+            store.update_run(run_id, status=RunStatus.COMPLETED)
+        else:
+            _finish(store, run_id, run, nodes, tier)
+    elif outcome in _SETTLED_OUTCOME_STATUS:
+        delivery = (DeliveryState.PREVIEW_PENDING_REVIEW if outcome == "awaiting_async"
+                    and run.delivery_state == DeliveryState.PREVIEW_PENDING_REVIEW else DeliveryState.IN_PROGRESS)
+        store.update_run(run_id, status=_SETTLED_OUTCOME_STATUS[outcome], delivery_state=delivery)
+
+
+def _advance_review_release(store, run_id, original):
+    advance_run(store, run_id)
+    # Legacy non-managed, node-free review waits have no outer turn authority.
+    # Only an explicitly released review wait can use this compatibility path.
+    current = store.get_run(run_id)
+    if (not original.meta.get("turn_settled") and not original.meta.get("turn_lifecycle_managed")
+            and not store.list_nodes(run_id)
+            and current.delivery_state not in {DeliveryState.PAUSED_NEEDS_HUMAN, DeliveryState.BLOCKED_BY_REVIEW}
+            and (original.status in {RunStatus.COMPLETED, RunStatus.PAUSED}
+                 or _is_review_awaiting_async(original))):
+        store.update_run(run_id, status=RunStatus.COMPLETED, delivery_state=DeliveryState.VERIFIED_DELIVERABLE)
+    return store.get_run(run_id)
+
+
 def on_async_review_result(store, run_id, *, verdict, findings):
     if verdict not in {"CLEAN", "ALERT"}:
         raise ValueError("unsupported review verdict")
     if not isinstance(findings, list) or any(not isinstance(f, dict) for f in findings):
         raise ValueError("findings must be objects")
-    if verdict == "CLEAN" and any(f.get("severity") in {"P0", "P1"} for f in findings):
+    if verdict == "CLEAN" and any(f.get("severity") in {"P0", "P1"} and not f.get("resolved") for f in findings):
         raise ValueError("clean review cannot contain severe findings")
     with store.transaction():
         run = _require_run(store, run_id)
         meta = dict(run.meta, async_review_verdict=verdict, review_findings=findings)
+        meta.pop("async_review_bypassed", None)
         changes = {"meta": meta}
-        if verdict == "ALERT":
-            changes.update(status=RunStatus.PAUSED, delivery_state=DeliveryState.BLOCKED_BY_REVIEW)
-        elif run.delivery_state in {DeliveryState.PREVIEW_PENDING_REVIEW, DeliveryState.BLOCKED_BY_REVIEW}:
-            changes.update(status=RunStatus.RUNNING, delivery_state=DeliveryState.IN_PROGRESS)
+        release = (run.delivery_state in {DeliveryState.PREVIEW_PENDING_REVIEW, DeliveryState.BLOCKED_BY_REVIEW}
+                   or _is_review_awaiting_async(run)) and run.delivery_state != DeliveryState.PAUSED_NEEDS_HUMAN
+        if run.delivery_state != DeliveryState.PAUSED_NEEDS_HUMAN:
+            if verdict == "ALERT":
+                status = (_SETTLED_OUTCOME_STATUS[run.meta["turn_outcome"]]
+                          if run.meta.get("turn_settled") and run.meta.get("turn_outcome") in {"failed", "stopped"}
+                          else run.status if run.status in {RunStatus.FAILED, RunStatus.CANCELED} else RunStatus.PAUSED)
+                changes.update(status=status, delivery_state=DeliveryState.BLOCKED_BY_REVIEW)
+            elif release:
+                changes["delivery_state"] = DeliveryState.IN_PROGRESS
+                if not run.meta.get("turn_settled"):
+                    changes["status"] = RunStatus.RUNNING
         store.append_event(run_id, "async_review_result", {"verdict": verdict, "findings": findings})
         result = store.update_run(run_id, **changes)
-        if verdict == "CLEAN" and run.delivery_state in {
-                DeliveryState.PREVIEW_PENDING_REVIEW, DeliveryState.BLOCKED_BY_REVIEW}:
-            advance_run(store, run_id)
-            result = store.get_run(run_id)
+        if verdict == "CLEAN" and release:
+            result = _advance_review_release(store, run_id, run)
         return result
+
+
+def sync_async_review_state(store, run_id, *, status, verdict=None, findings=()):
+    """Project review events onto the safety axis without re-deciding execution."""
+    status = str(status or "").strip().lower()
+    findings = list(findings)
+    with store.transaction():
+        run = _require_run(store, run_id)
+        run = store.update_run(run_id, meta=dict(run.meta, async_review_status=status))
+        if status in {"resolved", "dismissed"}:
+            store.update_run(run_id, meta=dict(run.meta, review_human_resolved=True))
+            return on_async_review_result(store, run_id, verdict="CLEAN", findings=[])
+        if status == "alert" or (status == "clean" and verdict == "CLEAN"):
+            severe = any(isinstance(f, dict) and f.get("severity") in {"P0", "P1"}
+                         and not f.get("resolved") for f in findings)
+            return on_async_review_result(store, run_id,
+                verdict="ALERT" if status == "alert" or severe else "CLEAN", findings=findings)
+        bypassed = status in {"cancelled", "canceled", "skipped", "error", "failed"} or status.startswith("skipped_")
+        if bypassed:
+            if (run.delivery_state in {DeliveryState.BLOCKED_BY_REVIEW, DeliveryState.PAUSED_NEEDS_HUMAN}
+                    or run.meta.get("async_review_verdict") == "ALERT"):
+                return run
+            if run.delivery_state != DeliveryState.PREVIEW_PENDING_REVIEW and not _is_review_awaiting_async(run):
+                return run
+            meta = dict(run.meta, review_tier=ReviewPolicyTier.FAST_PATH_EXEMPT.value, async_review_bypassed=True)
+            store.update_run(run_id, delivery_state=DeliveryState.IN_PROGRESS, meta=meta,
+                             **({"status": RunStatus.RUNNING} if not run.meta.get("turn_settled") else {}))
+            return _advance_review_release(store, run_id, run)
+        if status in {"running", "pending", "queued"}:
+            meta = dict(run.meta, review_tier=ReviewPolicyTier.ASYNC_GATED_MERGE.value)
+            meta.pop("async_review_bypassed", None)
+            changes = {"meta": meta}
+            if (run.status not in {RunStatus.FAILED, RunStatus.CANCELED, RunStatus.PAUSED}
+                    and run.delivery_state not in {DeliveryState.PAUSED_NEEDS_HUMAN, DeliveryState.BLOCKED_BY_REVIEW}
+                    and (run.delivery_state == DeliveryState.VERIFIED_DELIVERABLE or _is_review_awaiting_async(run))):
+                changes.update(status=RunStatus.COMPLETED, delivery_state=DeliveryState.PREVIEW_PENDING_REVIEW)
+            return store.update_run(run_id, **changes)
+        return run
 
 
 def can_auto_merge_or_deploy(run):
