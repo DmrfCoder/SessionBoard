@@ -7,6 +7,8 @@ from .contracts import (AdvanceOutcome, ControlIntent, ControlIntentKind, Delive
 
 
 _TERMINAL = {NodeStatus.COMPLETED, NodeStatus.FAILED, NodeStatus.CANCELED}
+_MACHINE_ASYNC_WAIT_KINDS = frozenset({"async_watch", "probe"})
+_ACTIVE_NODE_STATUSES = frozenset({NodeStatus.PENDING, NodeStatus.RUNNING, NodeStatus.INTEGRATING})
 
 
 def _require_run(store, run_id):
@@ -37,8 +39,7 @@ def apply_control_intent(store, run_id, intent) -> AdvanceOutcome:
         elif intent.kind == ControlIntentKind.SUBMIT_RESULT:
             _submit(store, run_id, intent)
         elif intent.kind == ControlIntentKind.WAIT_OR_CONFIRM:
-            store.update_run(run_id, status=RunStatus.AWAITING_HUMAN,
-                             delivery_state=DeliveryState.PAUSED_NEEDS_HUMAN)
+            _wait_or_confirm(store, run_id, intent)
         elif intent.kind == ControlIntentKind.CANCEL_OR_REPLAN:
             _cancel(store, run_id, payload)
         elif intent.kind == ControlIntentKind.PUBLISH_SPEC:
@@ -52,6 +53,52 @@ def apply_control_intent(store, run_id, intent) -> AdvanceOutcome:
         event = store.append_event(run_id, "intent_applied", {"intent_id": intent.intent_id,
                                    "kind": intent.kind.value}, intent.node_id or None)
         return _outcome(store, run_id, ready_nodes=select_ready_nodes(store, run_id), events=[event])
+
+
+def _wait_or_confirm(store, run_id, intent):
+    run = _require_run(store, run_id)
+    meta = dict(run.meta)
+    kind = str(intent.payload.get("kind") or "").strip().lower()
+    if kind not in _MACHINE_ASYNC_WAIT_KINDS:
+        meta.pop("pending_async_wait", None)
+        store.update_run(run_id, status=RunStatus.AWAITING_HUMAN,
+                         delivery_state=DeliveryState.PAUSED_NEEDS_HUMAN, meta=meta)
+        return
+    if run.delivery_state in {DeliveryState.PAUSED_NEEDS_HUMAN, DeliveryState.BLOCKED_BY_REVIEW}:
+        raise ValueError("async wait blocked by unresolved safety gate")
+    has_local_work = any(n.node_id != intent.node_id and n.status in _ACTIVE_NODE_STATUSES
+                         for n in store.list_nodes(run_id))
+    meta["pending_async_wait"] = dict(kind=kind, deferred=has_local_work,
+        summary=str(intent.payload.get("summary") or ""), watch_id=str(intent.payload.get("watch_id") or ""))
+    delivery = (DeliveryState.PREVIEW_PENDING_REVIEW if run.delivery_state == DeliveryState.PREVIEW_PENDING_REVIEW
+                else DeliveryState.IN_PROGRESS)
+    store.update_run(run_id, status=RunStatus.RUNNING if has_local_work else RunStatus.AWAITING_ASYNC,
+                     delivery_state=delivery, meta=meta)
+
+
+def resolve_wait_projection(wait_payloads, *, has_ready_delegations=False):
+    """Compose waits with local dispatch; human confirmation always dominates."""
+    if not wait_payloads:
+        return {}
+    for payload in wait_payloads:
+        if str(payload.get("kind") or "").strip().lower() not in _MACHINE_ASYNC_WAIT_KINDS:
+            summary = str(payload.get("summary") or "")
+            return dict(design_confirm_requested=True, design_confirm_summary=summary,
+                        step_status='waiting', step_progress=summary,
+                        async_handoff=None, probe_directive=None, deferred_wait=None)
+    payload = dict(wait_payloads[-1])
+    if has_ready_delegations:
+        return dict(deferred_wait=payload)
+    summary = str(payload.get("summary") or "")
+    out = dict(step_status='waiting', step_progress=summary, async_handoff=None, probe_directive=None)
+    if str(payload.get("kind") or "").strip().lower() == 'probe':
+        out['probe_directive'] = dict(command=payload['probe_command'], expect=payload.get('expect') or 'exit0',
+            interval=int(payload.get('interval') or 30), timeout=int(payload.get('timeout') or 180),
+            cmd_timeout=int(payload.get('cmd_timeout') or 20), label=str(payload.get('label') or summary or '探针等待'),
+            baseline=str(payload.get('baseline') or ''))
+    elif payload.get('watch_id'):
+        out['async_handoff'] = dict(watch_id=payload['watch_id'], summary=summary)
+    return out
 
 
 def _dispatch(store, run_id, payload):
@@ -72,6 +119,8 @@ def _dispatch(store, run_id, payload):
     meta = dict(run.meta)
     meta.pop("async_review_verdict", None)
     meta.pop("review_findings", None)
+    if isinstance(meta.get("pending_async_wait"), dict):
+        meta["pending_async_wait"] = dict(meta["pending_async_wait"], deferred=True)
     store.update_run(run_id, status=RunStatus.RUNNING, delivery_state=DeliveryState.IN_PROGRESS, meta=meta)
 
 
@@ -201,8 +250,16 @@ def advance_run(store, run_id, *, review_tier=ReviewPolicyTier.FAST_PATH_EXEMPT)
         if any(n.status == NodeStatus.PAUSED_NEEDS_HUMAN for n in nodes):
             store.update_run(run_id, status=RunStatus.PAUSED,
                              delivery_state=DeliveryState.PAUSED_NEEDS_HUMAN)
+            return _outcome(store, run_id, reason="paused node")
+        active_local = any(n.status in _ACTIVE_NODE_STATUSES for n in nodes)
+        pending_wait = run.meta.get("pending_async_wait") if isinstance(run.meta.get("pending_async_wait"), dict) else None
+        awaiting_async = (run.status == RunStatus.AWAITING_ASYNC or bool(pending_wait and not pending_wait.get("deferred"))) and not active_local
+        delivery = (DeliveryState.PREVIEW_PENDING_REVIEW if run.delivery_state == DeliveryState.PREVIEW_PENDING_REVIEW
+                    else DeliveryState.IN_PROGRESS)
+        if awaiting_async and not bool(run.meta.get("turn_settled")):
+            store.update_run(run_id, status=RunStatus.AWAITING_ASYNC, delivery_state=delivery)
         elif bool(run.meta.get("turn_lifecycle_managed")) and not bool(run.meta.get("turn_settled")):
-            store.update_run(run_id, status=RunStatus.RUNNING, delivery_state=DeliveryState.IN_PROGRESS)
+            store.update_run(run_id, status=RunStatus.RUNNING, delivery_state=delivery)
         elif _unresolved_failures(nodes):
             store.update_run(run_id, status=RunStatus.FAILED, delivery_state=DeliveryState.IN_PROGRESS)
         elif nodes and all(n.status in _TERMINAL for n in nodes):

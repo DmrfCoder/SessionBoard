@@ -68,6 +68,92 @@ class OrchestrationIntegrationTests(unittest.TestCase):
     def invoke(self, name, arguments, token=None):
         return bridge.invoke_control(token or self.token, name, arguments)
 
+    def test_dispatch_and_machine_wait_exchange_projection_and_receipts(self):
+        for kind in ('async_watch', 'probe'):
+            for wait_first in (False, True):
+                rid = self.sid + ':' + kind + str(wait_first)
+                env = bridge.begin_step_control_session(self.sid, 'lead', is_coordinator=True, run_id=rid)
+                token = env['TOWER_TEAM_STEP_TOKEN']
+                wait = dict(kind=kind, summary='wait', **({'watch_id': 'job'} if kind == 'async_watch'
+                            else {'probe_command': 'test -f ready'}))
+                calls = [('tower_dispatch_tasks', {'tasks': [self.task()]}), ('tower_wait_or_confirm', wait)]
+                if wait_first: calls.reverse()
+                responses = {name: self.invoke(name, args, token) for name, args in calls}
+                self.assertTrue(all(r['ok'] for r in responses.values()), responses)
+                dispatched = responses['tower_dispatch_tasks']
+                self.assertEqual(dispatched['dispatch_state'], 'queued_not_started')
+                self.assertEqual(dispatched['ready_node_ids'], dispatched['accepted_node_ids'])
+                if not wait_first:
+                    self.assertEqual(responses['tower_wait_or_confirm']['wait_state'], 'deferred_for_dispatch')
+                with closing(self.store()) as store:
+                    run = store.get_run(rid)
+                self.assertEqual((run.status, run.delivery_state), (RunStatus.RUNNING, DeliveryState.IN_PROGRESS))
+                self.assertTrue(run.meta['pending_async_wait']['deferred'])
+                out = bridge.project_control_intents(bridge.finish_step_control_session(token, rid), self.cfg)
+                self.assertEqual(len(out['delegations']), 1)
+                self.assertEqual(out['deferred_wait'], wait)
+                self.assertIsNone(out['step_status'])
+                self.assertIsNone(out['async_handoff'])
+                self.assertIsNone(out['probe_directive'])
+
+    def test_independent_wait_completes_coordinator_but_not_waiting_worker(self):
+        for coordinator in (True, False):
+            for kind in ('async_watch', 'probe'):
+                rid = f'{kind}-{coordinator}'
+                cfg = dict(self.cfg, orchestration_control_enabled=True)
+                role = next(r for r in self.cfg['roles'] if r['id'] == ('lead' if coordinator else 'coder'))
+                @bridge.controlled_step
+                def fake(board, root_sid, team_cfg, role, root_req_id=None, dynamic_controller=False):
+                    env = bridge.current_control_env()
+                    if coordinator:
+                        response = bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_wait_or_confirm',
+                            dict(kind=kind, summary='wait', **({'watch_id': 'job'} if kind == 'async_watch'
+                                 else {'probe_command': 'test -f ready'})))
+                        self.assertEqual(response['wait_state'], 'awaiting_async')
+                        self.assertEqual(response['run_status'], 'awaiting_async')
+                    return dict(clean_reply='wait', reply_meta={'step_status': 'waiting'})
+                result = fake(self.board, self.sid, cfg, role, root_req_id=rid, dynamic_controller=coordinator)
+                with closing(self.store()) as store:
+                    nodes = store.list_nodes(self.sid + ':' + rid)
+                    self.assertEqual(nodes[-1].status, NodeStatus.COMPLETED if coordinator else NodeStatus.RUNNING)
+                    if coordinator:
+                        run = store.get_run(self.sid + ':' + rid)
+                        self.assertEqual(run.status, RunStatus.AWAITING_ASYNC)
+                        self.assertTrue(bridge.closing_delivery_gate(result)[0])
+                        self.assertFalse(bridge.state_machine.can_auto_merge_or_deploy(run)[0])
+
+    def test_all_waits_project_human_confirmation_without_safety_downgrade(self):
+        wait = self.invoke('tower_wait_or_confirm', dict(kind='async_watch', watch_id='job', summary='machine'))
+        self.assertEqual(wait['wait_state'], 'awaiting_async')
+        human = self.invoke('tower_wait_or_confirm', dict(kind='design_confirm', summary='human'))
+        self.assertEqual(human['wait_state'], 'awaiting_human')
+        self.assertFalse(self.invoke('tower_wait_or_confirm', dict(kind='async_watch', watch_id='job', summary='again'))['ok'])
+        out = bridge.project_control_intents(bridge.finish_step_control_session(self.token, self.run_id), self.cfg)
+        self.assertTrue(out['design_confirm_requested'])
+        self.assertEqual(out['design_confirm_summary'], 'human')
+        self.assertEqual(out['delegations'], [])
+
+    def test_final_authority_clears_pending_wait(self):
+        for outcome in ('completed', 'failed', 'stopped'):
+            rid = self.sid + ':' + outcome
+            with closing(self.store()) as store:
+                store.create_run(RunRecord(rid, self.sid, status=RunStatus.AWAITING_ASYNC,
+                    meta={'pending_async_wait': {'kind': 'async_watch', 'deferred': False}}))
+            run = bridge.finalize_turn_run(self.sid, outcome, outcome=outcome)
+            self.assertNotIn('pending_async_wait', run.meta)
+
+    def test_canceled_dependency_does_not_hide_machine_wait(self):
+        manual = next(p for p in teams.default_seed_presets() if p['id'] == 'tiered-dev-company')['roles'][-1]
+        cfg = dict(self.cfg, roles=[*self.cfg['roles'], manual])
+        response = self.invoke('tower_dispatch_tasks', {'tasks': [
+            self.task(id='manual') | dict(target_role='deepseek', task_kind='research', side_effect_class='read_only_idempotent'),
+            self.task(id='child', depends_on=['manual']) | dict(task_kind='research', side_effect_class='read_only_idempotent')]})
+        self.assertTrue(response['ok'], response)
+        self.assertTrue(self.invoke('tower_wait_or_confirm', dict(kind='async_watch', watch_id='job', summary='wait'))['ok'])
+        out = bridge.project_control_intents(bridge.finish_step_control_session(self.token, self.run_id), cfg)
+        self.assertEqual(out['delegations'], [])
+        self.assertEqual(out['async_handoff'], {'watch_id': 'job', 'summary': 'wait'})
+
     def test_finalize_preview_and_paused_authority_preserve_gate(self):
         for gate in (DeliveryState.PREVIEW_PENDING_REVIEW, DeliveryState.PAUSED_NEEDS_HUMAN,
                      DeliveryState.BLOCKED_BY_REVIEW):

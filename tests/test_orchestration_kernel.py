@@ -35,6 +35,71 @@ class KernelTests(unittest.TestCase):
         return self.intent(ControlIntentKind.SUBMIT_RESULT,
                            {'receipt': StepReceipt(node_id=node_id, **receipt).to_dict()})
 
+    def test_machine_wait_dispatch_exchange_and_idempotence(self):
+        for kind in ('async_watch', 'probe'):
+            results = []
+            for wait_first in (False, True):
+                rid = kind + str(wait_first)
+                self.store.create_run(RunRecord(rid, 'root'))
+                wait = ControlIntent('wait_or_confirm', dict(kind=kind, summary='wait', watch_id='job'), run_id=rid)
+                dispatch = ControlIntent('dispatch', {'nodes': [TaskNode('task-' + rid).to_dict()]}, run_id=rid)
+                for intent in ((wait, dispatch) if wait_first else (dispatch, wait)):
+                    apply_control_intent(self.store, rid, intent)
+                self.assertFalse(apply_control_intent(self.store, rid, wait).applied)
+                run = self.store.get_run(rid)
+                results.append((run.status, run.delivery_state, run.meta['pending_async_wait']))
+                self.assertEqual(len(select_ready_nodes(self.store, rid)), 1)
+            self.assertEqual(results[0], results[1])
+            self.assertEqual(results[0][:2], (RunStatus.RUNNING, DeliveryState.IN_PROGRESS))
+            self.assertTrue(results[0][2]['deferred'])
+
+    def test_independent_machine_wait_preserves_progress_and_preview(self):
+        for kind in ('async_watch', 'probe'):
+            for managed in (False, True):
+                for preview in (False, True):
+                    rid = f'{kind}-{managed}-{preview}'
+                    delivery = DeliveryState.PREVIEW_PENDING_REVIEW if preview else DeliveryState.IN_PROGRESS
+                    self.store.create_run(RunRecord(rid, 'root', delivery_state=delivery,
+                        meta=dict(turn_lifecycle_managed=managed, turn_settled=False)))
+                    self.store.add_nodes(rid, [TaskNode('step-' + rid, status=NodeStatus.RUNNING)])
+                    apply_control_intent(self.store, rid, ControlIntent('wait_or_confirm', dict(kind=kind),
+                        run_id=rid, node_id='step-' + rid))
+                    self.store.update_node('step-' + rid, status=NodeStatus.COMPLETED)
+                    result = advance_run(self.store, rid)
+                    self.assertEqual((result.status, result.delivery_state), (RunStatus.AWAITING_ASYNC, delivery))
+                    self.assertFalse(can_auto_merge_or_deploy(self.store.get_run(rid))[0])
+
+    def test_machine_wait_cannot_relax_human_or_review_gate(self):
+        for kind in ('design_confirm', '', 'unknown'):
+            rid = 'human-' + kind
+            self.store.create_run(RunRecord(rid, 'root'))
+            apply_control_intent(self.store, rid, ControlIntent('wait_or_confirm', dict(kind=kind)))
+            self.assertEqual(self.store.get_run(rid).status, RunStatus.AWAITING_HUMAN)
+            self.assertEqual(select_ready_nodes(self.store, rid), [])
+            with self.assertRaises(ValueError):
+                apply_control_intent(self.store, rid, ControlIntent('dispatch', {'nodes': [TaskNode('unsafe').to_dict()]}))
+            with self.assertRaisesRegex(ValueError, 'unresolved safety gate'):
+                apply_control_intent(self.store, rid, ControlIntent('wait_or_confirm', dict(kind='async_watch')))
+            self.assertEqual(self.store.get_run(rid).delivery_state, DeliveryState.PAUSED_NEEDS_HUMAN)
+        self.store.update_run('run', delivery_state=DeliveryState.BLOCKED_BY_REVIEW)
+        with self.assertRaises(ValueError):
+            self.intent('wait_or_confirm', dict(kind='probe'))
+        self.assertEqual(self.store.get_run('run').delivery_state, DeliveryState.BLOCKED_BY_REVIEW)
+
+    def test_wait_projection_confirmation_dominates_in_any_order(self):
+        from tatai.core.orchestration.state_machine import resolve_wait_projection
+        machine = dict(kind='async_watch', watch_id='job', summary='machine')
+        for kind in ('design_confirm', '', 'unknown'):
+            human = dict(kind=kind, summary='human')
+            for waits in ([machine, human], [human, machine]):
+                for ready in (False, True):
+                    result = resolve_wait_projection(waits, has_ready_delegations=ready)
+                    self.assertTrue(result['design_confirm_requested'])
+                    self.assertEqual(result['design_confirm_summary'], 'human')
+                    self.assertIsNone(result['async_handoff'])
+        self.assertEqual(resolve_wait_projection([machine], has_ready_delegations=True), {'deferred_wait': machine})
+        self.assertEqual(resolve_wait_projection([machine])['async_handoff']['watch_id'], 'job')
+
     def test_round_trip_contracts(self):
         records = [RunRecord('a', 'b'), TaskNode('n', receipt=StepReceipt()),
                    StepReceipt(), OrchestrationEvent('a', 'e'),
