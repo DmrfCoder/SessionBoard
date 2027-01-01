@@ -1,6 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# 清理调用方继承的 AI 宿主会话环境变量（如可能达 ~1 MB 的 ANTIGRAVITY_* 等），
+# 避免挤占 macOS 主线程栈空间导致 Node.js 启动期触发 SIGSEGV，并防止污染重启后的 Tower.app。
+# 使用进程内参数前缀展开，避免在超大环境变量下 fork 子 shell，并对齐仓库全部 AI 宿主会话变量家族。
+for _deploy_env_name in \
+    "${!ANTIGRAVITY_@}" \
+    "${!CLAUDE_CODE_@}" \
+    "${!CLAUDE_AGENT_SDK_@}" \
+    "${!CODEX_@}" \
+    CLAUDECODE CLAUDE_PID CLAUDE_EFFORT; do
+    [ -n "$_deploy_env_name" ] && unset "$_deploy_env_name" || true
+done
+unset _deploy_env_name
+
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 export PYTHONDONTWRITEBYTECODE=1
 
