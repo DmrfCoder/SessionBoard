@@ -189,6 +189,13 @@ def _batch_source_session_ids(batch):
     ))
 
 
+def _notify_delivery_sources_idle(board, batch):
+    from tatai.web.handlers.worktree import notify_scheduler_if_delivery_idle
+
+    for sid in _batch_source_session_ids(batch):
+        notify_scheduler_if_delivery_idle(board, sid)
+
+
 def _notify_deploy_batch(board, root, batch, *, state=None):
     if not _is_troubleshoot(batch):
         _notify_todo_sink(
@@ -811,6 +818,7 @@ def _finish(board, root, batch_id, *, error=None, error_detail=None, receipt=Non
         _archive_settled_antigravity_deploy(board, settled_batch)
     _publish_callback_change(board, notice_written=notice_written)
     schedule_post_deploy_continuations(board, settled)
+    _notify_delivery_sources_idle(board, settled)
     return True
 
 
@@ -2490,6 +2498,8 @@ def _change_deploy_callback(board, sid, action, *, batch_id=None, batch_seq=None
             _enqueue_callback(meta, _callback_delivery(record, sid, callback, handoff, replay=True))
         saved = _write_callback_meta(store, conn, record)
     _publish_callback_change(board, notice_written=notice_written)
+    if action == 'cancel':
+        handlers.notify_scheduler_if_delivery_idle(board, sid)
     if action == 'replay':
         flush_pending_post_deploy_continuations(board, batch_id=target_id)
         saved = store.get_worktree(record['session_id']) or saved
@@ -2610,6 +2620,9 @@ def finish_deploy_callback_report(board, record_id, sid, request_id, *, complete
         next_state = 'reported' if completed else ('canceled' if canceled else 'failed')
         notice_written = _finish_callback_delivery(store, conn, record, pending, next_state)
     _publish_callback_change(board, notice_written=notice_written)
+    from tatai.web.handlers.worktree import notify_scheduler_if_delivery_idle
+
+    notify_scheduler_if_delivery_idle(board, sid)
 
 
 def _interrupted_report_has_reply(board, sid, pending):
@@ -2753,6 +2766,9 @@ def flush_pending_handoff_rejections(board, *, restarting=False):
                 # Admission may already have reached the host. Preserve the
                 # warning rather than risk repeating the interrupted wakeup.
                 _LOG.info('Discarding interrupted Worktree rejection claim %s', pending['request_id'])
+                from tatai.web.handlers.worktree import notify_scheduler_if_delivery_idle
+
+                notify_scheduler_if_delivery_idle(board, pending['session_id'])
             continue
         sid = pending['session_id']
         if not _continuation_session_ready(board, sid):
@@ -2787,7 +2803,11 @@ def flush_pending_handoff_rejections(board, *, restarting=False):
             retry = True
         except Exception:
             _LOG.exception('Worktree rejection followup failed for %s', sid)
-        _update_handoff_rejection(store, record_id, claimed, pending if retry else None)
+        updated = _update_handoff_rejection(store, record_id, claimed, pending if retry else None)
+        if updated and not retry:
+            from tatai.web.handlers.worktree import notify_scheduler_if_delivery_idle
+
+            notify_scheduler_if_delivery_idle(board, sid)
 
 
 def flush_pending_post_deploy_continuations(board, *, batch_id=None):
@@ -2853,6 +2873,12 @@ def flush_pending_post_deploy_continuations(board, *, batch_id=None):
             _LOG.warning('Worktree continuation failed for %s, batch %s', sid, pending['batch_id'])
         notice_written = _finish_post_deploy_continuation(store, record_id, pending, state, error=error)
         _publish_callback_change(board, notice_written=notice_written)
+        settled_record = store.get_worktree(record_id)
+        settled_callback = resolve_deploy_callback(settled_record, batch_id=pending['batch_id']) if settled_record else None
+        if (settled_callback or {}).get('state', state) in {'failed', 'superseded', 'dismissed', 'canceled'}:
+            from tatai.web.handlers.worktree import notify_scheduler_if_delivery_idle
+
+            notify_scheduler_if_delivery_idle(board, sid)
     if batch_id is None:
         flush_pending_handoff_rejections(board)
 
@@ -3154,6 +3180,8 @@ def _apply_deferred_install_outcome(board, store, root, batch_id, pending, *, ex
         _notify_deploy_batch(board, root, updated_batch)
         _publish_callback_change(board, notice_written=notice_written)
         schedule_post_deploy_continuations(board, updated_batch)
+        if updated_batch['state'] == 'settled' or updated_batch['deferred_install'].get('status') == 'failed':
+            _notify_delivery_sources_idle(board, updated_batch)
 
 
 def _reconcile_deferred_installs(board):
@@ -3498,6 +3526,7 @@ def dismiss_blocker(board, sid, payload):
             (row['repo_root'], sid),
         )
     _notify_deploy_batch(board, row['repo_root'], dismissed, state='dismissed')
+    _notify_delivery_sources_idle(board, dismissed)
     board.bump_event_seq()
     return 200, {'ok': True, 'session_id': sid, 'integrator_session_id': sid, 'state': 'dismissed',
                  'batch_id': batch['batch_id']}

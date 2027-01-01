@@ -19793,7 +19793,6 @@ def start_team_turn(
                 if _active_stop_events.get(root_session_id) is stop_event:
                     _active_stop_events.pop(root_session_id, None)
                     _active_runs.pop(root_session_id, None)
-        _notify_scheduler_idle(board, root_session_id)
         board.bump_event_seq()
         notify = getattr(board, '_feishu_service', None)
         if notify is not None and not waiting_for_deploy and not waiting_for_watch and not is_worktree_conflict:
@@ -19820,6 +19819,11 @@ def start_team_turn(
             except Exception:
                 _LOG.exception('Unable to flush pending post-deploy continuations for %s', root_session_id)
             _dispatch_next_team_followup(board, root_session_id)
+        delivery_busy_fn = getattr(worktree_handlers, 'worktree_delivery_busy', None)
+        if (not waiting_for_deploy
+                and not (callable(delivery_busy_fn) and delivery_busy_fn(board, root_session_id))
+                and not is_team_run_active(root_session_id)):
+            _notify_scheduler_idle(board, root_session_id)
 
     try:
         if is_service_shutting_down():

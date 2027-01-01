@@ -158,6 +158,104 @@ _ACTIVE_DEPLOY_CALLBACK_STATES = {'armed', 'pending', 'dispatching'}
 _ACTIVE_INTEGRATION_STATES = {'queued', 'pending', 'merging', 'resolving_conflict', 'conflict_returning'}
 
 
+def worktree_delivery_busy(board, sid, *, record=None, candidate_watch_job=None) -> str | None:
+    """Read-only ownership boundary for a managed Worktree delivery transaction."""
+    record = record if record is not None else bound_worktree(board, sid, include_inactive=True)
+    if (not record or not record.get('managed_by_tower') or record.get('host') == 'trae'
+            or _record_sid(record) != sid):
+        return None
+    store = worktree_store(board)
+    meta = record.get('meta') or {}
+    record_id = record['session_id']
+    active = {'queued', 'merging', 'resolving_conflict', 'conflict_returning'}
+    with board.lock:
+        in_flight = record_id in _auto_merge_turns(board)[0]
+    conflict = store.get_integration_job(meta['integration_conflict_job']) if meta.get('integration_conflict_job') else None
+    latest = store.get_latest_integration_job(record_id)
+    auto = meta.get('auto_merge') or {}
+    if (in_flight or (conflict or {}).get('state') in active
+            or (latest or {}).get('state') in active or not latest and auto.get('state') in active):
+        return 'merge_active'
+    phase = None
+    if latest and latest.get('state') == 'pending':
+        phase = _classify_auto_merge_turn(board, sid)[0]
+        if phase == 'completed':
+            return 'merge_active'
+    terminal = {'canceled', 'failed', 'dismissed', 'superseded', 'reported'}
+    rejection = meta.get('pending_handoff_rejection') or {}
+    if (rejection.get('request_id') and max(meta.get('last_human_turn_at') or 0,
+            meta.get('post_deploy_continue_reset_at') or 0) <=
+            (rejection.get('staged_at') or rejection.get('turn_at') or 0)):
+        return 'callback_pending'
+    pending = meta.get('pending_post_deploy_continuation') or {}
+    if pending.get('batch_id'):
+        callback = worktree_integrator.resolve_deploy_callback(record, batch_id=pending['batch_id']) or {}
+        if (callback.get('state') not in terminal
+                and not (pending.get('mode') != 'report' and callback.get('state') == 'dispatched')
+                and callback.get('batch_state') != 'deferred_waiting'):
+            return 'callback_pending'
+    callback = _projected_deploy_callback(record) or {}
+    if (callback.get('batch_id') and callback.get('state') in _ACTIVE_DEPLOY_CALLBACK_STATES
+            and callback.get('batch_state') != 'deferred_waiting'):
+        return 'deploy_active'
+    handoff = meta.get('deploy_handoff') or {}
+    if (not handoff.get('integrator_session_id') and handoff.get('state') in {'queued', 'started'}
+            and handoff.get('batch_state') != 'deferred_waiting'
+            and (handoff.get('deferred_install') or {}).get('status') != 'waiting'
+            and not worktree_integrator._is_implicit_source(handoff)
+            and handoff.get('continuation_state') not in terminal):
+        return 'deploy_active'
+    if (record.get('status') not in worktree.AUTO_MERGE_STATUSES or meta.get('auto_merge_armed') is not True
+            or meta.get('auto_merge_internal') or not _auto_merge_enabled(board, record, store=store)):
+        return None
+    if (phase or _classify_auto_merge_turn(board, sid)[0]) != 'completed':
+        return None
+    job = store.get_integration_job_by_turn(record_id, _integration_turn_key(record))
+    if job and job.get('state') != 'pending':
+        return None
+    arm_at = meta.get('auto_merge_armed_at') or 0
+    deferred = _effective_deferred_deploy(meta)
+    requested = bool(deferred.get('requested') and not deferred.get('merged_commit')
+                     and deferred.get('turn_at') == arm_at and not meta.get('deploy_declined'))
+    if requested and deferred.get('source') == 'agent_handoff':
+        return 'handoff_pending'
+    decision = _read_agent_delivery_decision(board, sid, record)
+    if decision['action'] in {'merge', 'deploy'}:
+        return 'handoff_pending'
+    if requested and deferred.get('source') in {'user_prompt', 'guard_blocked', 'manual_merge_deploy'}:
+        if candidate_watch_job:
+            watch_at = schedule_store._watch_armed_at(candidate_watch_job) if candidate_watch_job.get('created_at') is not None else 0
+            if watch_at >= arm_at:
+                return None
+        has_pending = getattr(schedule_store, 'has_pending_watch_callback', None)
+        if callable(has_pending) and has_pending(sid, armed_after=arm_at):
+            return None
+        return 'handoff_pending'
+    return None
+
+
+def worktree_followup_queue_busy(board, sid, *, record=None) -> bool:
+    return worktree_delivery_busy(board, sid, record=record) in {'handoff_pending', 'merge_active', 'callback_pending'}
+
+
+def notify_scheduler_if_delivery_idle(board, sid) -> bool:
+    """Notify only after callers have released delivery metadata/write locks."""
+    busy = worktree_delivery_busy(board, sid)
+    with board.lock:
+        queued = bool(queued_followups_list(board, sid))
+    if queued and busy not in {'handoff_pending', 'merge_active', 'callback_pending'}:
+        from tatai.core.dispatch import dispatch_ready_cli_followups
+
+        threading.Thread(target=dispatch_ready_cli_followups, args=(board,),
+                         name=f'worktree-followup-{sid[:8]}', daemon=True).start()
+    if busy:
+        return False
+    notify = getattr(board, 'notify_scheduler_session_idle', None)
+    if callable(notify):
+        notify(sid)
+    return True
+
+
 def has_active_deploy_callback(board, sid, *, record=None):
     if record is None:
         record = bound_worktree(board, sid, include_inactive=True)
@@ -347,6 +445,7 @@ def finish_post_deploy_report(board, sid, request_id, *, completed, canceled=Fal
         'pending_post_deploy_continuation': None,
         'deploy_handoff': {**handoff, 'continuation_state': next_state},
     }, check=('pending_post_deploy_continuation',))
+    notify_scheduler_if_delivery_idle(board, sid)
 
 
 def deployment_records(board, *, records=None):
@@ -2208,7 +2307,11 @@ def _arm_worktree_auto_merge(store, record, intent, prompt, internal, request_id
     elif preserve_turn_policy and not internal:
         internal = bool(meta.get('auto_merge_internal'))
     auto = meta.get('auto_merge') or {}
-    if internal and meta.get('integration_conflict_job'):
+    latest = store.get_latest_integration_job(current['session_id'])
+    deferred = _effective_deferred_deploy(meta)
+    if internal and (meta.get('integration_conflict_job')
+            or (latest or {}).get('state') in _ACTIVE_INTEGRATION_STATES
+            or deferred.get('requested') and not deferred.get('merged_commit')):
         return current
     if request_id and request_id == meta.get('auto_merge_request_id'):
         return current
@@ -2224,8 +2327,12 @@ def _arm_worktree_auto_merge(store, record, intent, prompt, internal, request_id
         if updates:
             store.update_worktree_meta(current['session_id'], updates)
         return
-    latest = store.get_latest_integration_job(current['session_id'])
-    if latest and latest['state'] in {'queued', 'pending', 'conflict_returning'}:
+    carry_request = None
+    if not internal and latest and latest['state'] in {'queued', 'pending', 'conflict_returning'}:
+        if latest.get('deploy_requested'):
+            request = (latest.get('meta') or {}).get('deploy_request') or deferred
+            if request.get('requested') and not request.get('merged_commit'):
+                carry_request = request
         _transition_integration_job(store, current, latest, 'skipped', blocker='user_skipped',
                                     message='新回合已开始，原工单已跳过', meta={'reason': 'session_not_ready'}, armed=False)
     prev_arm_at = meta.get('auto_merge_armed_at')
@@ -2237,20 +2344,20 @@ def _arm_worktree_auto_merge(store, record, intent, prompt, internal, request_id
     if not latest and not internal and auto.get('state') in {'queued', 'resolving_conflict', 'merging'}:
         updates['auto_merge'] = {'state': 'skipped', 'reason': 'session_not_ready',
                                  'target_branch': auto.get('target_branch'), 'at': now}
-    deferred = _effective_deferred_deploy(meta)
+    deferred = carry_request or _effective_deferred_deploy(meta)
     if not internal and intent.get('requested'):
         updates['deferred_deploy'] = _deploy_intent(
             record, 'user_prompt', turn_at=now, handoff_request_id=request_id, deploy_summary=intent['deploy_summary'],
             continue_after_deploy=bool(intent.get('continue_after_deploy')),
         )
         updates['deferred_deploy_context'] = prompt[:1200]
-    elif (not internal and not continuation and deferred.get('requested') and not deferred.get('merged_commit')
-          and deferred.get('turn_at') == prev_arm_at
-          and (prev_arm_at is not None or deferred.get('source') == 'guard_blocked')):
+    elif (not internal and (not continuation or carry_request) and deferred.get('requested') and not deferred.get('merged_commit')
+          and (carry_request or deferred.get('turn_at') == prev_arm_at
+               and (prev_arm_at is not None or deferred.get('source') == 'guard_blocked'))):
         # The next clean merge can carry an unmerged deployment request.
         # Keep the original handoff identity for completion notifications.
         updates['deferred_deploy'] = {
-            **deferred, 'turn_at': now, 'handoff_turn_at': deferred.get('handoff_turn_at') or prev_arm_at,
+            **deferred, 'turn_at': now, 'handoff_turn_at': deferred.get('handoff_turn_at') or deferred.get('turn_at') or prev_arm_at,
             'handoff_request_id': deferred.get('handoff_request_id') or meta.get('auto_merge_request_id'),
         }
     if continuation:
@@ -2348,6 +2455,12 @@ def _classify_auto_merge_turn(board, sid, *, inputs=None, check_delivery=True):
     try:
         if schedule_store.has_active_watch(sid):
             return 'waiting_input', None
+        if not team:
+            record = bound_worktree(board, sid, include_inactive=True)
+            arm_at = ((record or {}).get('meta') or {}).get('auto_merge_armed_at')
+            has_pending = getattr(schedule_store, 'has_pending_watch_callback', None)
+            if arm_at is not None and callable(has_pending) and has_pending(sid, armed_after=arm_at):
+                return 'waiting_input', None
     except (OSError, sqlite3.Error, schedule_store.ScheduleValidationError):
         _LOG.warning('Unable to verify async watches for Worktree session %s', sid, exc_info=True)
         return 'waiting_input', None
@@ -2802,6 +2915,8 @@ def _finish_deploy_handoff(board, store, record_id, launch_id, *, sid=None, erro
     else:
         return
     board.bump_event_seq()
+    if error and not sid:
+        notify_scheduler_if_delivery_idle(board, _record_sid(record))
 
 
 def _native_codex_questions_pending(board, sid):
@@ -3407,6 +3522,13 @@ def _settle_held_turn(store, record, job, target, decision):
 
 
 def _run_auto_merge(board, sid, record, store, job, lease):
+    try:
+        _run_auto_merge_delivery(board, sid, record, store, job, lease)
+    finally:
+        notify_scheduler_if_delivery_idle(board, sid)
+
+
+def _run_auto_merge_delivery(board, sid, record, store, job, lease):
     record_id = record['session_id']
     arm_at = record['meta'].get('auto_merge_armed_at')
     root, busy_peers = job['repo_root'], []
@@ -3418,8 +3540,14 @@ def _run_auto_merge(board, sid, record, store, job, lease):
             pending_arm = sid in getattr(board, '_deferred_auto_merge_arms', ())
         return not pending_arm and current and current['meta'].get('auto_merge_armed_at') == arm_at
 
+    def turn_phase():
+        # A claimed delivery owns passive queue entries until it releases.
+        # Running human turns, dispatch reservations and approval waits still gate it.
+        task, followup, _, dispatching = _auto_merge_turn_inputs(board, sid)
+        return _classify_auto_merge_turn(board, sid, inputs=(task, followup, False, dispatching))
+
     def ready():
-        return (current_turn() and _classify_auto_merge_turn(board, sid)[0] == 'completed'
+        return (current_turn() and turn_phase()[0] == 'completed'
                 and not _native_codex_questions_pending(board, sid)
                 and store.renew_repo_lease(root, **_merge_lease_keys(lease)))
 
@@ -3470,7 +3598,7 @@ def _run_auto_merge(board, sid, record, store, job, lease):
                     return
                 same_turn = current_turn()
                 if same_turn and result.get('reason') == 'session_not_ready':
-                    phase, cause = _classify_auto_merge_turn(board, sid)
+                    phase, cause = turn_phase()
                     if cause:
                         state, blocker, message = 'blocked', cause, _TURN_BLOCK_MESSAGES[cause]
                     elif phase in {'waiting_input', 'completed'}:
@@ -3588,6 +3716,8 @@ def _save_post_deploy_commit(board, store, job, receipt, *, deployment_blocked=F
             if commits.get(root) is job:
                 commits.pop(root)
     board.bump_event_seq()
+    if record_id and (row := store.get_worktree(record_id)):
+        notify_scheduler_if_delivery_idle(board, _record_sid(row))
 
 
 def _run_post_deploy_commit(board, store, job):
@@ -3744,6 +3874,7 @@ def _settle_started_deployment(board, store, record, *, enabled, jobs, occupied)
     with board.lock:
         if armed.get(record_id) == deploy_sid:
             armed.pop(record_id, None)
+    notify_scheduler_if_delivery_idle(board, _record_sid(updated))
     return True
 
 
@@ -3791,6 +3922,8 @@ def _reconcile_integration_jobs(board, store):
             message='自动合回因服务重启中断，已重新排队' if retry else '自动合回重复中断，请手动处理',
             meta={'restart_recoveries': recoveries + 1}, armed=retry, board=board,
         )
+        if not retry:
+            notify_scheduler_if_delivery_idle(board, _record_sid(row))
         changed = True
     return changed
 
@@ -3957,7 +4090,13 @@ def _observe_integration_turn(board, store, row, default_enabled, sidecar_jobs):
         job_authorized = current_job and (current_job['meta'].get('merge_authorized')
                                           or (current_job['deploy_requested'] and not _declined_deploy_request(job_request))
                                           or current_job['conflict_attempts'])
-        authorized_to_merge = action in {'merge', 'deploy'} or explicit_deferred or job_authorized
+        carried_agent_handoff = bool(
+            deferred.get('requested') and not deferred.get('merged_commit') and deferred.get('turn_at') == arm_at
+            and source == 'agent_handoff' and not current_meta.get('deploy_declined')
+            and _auto_deploy_enabled(board, current, store=store)
+            and (deferred.get('handoff_turn_at') or deferred.get('turn_at')) != arm_at
+        )
+        authorized_to_merge = action in {'merge', 'deploy'} or explicit_deferred or carried_agent_handoff or job_authorized
 
         if decision['warning']:
             _record_delivery_warning(store, current, sid, decision['rejected_reason'], decision['warning'])
@@ -3970,7 +4109,7 @@ def _observe_integration_turn(board, store, row, default_enabled, sidecar_jobs):
         elif action == 'deploy':
             keep_deferred = explicit_deferred or (handoff_turn == arm_at)
         else:
-            keep_deferred = explicit_deferred or job_authorized
+            keep_deferred = explicit_deferred or carried_agent_handoff or job_authorized
         if deferred.get('requested') and not deferred.get('merged_commit') and not keep_deferred:
             current = store.update_worktree_meta(record_id, {'deferred_deploy': {**deferred, 'requested': False}})
         if action == 'merge' and current_job and current_job['deploy_requested']:
@@ -4012,8 +4151,11 @@ def _claim_integration_merges(board, store, main, deploy_records, occupied, jobs
             changed |= bool(_transition_integration_job(
                 store, row, job, 'skipped', message='隔离目录已不可用，本轮合回已跳过', armed=False,
             ))
+            notify_scheduler_if_delivery_idle(board, sid)
             continue
-        if _classify_auto_merge_turn(board, sid)[0] != 'completed':
+        # The queued merge already owns delivery; passive follow-ups wait for release.
+        task, followup, _, dispatching = _auto_merge_turn_inputs(board, sid)
+        if _classify_auto_merge_turn(board, sid, inputs=(task, followup, False, dispatching))[0] != 'completed':
             # Its original session is not ready. Keep the job off the FIFO head.
             changed |= bool(_transition_integration_job(store, row, job, 'pending', armed=True))
             continue
@@ -4126,9 +4268,12 @@ def _dispatch_worktree_auto_merges(board):
                 occupied.add(row['repo_root'])
     _dispatch_main_deploy_commits(board, store, commit_enabled, handoffs, occupied, commit_jobs)
     observed = False
+    observed_sids = set()
     for row in records:
         if row['status'] in worktree.AUTO_MERGE_STATUSES and row['session_id'] not in active_record_ids:
-            observed |= _observe_integration_turn(board, store, row, default_enabled, sidecar_jobs)
+            if _observe_integration_turn(board, store, row, default_enabled, sidecar_jobs):
+                observed = True
+                observed_sids.add(_record_sid(row))
     if observed:
         worktree_integrator.flush_pending_handoff_rejections(board)
         records = [record for record in store.list_worktrees() if record['managed_by_tower']]
@@ -4150,6 +4295,8 @@ def _dispatch_worktree_auto_merges(board):
         if row['meta'].get('orchestration_delivery_blocker'):
             store.update_worktree_meta(row['session_id'], {'orchestration_delivery_blocker': None})
     worktree_integrator.dispatch_deployments(board, records, occupied | set(main))
+    for observed_sid in observed_sids:
+        notify_scheduler_if_delivery_idle(board, observed_sid)
     for sid, row, job, lease in jobs:
         record_id = row['session_id']
         worker = threading.Thread(target=_run_auto_merge, args=(board, sid, row, store, job, lease),
@@ -4161,6 +4308,7 @@ def _dispatch_worktree_auto_merges(board):
             _transition_integration_job(store, row, job, 'blocked', blocker='git_error', armed=False,
                                         message='无法启动自动合回，请手动合回', board=board)
             _release_worktree_dispatch(board, record_id)
+            notify_scheduler_if_delivery_idle(board, sid)
             _LOG.exception('Cannot start Worktree background dispatch')
 
 
@@ -4946,6 +5094,7 @@ def _post_integration_action(board, store, record, operation, payload):
             raise WorktreeRequestError('当前合回工单已变化，请刷新会话状态', 409)
     if operation == 'skip-integration':
         _notify_todo_sink(board, 'notify_user_abandoned', sid, reason='user_abandoned')
+        notify_scheduler_if_delivery_idle(board, sid)
     if prepared:
         _dispatch_conflict_resolution(board, sid, record, store, prepared)
         job = store.get_integration_job(job['job_id'])

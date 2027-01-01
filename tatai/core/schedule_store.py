@@ -57,6 +57,7 @@ _JOB_FIELDS = frozenset({
     'target_config', 'notify_policy', 'max_consecutive_failures', 'created_by_session_id', 'spawn_depth', 'job_kind',
 })
 _DB_INIT_LOCK = threading.Lock()
+_IDLE_DEFER_REASONS = ('session_busy', 'worktree_delivery_busy')
 _PENDING_WATCH_WAKEUP = "status = 'running' AND watch_trigger IS NOT NULL AND request_id IS NULL"
 
 _WATCH_COLUMNS = {
@@ -1492,6 +1493,26 @@ def has_active_watch(session_id, *, created_after=None, armed_after=None, job_id
     ]
 
 
+def has_pending_watch_callback(session_id, *, armed_after=None) -> bool:
+    try:
+        sid = _session_id(session_id, 'session_id')
+        with _connection(query_only=True) as conn:
+            if conn is None:
+                return False
+            rows = conn.execute("""
+                SELECT j.created_at, j.watch_meta_json FROM schedule_jobs j
+                JOIN schedule_callback_outbox o ON o.job_id = j.job_id
+                WHERE j.job_kind = 'async_watch' AND j.created_by_session_id = ?
+                  AND j.status = 'callback_pending' AND o.status IN ('pending', 'delivering')
+            """, (sid,))
+            return any(armed_after is None or _watch_armed_at({
+                'created_at': row['created_at'],
+                'watch_meta': json.loads(row['watch_meta_json']) if row['watch_meta_json'] else None,
+            }) >= armed_after for row in rows)
+    except (OSError, sqlite3.Error, ScheduleValidationError, json.JSONDecodeError):
+        return False
+
+
 def active_watch_session_ids() -> set[str]:
     try:
         with _connection() as conn:
@@ -2272,8 +2293,8 @@ def claim_due_callback_events(now, *, session_id=None):
             sql += ' AND (next_attempt_at IS NULL OR next_attempt_at<=?)'
             args.append(now)
         else:
-            sql += " AND target_session_id=? AND wait_reason='session_busy'"
-            args.append(session_id)
+            sql += " AND target_session_id=? AND wait_reason IN (?, ?)"
+            args.extend((session_id, *_IDLE_DEFER_REASONS))
         sql += " AND EXISTS (SELECT 1 FROM schedule_jobs j WHERE j.job_id=schedule_callback_outbox.job_id AND j.status='callback_pending') ORDER BY created_at"
         ids = [row['event_id'] for row in conn.execute(sql, args)]
         for event_id in ids:
@@ -2369,7 +2390,7 @@ def defer_watch_callback(event_id, *, wait_reason, next_attempt_at, error=None, 
         event = _find_callback(conn, event_id)
         if not event or event['status'] != 'delivering':
             return None
-        increment_attempt = increment_attempt and wait_reason != 'session_busy'
+        increment_attempt = increment_attempt and wait_reason not in _IDLE_DEFER_REASONS
         attempts = event['attempt_count'] + int(increment_attempt)
         exhausted = increment_attempt and attempts >= event['max_attempts']
         _update(conn, 'schedule_callback_outbox', 'event_id', event_id, dict(

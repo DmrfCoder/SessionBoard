@@ -808,10 +808,22 @@ def dispatch_worktree_conflict_followup(board, sid, prompt, request_id):
 
 
 def _dispatch_ready_team_followup(board, sid, task, head, *, send_now=False):
-    """Start a ready team queue head under board.lock, preserving it if admission races."""
+    """Admit outside board.lock; preserve the queue head if team launch races."""
     from tatai.core import team_orchestrator
     from tatai.web.handlers.followups import refresh_followup_watch_context
 
+    from tatai.web.handlers import worktree as worktree_handlers
+
+    queue_busy_fn = getattr(worktree_handlers, 'worktree_followup_queue_busy', None)
+    if not send_now and callable(queue_busy_fn) and queue_busy_fn(board, sid):
+        return
+    with board.lock:
+        pending = queued_followups_list(board, sid)
+        if not pending or pending[0].get('request_id') != head.get('request_id'):
+            return
+        task = dict(board.sessions.get(sid) or {})
+        if not task:
+            return
     if team_orchestrator.is_team_run_active(sid):
         return
     state = (teams.get_team_session(sid) or {}).get('state') or {}
@@ -825,7 +837,8 @@ def _dispatch_ready_team_followup(board, sid, task, head, *, send_now=False):
     req_id = head['request_id']
     receipt = followup_outbox.request_status(sid, req_id)
     if receipt and (receipt['landed'] or receipt['status'] != 'queued'):
-        pop_next_cli_followup(board, sid)
+        with board.lock:
+            pop_next_cli_followup(board, sid, request_id=req_id)
         _bump_board_events(board)
         return
     try:
@@ -850,15 +863,27 @@ def _dispatch_ready_team_followup(board, sid, task, head, *, send_now=False):
         followup_outbox.sync_from_followup(sid, req_id, status='failed', error=str(exc)[:500])
     else:
         followup_outbox.sync_from_followup(sid, req_id, status='running')
-    pop_next_cli_followup(board, sid)
+    with board.lock:
+        pop_next_cli_followup(board, sid, request_id=req_id)
     _bump_board_events(board)
+    return True
 
 
 def dispatch_ready_cli_followups(board, *, team_session_id=None, send_now=None):
     """Start ready queue heads. A send_now pair identifies a manually selected session and request."""
     from tatai.web.handlers.followups import refresh_followup_watch_context
 
+    from tatai.web.handlers import worktree as worktree_handlers
+
     ready = []
+    team_ready = []
+    # Snapshot candidates first; delivery admission may acquire SQLite/metadata locks.
+    with board.lock:
+        target_sid = send_now[0] if send_now else team_session_id
+        session_ids = [target_sid] if target_sid else list(pending_cli_followups(board))
+    queue_busy_fn = getattr(worktree_handlers, 'worktree_followup_queue_busy', None)
+    if not send_now and callable(queue_busy_fn):
+        session_ids = [sid for sid in session_ids if not queue_busy_fn(board, sid)]
     with board.lock:
         dispatching = getattr(board, '_dispatching_cli_followups', None)
         if dispatching is None:
@@ -866,8 +891,6 @@ def dispatch_ready_cli_followups(board, *, team_session_id=None, send_now=None):
         queued = pending_cli_followups(board)
         pruned = False
         mid_turn_requests = getattr(board, '_mid_turn_followups', {})
-        target_sid = send_now[0] if send_now else team_session_id
-        session_ids = [target_sid] if target_sid else list(queued)
         for sid in session_ids:
             if sid not in queued or sid in dispatching or sid in mid_turn_requests:
                 continue
@@ -884,7 +907,8 @@ def dispatch_ready_cli_followups(board, *, team_session_id=None, send_now=None):
                 if send_now and head.get('request_id') != send_now[1]:
                     continue
                 if head.get('team_turn') or head.get('provider') == 'team' or teams.is_team_session(sid):
-                    _dispatch_ready_team_followup(board, sid, task, head, send_now=bool(send_now))
+                    dispatching.add(sid)
+                    team_ready.append((sid, dict(task), dict(head)))
                     continue
             if team_session_id is not None:
                 continue
@@ -903,6 +927,21 @@ def dispatch_ready_cli_followups(board, *, team_session_id=None, send_now=None):
                     ready.append((sid, spec))
         if pruned:
             persist_queued_cli_followups(board)
+    for sid, task, head in team_ready:
+        launched = False
+        try:
+            launched = _dispatch_ready_team_followup(board, sid, task, head, send_now=bool(send_now))
+        finally:
+            with board.lock:
+                dispatching.discard(sid)
+        # A fast team can settle before the reservation is released. Its own queue
+        # drain then saw dispatching; retry once after release, never after busy admission.
+        if launched:
+            from tatai.core import team_orchestrator
+            with board.lock:
+                has_next = bool(queued_followups_list(board, sid))
+            if has_next and not team_orchestrator.is_team_run_active(sid):
+                dispatch_ready_cli_followups(board, team_session_id=sid)
     for sid, spec in ready:
         try:
             spec = refresh_followup_watch_context(board, sid, spec)
