@@ -126,7 +126,10 @@ def invoke_control(step_token, name, arguments, *, data_dir=None):
                 elif intent.kind.value == 'publish_spec':
                     run = store.get_run(context['run_id'])
                     if run: context_store.sync_spec_to_blackboard(store, run.root_session_id, arguments, updated_by=context['role_id'])
-                return {'ok': True, 'run_id': context['run_id'], 'intent_id': intent.intent_id,
+                run = store.get_run(context['run_id'])
+                states = ({'dispatch_state': 'queued_not_started', 'ready_node_ids': [n.node_id for n in outcome.ready_nodes]} if intent.kind.value == 'dispatch' else
+                    {'wait_state': 'awaiting_human' if outcome.status == RunStatus.AWAITING_HUMAN else 'deferred_for_dispatch' if (run.meta.get('pending_async_wait') or {}).get('deferred') else 'awaiting_async'} if intent.kind.value == 'wait_or_confirm' else {})
+                return {'ok': True, 'run_id': context['run_id'], 'intent_id': intent.intent_id, 'run_status': outcome.status.value, **states,
                         'accepted_node_ids': [n['node_id'] for n in intent.payload.get('nodes', [])],
                         'delivery_state': outcome.delivery_state.value}
         except (ValueError, KeyError, TypeError) as exc:
@@ -234,6 +237,7 @@ def controlled_step(function):
                     meta = result.get('reply_meta') or {}
                     raw_st = meta.get('step_status') or ('failed' if meta.get('worker_error') or not result.get('clean_reply') else 'ok')
                     status = {'failed': NodeStatus.FAILED, 'blocked': NodeStatus.FAILED, 'waiting': NodeStatus.RUNNING}.get(raw_st, NodeStatus.COMPLETED)
+                    if coordinator and raw_st == 'waiting': status = NodeStatus.COMPLETED
                     if node.receipt is not None and (node.receipt.verdict or node.receipt.outputs):
                         store.update_node(node_id, status=status, **telemetry)
                     else:
@@ -278,7 +282,7 @@ def project_control_intents(intents, cfg):
     out = dict(delegations=[], dag_nodes=[], has_dependencies=False, delegation_diagnostics=[],
                cancel_tasks=[], spec_text='', design_confirm_requested=False, design_confirm_summary='',
                step_status=None, step_progress='', verdict=None, verdict_reason='', async_handoff=None, probe_directive=None)
-    canceled = set()
+    canceled, wait_payloads = set(), []
     for intent in intents:
         kind, payload = intent.kind.value, intent.payload
         if kind == 'dispatch':
@@ -340,18 +344,11 @@ def project_control_intents(intents, cfg):
                 out['cancel_tasks'] = [store.get_node(n).role_id for n in payload['node_ids']
                                        if store.get_node(n)]
         elif kind == 'wait_or_confirm':
-            out.update(step_status='waiting', step_progress=payload['summary'])
-            if payload['kind'] == 'design_confirm':
-                out.update(design_confirm_requested=True, design_confirm_summary=payload['summary'])
-            elif payload['kind'] == 'probe':
-                out['probe_directive'] = dict(command=payload['probe_command'], expect=payload.get('expect') or 'exit0',
-                    interval=int(payload.get('interval') or 30), timeout=int(payload.get('timeout') or 180),
-                    cmd_timeout=int(payload.get('cmd_timeout') or 20),
-                    label=str(payload.get('label') or payload.get('summary') or '探针等待'),
-                    baseline=str(payload.get('baseline') or ''))
-            elif payload.get('watch_id'):
-                out['async_handoff'] = {'watch_id': payload['watch_id'], 'summary': payload['summary']}
-    return delegation_runtime.prune_canceled_projection(out, canceled)
+            wait_payloads.append(payload)
+    out = delegation_runtime.prune_canceled_projection(out, canceled)
+    out.update(state_machine.resolve_wait_projection(wait_payloads, has_ready_delegations=bool(out['delegations'])))
+    if out['design_confirm_requested']: out['delegations'] = []
+    return out
 def finalize_turn_run(root_sid, req_id, *, outcome, error='', data_dir=None):
     """Settle a managed turn using its authoritative outer lifecycle result."""
     if not _db_path(data_dir).exists(): return None
@@ -359,6 +356,7 @@ def finalize_turn_run(root_sid, req_id, *, outcome, error='', data_dir=None):
         run_id = f"{root_sid}:{req_id or 'current'}"; run = store.get_run(run_id)
         if not run: return None
         meta = dict(run.meta, turn_settled=True, turn_outcome=outcome)
+        if outcome in ('completed', 'failed', 'stopped'): meta.pop('pending_async_wait', None)
         if error: meta['turn_error'] = str(error)[:500]
         run = store.update_run(run_id, meta=meta)
         if outcome in ('completed', 'failed', 'stopped'):

@@ -15482,7 +15482,8 @@ def _run_dynamic_flow(
                                            allow_mermaid=allow_mermaid)
                     return 'awaiting_async'
             structured_wait = next((i for i in res.get('control_intents') or []
-                                    if i['kind'] == 'wait_or_confirm'), None)
+                                    if i['kind'] == 'wait_or_confirm'
+                                    and (i.get('payload') or {}).get('kind') == 'design_confirm'), None)
             is_frontline_escalatable = bool(
                 effective_allow_escalation and entry_id != coord_id and current_role['id'] == entry_id
                 and not initial_state.get('turn_read_only')

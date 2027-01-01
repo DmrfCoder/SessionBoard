@@ -1047,6 +1047,59 @@ class ControlledScopeE2ETests(RuntimeSandbox, unittest.TestCase):
 class StageTwoRuntimeE2ETests(RuntimeSandbox, unittest.TestCase):
     flat_runtime_config = MilestoneEngineE2ETests.flat_runtime_config
 
+    def test_real_dispatch_and_machine_wait_execute_in_either_order(self):
+        for kind in ('async_watch', 'probe'):
+            for wait_first in (False, True):
+                self.install_config(dict(self.flat_runtime_config(), orchestration_control_enabled=True,
+                                         auto_steward_handoff=False))
+                issued = False
+                def invoke(name, payload):
+                    env = engine.runtime_bridge.current_control_env()
+                    response = engine.runtime_bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], name, payload)
+                    self.assertTrue(response['ok'], response)
+                    return response
+                def worker(role, prompt, instruction):
+                    nonlocal issued
+                    if role['id'] == 'lead':
+                        if issued: return '已核对真实回执。<tower-no-proposal/>', None
+                        issued = True
+                        calls = [('tower_dispatch_tasks', dict(tasks=[
+                            dict(id='first', target_role='sensor', task_kind='ops', side_effect_class='read_only_idempotent', brief='读取第一项'),
+                            dict(id='second', target_role='sensor', task_kind='ops', side_effect_class='read_only_idempotent', brief='读取第二项', depends_on=['first'])])),
+                            ('tower_wait_or_confirm', dict(kind=kind, summary='wait', **({'watch_id': 'job'} if kind == 'async_watch'
+                                else {'probe_command': 'test -f ready'})))]
+                        if wait_first: calls.reverse()
+                        for name, payload in calls:
+                            response = invoke(name, payload)
+                            if name == 'tower_dispatch_tasks':
+                                self.assertEqual(response['dispatch_state'], 'queued_not_started')
+                                self.assertEqual(len(response['ready_node_ids']), 1)
+                        return '已受理，继续执行', None
+                    invoke('tower_submit_result', dict(status='ok', summary='读取完成'))
+                    return '读取完成', None
+                calls = Mock(side_effect=worker)
+                self.run_inline(calls, prompt='只读核查两项并回传', request_id=f'wait-exchange-{kind}-{wait_first}')
+                ids = [c.args[0]['id'] for c in calls.call_args_list]
+                self.assertEqual(ids.count('sensor'), 2, ids)
+                self.assertEqual(ids[-1], 'lead')
+                self.assertEqual((teams.get_team_session(self.sid)['state']).get('checkpoint'), None)
+
+    def test_machine_wait_then_design_confirm_reaches_human_checkpoint(self):
+        self.install_config(dict(self.flat_runtime_config(), orchestration_control_enabled=True,
+                                 auto_steward_handoff=False))
+        def worker(role, prompt, instruction):
+            env = engine.runtime_bridge.current_control_env()
+            for payload in (dict(kind='async_watch', watch_id='job', summary='machine'),
+                            dict(kind='design_confirm', summary='human decision')):
+                response = engine.runtime_bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_wait_or_confirm', payload)
+                self.assertTrue(response['ok'], response)
+            return '需要人工决策', None
+        calls = Mock(side_effect=worker)
+        self.run_inline(calls, prompt='讨论待确认选择', request_id='machine-then-human')
+        cp = teams.get_team_session(self.sid)['state'].get('checkpoint') or {}
+        self.assertEqual(cp.get('kind'), 'design_confirm', cp)
+        self.assertEqual(cp.get('summary'), 'human decision')
+
     def test_structured_failures_and_blockers_have_distinct_repair_semantics(self):
         for verification in (dict(exit_code=1), dict(failed_count=1)):
             self.assertEqual(engine._objective_verification_outcome(dict(verification=verification)), 'failed')
