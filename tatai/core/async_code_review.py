@@ -103,6 +103,47 @@ def _run_git(cwd: str, args: list[str]) -> subprocess.CompletedProcess[str] | No
         return None
 
 
+def alert_unresolved_files(alert: dict[str, Any], *, cwd: str | None = None) -> set[str]:
+    """Return outstanding high-risk finding paths, with legacy scope fallback."""
+    files = [f.get('file') for f in alert.get('findings') or ()
+             if isinstance(f, dict) and f.get('severity') in ('P0', 'P1')
+             and not f.get('resolved') and str(f.get('file') or '').strip()]
+    normalized = teams.canonicalize_workspace_paths(files, cwd=cwd)
+    if not normalized:
+        normalized = teams.canonicalize_workspace_paths(alert.get('checked_files') or (), cwd=cwd)
+    return set(normalized)
+
+
+def active_unmerged_workspace_files(cwd: str, *, base_ref: str | None = None,
+                                    include_unmerged_commits: bool = True) -> set[str] | None:
+    """Read dirty and unmerged paths; unknown ancestry must remain fail-closed."""
+    if not cwd or not os.path.isdir(cwd):
+        return None
+    inside = _run_git(cwd, ['rev-parse', '--is-inside-work-tree'])
+    if inside is None or inside.returncode or inside.stdout.strip() != 'true':
+        return None
+    files = []
+    commands = [['diff', '--name-only', '-z', 'HEAD'],
+                ['diff', '--name-only', '-z', '--cached'],
+                ['ls-files', '-z', '--others', '--exclude-standard']]
+    if include_unmerged_commits:
+        if not base_ref:
+            upstream = _run_git(cwd, ['rev-parse', '--verify', '@{u}'])
+            if upstream is None or upstream.returncode or not upstream.stdout.strip():
+                return None
+            base_ref = upstream.stdout.strip()
+        base = _run_git(cwd, ['merge-base', 'HEAD', base_ref])
+        if base is None or base.returncode or not base.stdout.strip():
+            return None
+        commands.append(['diff', '--name-only', '-z', base.stdout.strip() + '...HEAD'])
+    for command in commands:
+        result = _run_git(cwd, command)
+        if result is None or result.returncode:
+            return None
+        files.extend(path for path in result.stdout.split('\0') if path)
+    return set(teams.canonicalize_workspace_paths(files, cwd=cwd))
+
+
 def _clip_text(text: Any, limit: int) -> str:
     raw = str(text or '').strip()
     if len(raw) <= limit:
@@ -256,7 +297,7 @@ def _redact_error(err: Any) -> str:
 def _is_personal_host_candidate(candidate: dict[str, Any]) -> bool:
     host = candidate.get('host')
     return host in ('claude', 'antigravity') or (
-        host == 'codex' and candidate.get('model_provider') != app_server_bridge.AIDEN_GW_PROVIDER
+        host == 'codex' and not final_gate._is_aiden_channel_target(candidate)
     )
 
 
@@ -365,6 +406,9 @@ def select_reviewer_target(
             'reviewer_family': 'gemini',
         })
 
+    candidates = [candidate for candidate in candidates
+                  if not (_is_personal_host_candidate(candidate)
+                          and team_policy.host_auth_unavailable(candidate.get('host')))]
     if not candidates:
         return None
 
@@ -755,6 +799,8 @@ def schedule_async_code_review(
                         exc, getattr(exc, 'stderr_tail', ''), getattr(exc, 'stdout_tail', ''),
                     ) if value)
                     if not company_only and _is_personal_host_candidate(candidate):
+                        if team_policy.is_host_auth_unavailable_error(detail):
+                            team_policy.mark_host_auth_unavailable(candidate.get('host'), detail)
                         from tatai.core.team_orchestrator import is_quota_exhausted_error, mark_host_quota_exhausted
                         if is_quota_exhausted_error(detail):
                             mark_host_quota_exhausted(candidate.get('host'), detail)
@@ -841,6 +887,7 @@ def schedule_async_code_review(
                     **_observations(used_target, fallback_used),
                     'kind': 'async_review_alert',
                     'alert_id': job_id,
+                    'head_sha': str((snapshot or {}).get('head_sha') or '').strip(),
                     'status': 'open',
                     'severity': max_sev,
                     'reviewer_model': used_target.get('model'),

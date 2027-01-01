@@ -201,6 +201,8 @@ def advance_run(store, run_id, *, review_tier=ReviewPolicyTier.FAST_PATH_EXEMPT)
         if any(n.status == NodeStatus.PAUSED_NEEDS_HUMAN for n in nodes):
             store.update_run(run_id, status=RunStatus.PAUSED,
                              delivery_state=DeliveryState.PAUSED_NEEDS_HUMAN)
+        elif bool(run.meta.get("turn_lifecycle_managed")) and not bool(run.meta.get("turn_settled")):
+            store.update_run(run_id, status=RunStatus.RUNNING, delivery_state=DeliveryState.IN_PROGRESS)
         elif _unresolved_failures(nodes):
             store.update_run(run_id, status=RunStatus.FAILED, delivery_state=DeliveryState.IN_PROGRESS)
         elif nodes and all(n.status in _TERMINAL for n in nodes):

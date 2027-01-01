@@ -4,6 +4,8 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+import threading
+import time
 from typing import Any, Callable
 
 import app_server_bridge
@@ -65,6 +67,53 @@ _CODEX_FAMILY_MODEL_PREFIXES = ('gpt-', 'team-gpt-', 'aiu-gpt-', 'codex-', 'o1',
 _CLAUDE_FAMILY_MODEL_PREFIXES = ('opus', 'sonnet', 'haiku')
 _NON_CODE_ACTION_MODES = frozenset({'review', 'research', 'ops', 'plan'})
 _DEFAULT_REVIEWER_IDS = ('2-2', 'code-reviewer', 'reviewer', '3-1')
+
+
+_HOST_AUTH_LOCK = threading.Lock()
+_HOST_AUTH_UNAVAILABLE: dict[str, float] = {}
+_HOST_AUTH_ERROR = re.compile(
+    r'(?<![a-z0-9_])(?:not logged in|please run /login|authentication_error|'
+    r'not authenticated|login required|invalid api key)(?![a-z0-9_])', re.I,
+)
+
+
+def is_host_auth_unavailable_error(detail: Any) -> bool:
+    """Recognize explicit authentication failures, not transient transport errors."""
+    return bool(_HOST_AUTH_ERROR.search(str(detail or '')))
+
+
+def mark_host_auth_unavailable(host: str, detail: str = '', *,
+                               cooldown_seconds: float = 1800.0,
+                               now: float | None = None) -> float:
+    """Record a bounded host cooldown; never retain credentials or error text."""
+    key = str(host or '').strip().lower()
+    current = time.monotonic() if now is None else now
+    deadline = current + max(0.0, min(float(cooldown_seconds), 1800.0))
+    if key:
+        with _HOST_AUTH_LOCK:
+            _HOST_AUTH_UNAVAILABLE[key] = deadline
+    return deadline
+
+
+def host_auth_unavailable(host: str, *, now: float | None = None) -> bool:
+    key = str(host or '').strip().lower()
+    current = time.monotonic() if now is None else now
+    with _HOST_AUTH_LOCK:
+        deadline = _HOST_AUTH_UNAVAILABLE.get(key)
+        if deadline is None:
+            return False
+        if current >= deadline:
+            _HOST_AUTH_UNAVAILABLE.pop(key, None)
+            return False
+        return True
+
+
+def clear_host_auth_unavailable(host: str | None = None) -> None:
+    with _HOST_AUTH_LOCK:
+        if host is None:
+            _HOST_AUTH_UNAVAILABLE.clear()
+        else:
+            _HOST_AUTH_UNAVAILABLE.pop(str(host).strip().lower(), None)
 
 
 def model_family(model: Any, host: Any = '', *, codex_profile: str = '', model_provider: str = '') -> str:

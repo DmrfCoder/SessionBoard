@@ -7,7 +7,7 @@ from pathlib import Path
 from tatai import paths
 from . import context_store, control_mcp, cow_worktree, dag_executor, delegation_runtime, desktop_auth, policy, state_machine
 from .contracts import (ControlIntent, DeliveryState, NodeStatus, RecoveryAction,
-                        RunRecord, RunStatus, SideEffectClass, StepReceipt, TaskNode)
+                        RunRecord, RunStatus, SideEffectClass, StepReceipt, TaskNode, ReviewPolicyTier)
 from .store import OrchestrationStore
 _local = threading.local()
 _lock = threading.RLock()
@@ -136,8 +136,7 @@ def record_handoff_pack(root_sid, *, data_dir=None, **kwargs):
         return context_store.write_handoff_pack(store, root_sid, artifacts_root=Path(data_dir or paths.DATA_DIR) / 'orchestration_artifacts', **kwargs)
 def clear_blackboard_contract(root_sid, *, data_dir=None):
     if not _db_path(data_dir).exists(): return None
-    with _lock, closing(_store(data_dir)) as store:
-        return context_store.clear_blackboard_contract(store, root_sid)
+    with _lock, closing(_store(data_dir)) as store: return context_store.clear_blackboard_contract(store, root_sid)
 def get_blackboard_context(root_sid, *, data_dir=None, min_spec_updated_at=0.0):
     if not _db_path(data_dir).exists(): return {'version': 0, 'text': '', 'blackboard': None, 'published_spec': None}
     with closing(_store(data_dir)) as store:
@@ -184,7 +183,6 @@ def controlled_step(function):
         bound = inspect.signature(function).bind(*args, **kwargs).arguments
         from tatai.core import teams
         board, sid, cfg, role = (bound[k] for k in ('board', 'root_sid', 'team_cfg', 'role'))
-        # Legacy mock executors retain their original protocol unless explicitly enabled.
         enabled = not callable(bound.get('worker_executor')) or cfg.get('orchestration_control_enabled')
         if not enabled:
             return function(*args, **kwargs)
@@ -215,6 +213,9 @@ def controlled_step(function):
                 cancel_stale_fn=lambda st, root, run: _cancel_stale_runs(st, root, run, 'superseded'),
                 started_at=started_at, model=str(role.get('model') or ''),
                 host=str(role.get('host') or ''), handoff_id=str(role.get('_orch_handoff_id') or ''))
+            run = store.get_run(run_id)
+            if 'turn_lifecycle_managed' not in run.meta:
+                store.update_run(run_id, meta=dict(run.meta, turn_lifecycle_managed=True, turn_settled=False))
         previous = dict(_local.__dict__)
         _local.__dict__.clear()
         conv_ids = _step_conversation_ids(board, sid, role, bound, team_info, is_coordinator=coordinator)
@@ -351,6 +352,27 @@ def project_control_intents(intents, cfg):
             elif payload.get('watch_id'):
                 out['async_handoff'] = {'watch_id': payload['watch_id'], 'summary': payload['summary']}
     return delegation_runtime.prune_canceled_projection(out, canceled)
+def finalize_turn_run(root_sid, req_id, *, outcome, error='', data_dir=None):
+    """Settle a managed turn using its authoritative outer lifecycle result."""
+    if not _db_path(data_dir).exists(): return None
+    with _lock, closing(_store(data_dir)) as store, store.transaction():
+        run_id = f"{root_sid}:{req_id or 'current'}"; run = store.get_run(run_id)
+        if not run: return None
+        meta = dict(run.meta, turn_settled=True, turn_outcome=outcome)
+        if error: meta['turn_error'] = str(error)[:500]
+        run = store.update_run(run_id, meta=meta)
+        if outcome in ('completed', 'failed', 'stopped'):
+            for node in store.list_nodes(run_id):
+                if node.status in (NodeStatus.RUNNING, NodeStatus.PENDING, NodeStatus.INTEGRATING): store.update_node(node.node_id, status=NodeStatus.FAILED if outcome == 'failed' else NodeStatus.CANCELED)
+        if outcome == 'completed':
+            if run.delivery_state == DeliveryState.PREVIEW_PENDING_REVIEW: store.update_run(run_id, status=RunStatus.COMPLETED)
+            elif run.delivery_state not in (DeliveryState.BLOCKED_BY_REVIEW, DeliveryState.PREVIEW_PENDING_REVIEW, DeliveryState.PAUSED_NEEDS_HUMAN):
+                state_machine._finish(store, run_id, run, store.list_nodes(run_id), ReviewPolicyTier.FAST_PATH_EXEMPT)
+        else:
+            status = {'awaiting_async': RunStatus.AWAITING_ASYNC, 'paused_checkpoint': RunStatus.PAUSED,
+                      'stopped': RunStatus.CANCELED, 'failed': RunStatus.FAILED}.get(outcome)
+            if status: store.update_run(run_id, status=status, delivery_state=run.delivery_state if run.delivery_state in (DeliveryState.PAUSED_NEEDS_HUMAN, DeliveryState.BLOCKED_BY_REVIEW) else DeliveryState.IN_PROGRESS)
+        return store.get_run(run_id)
 def completed_node_ids(run_id, *, data_dir=None):
     return OrchestrationStore.completed_node_ids_readonly(_db_path(data_dir), run_id)
 def settle_parent_chunk_node(run_id, parent_node_id, *, status, summary='', verdict='', error='', data_dir=None):
@@ -397,14 +419,13 @@ def execute_structured_dag(run_id, nodes_spec, executor_fn, *, workspace_cwd='',
             target_node_ids=[spec.node_id if isinstance(spec, TaskNode) else spec['node_id'] for spec in nodes_spec])
         return {'ok': not res.failed_node_ids and (res.integration is None or res.integration.ok), 'run_id': run_id,
                 'completed_node_ids': list(res.completed_node_ids), 'failed_node_ids': list(res.failed_node_ids),
-                'canceled_node_ids': list(res.canceled_node_ids), 'results': dict(res.results), 'integration': res.integration}
+                'canceled_node_ids': list(res.canceled_node_ids), 'results': dict(res.results), 'integration': res.integration, 'slice_changed_files': dict(res.slice_changed_files)}
 def prepare_parallel_write_slices(cwd, batch, *, root_session_id='', slices_root=None):
     plan = cow_worktree.plan_write_execution(cwd, len(batch))
     plan.update(slices=[], baseline=None, cwds=[cwd] * len(batch))
     if plan['mode'] != 'cow_isolated_slices':
         return plan
-    root = slices_root or tempfile.mkdtemp(prefix='tower-parallel-')
-    plan.update(slices_root=root, owned_root=slices_root is None)
+    root = slices_root or tempfile.mkdtemp(prefix='tower-parallel-'); plan.update(slices_root=root, owned_root=slices_root is None)
     try:
         baseline = cow_worktree.capture_anonymous_baseline(cwd)
         plan['baseline'] = baseline
@@ -532,8 +553,7 @@ def settle_review_schedule(root_sid, result):
     from tatai.core import teams
     run_id = result.get('orchestration_run_id')
     if not run_id: return
-    with closing(_store()) as store:
-        run = store.get_run(run_id)
+    with closing(_store()) as store: run = store.get_run(run_id)
     if not run: return
     review = (teams.get_team_session(root_sid) or {}).get('state', {}).get('async_review_state') or {}
     if not review or (review.get('turn_seq') and review['turn_seq'] != run.meta.get('turn_seq')):

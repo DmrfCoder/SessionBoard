@@ -5,6 +5,7 @@ import posixpath
 import tempfile
 import uuid
 from .contracts import TaskNode
+from .verify_match import equivalent_test_command
 from .context_store import extract_blackboard_contract
 from tatai.core import turn_triggers, worktree_guard
 
@@ -191,16 +192,35 @@ def _normalize_contract(payload, *, workspace_roots=()):
     contract = dict(file_boundaries=[], verify_commands=[])
     if not isinstance(payload, dict):
         return contract
-    for key in contract:
-        values = payload.get(key)
-        if not isinstance(values, (list, tuple)):
+    pending = [payload]
+    fields = {'file_boundaries': ('file_boundaries', 'files', 'scope', 'scope_paths'),
+              'verify_commands': ('verify_commands', 'verify_cmd')}
+    while pending:
+        item = pending.pop(0)
+        if not isinstance(item, dict):
             continue
-        for value in values:
-            if not isinstance(value, str):
-                continue
-            cleaned = _path(value, workspace_roots=workspace_roots) if key == 'file_boundaries' else value.strip().strip('`').strip()
-            if cleaned and cleaned not in contract[key]:
-                contract[key].append(cleaned)
+        for key, aliases in fields.items():
+            for alias in aliases:
+                values = item.get(alias)
+                if isinstance(values, str):
+                    values = values.split(',' if key == 'file_boundaries' else ';;')
+                if not isinstance(values, (list, tuple)):
+                    continue
+                for value in values:
+                    if not isinstance(value, str):
+                        continue
+                    cleaned = (_path(value, workspace_roots=workspace_roots) if key == 'file_boundaries'
+                               else value.strip().strip('`').strip())
+                    if cleaned and cleaned not in contract[key]:
+                        contract[key].append(cleaned)
+        for name in ('slices', 'milestones'):
+            children = item.get(name)
+            if isinstance(children, dict):
+                pending.append(children)
+                children = list(children.values())
+            if isinstance(children, list):
+                for child in children:
+                    pending.extend(child if isinstance(child, list) else [child])
     return contract
 
 
@@ -574,7 +594,9 @@ def match_verified_commands(commands, verifications):
         if isinstance(command, str):
             verified.update(_command_parts(command.strip()))
     return [command for command in commands if isinstance(command, str)
-            and (parts := _command_parts(command.strip())) and all(p in verified for p in parts)]
+            and (parts := _command_parts(command.strip()))
+            and all(any(p == actual or equivalent_test_command(p, actual) for actual in verified)
+                    for p in parts)]
 
 
 def _first_int(mapping, *keys, default=0):

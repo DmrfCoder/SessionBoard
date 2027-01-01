@@ -13,7 +13,7 @@ from contextlib import closing
 import concurrent.futures
 from collections import deque
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import asdict, is_dataclass, dataclass, field
 from datetime import datetime, timezone
 from http.server import HTTPServer
 import hashlib
@@ -4820,6 +4820,8 @@ def _launch_or_resume_antigravity_worker(
     intent = _team_dispatch_spec(root_sid, role, clean_prompt, image_paths, dispatch_intent)
     intent['request_id'] = req_id
     record = bound_worktree(board, root_sid) if use_app else None
+    if record and role.get('_orch_cwd') and os.path.realpath(cwd) != os.path.realpath(record['worktree_path']):
+        record = dict(record, worktree_path=cwd)
     worker_sid = (existing_worker or {}).get('worker_session_id')
     team_role_spec = {
         'id': role['id'],
@@ -7601,6 +7603,19 @@ def _build_readonly_codex_failover_role(role, *, reason):
     )
 
 
+def _cow_slice_prompt(text, parent_cwd, cwd, *, main_root=None, declare=True):
+    """Bind explicit workspace references to the actual isolated execution directory."""
+    if not parent_cwd or not cwd or os.path.realpath(parent_cwd) == os.path.realpath(cwd):
+        return text
+    if not main_root or os.path.realpath(parent_cwd) != os.path.realpath(main_root):
+        for ref in sorted({parent_cwd, os.path.realpath(parent_cwd)}, key=len, reverse=True):
+            text = (text or '').replace(ref, cwd)
+    if declare:
+        text = (text or '') + (f'\n\n独立 CoW 切片工作区：{cwd}。所有读写与测试必须在此目录完成；'
+                              f'严禁读写共享父工作区：{parent_cwd}。')
+    return text
+
+
 def _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, **options):
     """Run one role step, retrying eligible Antigravity failures once on Codex CLI."""
     _check_step_cancellation(options.get('stop_event'), options.get('cancel_event'))
@@ -8240,7 +8255,7 @@ def _execute_role_attempt(
     phase_label = phase_label or role.get('phase_label', '')
     with board.lock:
         root_task = dict(board.sessions.get(root_sid) or {})
-    cwd = role.get('_orch_cwd') or root_task.get('cwd') or ''
+    cwd = root_task.get('cwd') or ''
     root_provider = root_task.get('provider') or 'codex'
     worker_binding_role_id = worker_binding_role_id or role.get('worker_binding_role_id')
     if (
@@ -8309,8 +8324,12 @@ def _execute_role_attempt(
                 raise RuntimeError('此会话的隔离 Worktree 目录已清理且重建失败，已阻止回退至主仓执行')
             else:
                 checkout = None
+    parent_cwd = cwd
     if role.get('_orch_cwd'):
         cwd = role['_orch_cwd']
+    prompt_checkout = dict(checkout, worktree_path=cwd) if checkout and role.get('_orch_cwd') else checkout
+    main_root = os.path.realpath(checkout['repo_root']) if checkout else None
+    instruction_text = _cow_slice_prompt(instruction_text, parent_cwd, cwd, main_root=main_root, declare=False)
     excluded_worktrees = ()
     if checkout and checkout['managed_by_tower']:
         main_root = os.path.realpath(checkout['repo_root'])
@@ -8664,6 +8683,7 @@ def _execute_role_attempt(
     if is_coordinator and not turn_spec:
         turn_spec = teams.latest_turn_spec(
             root_sid, after_seq=cursor_seq, strict_after=True, exclude_role_id=role['id'])
+    turn_spec = _cow_slice_prompt(turn_spec, parent_cwd, cwd, main_root=main_root, declare=False)
     review_prompt_kw = {}
     if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'review_round'):
         review_prompt_kw['review_round'] = review_round
@@ -8756,6 +8776,7 @@ def _execute_role_attempt(
         )
 
     full_prompt, _ = rebuild_worker_prompt(cursor_seq)
+    full_prompt = _cow_slice_prompt(full_prompt, parent_cwd, cwd, main_root=main_root)
     if lifecycle is not None:
         with (state_lock or threading.RLock()):
             lifecycle_map = dict(((teams.get_team_session(root_sid) or {}).get('state') or {}).get('orchestration_lifecycle') or {})
@@ -8772,7 +8793,7 @@ def _execute_role_attempt(
     )
     if not teams.is_operator_role(role):
         full_prompt = worktree_deploy_prompt(
-            full_prompt, checkout, board=board, allow_auto_merge=allow_auto_deploy, allow_auto_deploy=allow_auto_deploy,
+            full_prompt, prompt_checkout, board=board, allow_auto_merge=allow_auto_deploy, allow_auto_deploy=allow_auto_deploy,
         )
     if rotation_reason == 'compliance_policy_reset' or compliance_excluded_refs:
         # Shared ledger/delta context must not reintroduce the retired thread's references.
@@ -8802,6 +8823,7 @@ def _execute_role_attempt(
         )
         local_scopes = _local_scope_paths(cwd, norm_scope_paths)
         before_files = _snapshot_workspace_files(cwd, scope_paths=local_scopes)
+        before_disk_files = _snapshot_non_git_workspace(cwd) if norm_scope_paths else None
         external_scopes = [
             scope for scope in norm_scope_paths
             if not any(
@@ -9204,11 +9226,12 @@ def _execute_role_attempt(
                     cursor_seq = 0
                     pre_usage_sig = pre_transcript_msgs = None
                     worker_session_start_seq = int(teams.ledger_stamp(root_sid).split(':')[1])
-                    turn_spec = teams.latest_turn_spec(root_sid, after_seq=effective_turn_start_seq) or turn_spec
+                    turn_spec = _cow_slice_prompt(teams.latest_turn_spec(root_sid, after_seq=effective_turn_start_seq) or turn_spec, parent_cwd, cwd, main_root=main_root, declare=False)
                     full_prompt, _ = rebuild_worker_prompt(0)
+                    full_prompt = _cow_slice_prompt(full_prompt, parent_cwd, cwd, main_root=main_root)
                     if not teams.is_operator_role(role):
                         full_prompt = worktree_deploy_prompt(
-                            full_prompt, checkout, board=board,
+                            full_prompt, prompt_checkout, board=board,
                             allow_auto_merge=allow_auto_deploy, allow_auto_deploy=allow_auto_deploy)
     except _SubtaskCanceledByCoordinator:
         canceled = True
@@ -9287,6 +9310,7 @@ def _execute_role_attempt(
     external_changed_files = []
     commit_deltas = []
     tracked_doc_fetch = set()
+    disk_diff_files = []
     if not step_is_read_only:
         after_files = _snapshot_workspace_files(cwd, scope_paths=local_scopes)
         raw_diff = _diff_workspace_snapshots(before_files, after_files)
@@ -9297,6 +9321,9 @@ def _execute_role_attempt(
             trajectory=trajectory, clean_reply=raw_reply, step_started_at=step_started_at,
             excluded_worktrees=excluded_worktrees,
         )
+        if norm_scope_paths:
+            disk_diff_files = _without_ephemeral_doc_fetch_changes(list(dict.fromkeys([
+                *raw_diff, *_diff_workspace_snapshots(before_disk_files, _snapshot_non_git_workspace(cwd))])), tracked_doc_fetch)
         raw_diff = [
             *step_state_sensor.merge_raw_diff_with_commits(raw_diff, repo_diff['committed_files']),
             *(path for path in raw_diff if final_gate._changed_path(path) in tracked_doc_fetch),
@@ -9545,6 +9572,7 @@ def _execute_role_attempt(
         is_intermediate_reply = has_probe or bool(delegated_to) or (not is_coordinator and not direct_user_target)
     is_review_reply = bool(role.get('action_mode') == 'review' or role.get('review_gate'))
     reply_meta = {
+        **({'disk_diff_files': disk_diff_files} if not step_is_read_only and norm_scope_paths else {}),
         'role_name': role['name'],
         'mention': role['mention'],
         'color': role['color'],
@@ -11082,7 +11110,9 @@ def _rebase_cow_slice_result_to_workspace(res, gate_cwd, *, slice_scope=None, si
         if key == 'scoped_changed_files' and res.get(key) is None and meta.get(key) is None:
             continue
         values = [*(res.get(key) or ()), *(meta.get(key) or ())]
-        rebased = list(dict.fromkeys([*(path for path in canonical(values) if keep(path)), *restored]))
+        ephemeral_external = [p for p in values if os.path.isabs(p.removesuffix(_DELETION_SUFFIX))
+                              and delegation_runtime._is_ephemeral_boundary_path(p, workspace_roots=(gate_cwd,))]
+        rebased = list(dict.fromkeys([*(path for path in canonical(values) if keep(path)), *restored, *ephemeral_external]))
         res[key] = rebased
         meta[key] = rebased
     res['external_changed_files'] = external
@@ -14002,7 +14032,7 @@ def _chunk_boundary_evidence(result, *, repair_cwd, gate_cwd, isolated_slice, si
                 commits.extend(normalize([os.path.join(delta.get('worktree') or repair_cwd, p)
                                           for p in delta.get('files') or ()]))
     prior = {p.removesuffix(_DELETION_SUFFIX) for p in normalize(prior_written_files)}
-    working_set = {p.removesuffix(_DELETION_SUFFIX) for p in normalize(uncommitted)}
+    working_set = {p.removesuffix(_DELETION_SUFFIX) for p in normalize([*uncommitted, *(meta.get('disk_diff_files') or ())])}
     direct_set = {p.removesuffix(_DELETION_SUFFIX) for p in direct}
     historical = {p.removesuffix(_DELETION_SUFFIX) for p in commits if (
         p.removesuffix(_DELETION_SUFFIX) in prior and p.removesuffix(_DELETION_SUFFIX) not in direct_set
@@ -14072,7 +14102,8 @@ def _steward_verified_commands(result, commands):
     evidence = str(result.get('clean_reply') or '').replace('`', '')
     reported = str(verification.get('command') or '') if isinstance(verification, dict) else ''
     return [command for command in commands if command.strip() and
-            (command in verified or command.strip() == reported.strip() or command.strip().strip('`') in evidence)]
+            (command in verified or command.strip() == reported.strip() or delegation_runtime.equivalent_test_command(command, reported)
+             or command.strip().strip('`') in evidence)]
 
 
 def _chunk_repair_excluded(result):
@@ -14088,22 +14119,49 @@ def _chunk_repair_excluded(result):
                 or re.search(r'timed? out|timeout|quota|rate.limit|unavailable|额度|配额|超时|用户中止|契约矛盾|宿主不可用', text, re.I))
 
 
-def _blocking_async_review(root_sid):
-    """Open alerts survive subsequent review jobs; dismissed/resolved receipts do not block."""
+def _worktree_integration_base_ref(board, root_sid):
+    from tatai.web.handlers.worktree import bound_worktree
+    checkout = bound_worktree(board, root_sid, include_inactive=True)
+    if not checkout or not checkout.get('managed_by_tower'):
+        return None
+    base = (checkout.get('meta') or {}).get('default_target_branch') or checkout.get('base_ref')
+    return base if base and base != 'HEAD' and base != checkout.get('branch_name') else None
+
+
+def _blocking_async_review(root_sid, *, cwd=None, turn_start_seq=0, current_turn_files=(), base_ref=None):
+    """Read causal alert scope without mutating the ledger; unknown evidence blocks."""
     state = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('async_review_state') or {}
-    candidates = [entry.get('meta') or {} for entry in teams.list_ledger_entries(root_sid)
-                  if (entry.get('meta') or {}).get('kind') == 'async_review_alert']
+    entries = teams.list_ledger_entries(root_sid)
+    latest_settled_seq = max((int(e.get('seq') or 0) for e in entries
+                             if (e.get('meta') or {}).get('worktree_deploy_settled')), default=0)
+    candidates = [dict(e.get('meta') or {}, seq=e.get('seq') or 0) for e in entries
+                  if (e.get('meta') or {}).get('kind') == 'async_review_alert']
     if state.get('blocking_alert') and not any(
             c.get('alert_id') == state.get('blocking_review_id') for c in candidates):
         candidates.append(state)
+    current = set(_normalize_review_rel_paths(current_turn_files, cwd=cwd))
     for alert in reversed(candidates):
         if alert.get('status') in ('dismissed', 'resolved', 'clean'):
             continue
         findings = [f for f in alert.get('findings') or () if isinstance(f, dict)
                     and f.get('severity') in ('P0', 'P1') and not f.get('resolved')]
-        if findings or alert.get('blocking_alert'):
-            return dict(alert, blocking_summary=alert.get('blocking_summary') or alert.get('summary') or '',
-                        findings=findings)
+        if not (findings or alert.get('blocking_alert')):
+            continue
+        blocking = dict(alert, blocking_summary=alert.get('blocking_summary') or alert.get('summary') or '', findings=findings)
+        entry_seq, alert_turn_seq = int(alert.get('seq') or 0), int(alert.get('turn_seq') or 0)
+        if (not cwd or not turn_start_seq or not (entry_seq or alert_turn_seq)
+                or entry_seq >= turn_start_seq or alert_turn_seq >= turn_start_seq):
+            return blocking
+        unresolved = async_code_review.alert_unresolved_files(alert, cwd=cwd)
+        if not unresolved or unresolved & current:
+            return blocking
+        if latest_settled_seq > entry_seq:
+            active = async_code_review.active_unmerged_workspace_files(cwd, include_unmerged_commits=False)
+        else:
+            active = async_code_review.active_unmerged_workspace_files(cwd, base_ref=base_ref, include_unmerged_commits=True)
+        if active is not None and not (unresolved & active):
+            continue
+        return blocking
     return {}
 
 
@@ -14396,6 +14454,8 @@ def _run_dynamic_flow(
     checkout = bound_worktree(board, root_sid)
     if checkout and checkout['managed_by_tower']:
         gate_cwd = checkout['worktree_path']
+
+    worktree_base_ref = _worktree_integration_base_ref(board, root_sid)
 
     def _refresh_ops_workspace_guard():
         if not (tracker.workspace_unchanged_ops_failures or tracker.external_ops_blocker_streak):
@@ -15086,6 +15146,9 @@ def _run_dynamic_flow(
             return _execute_role_step(board, root_sid, team_cfg, role, brief, **options)
         contract_boundaries = delegation_runtime.resolve_steward_contract(
             **steward_contract_inputs())[0]['file_boundaries']
+        with state_lock:
+            turn_dispatched_code_scopes.update(_normalize_review_rel_paths(_chunk_scope, cwd=gate_cwd))
+            authorized_boundaries = list(dict.fromkeys([*contract_boundaries, *turn_dispatched_code_scopes]))
         boundaries = list(_chunk_scope or contract_boundaries)
         if not boundaries:
             return _execute_role_step(board, root_sid, team_cfg, role, brief, **options)
@@ -15140,7 +15203,7 @@ def _run_dynamic_flow(
                            if use_raw_snapshot and before_attempt is not None else [])
             observed = _chunk_boundary_evidence(result, repair_cwd=repair_cwd, gate_cwd=gate_cwd,
                 isolated_slice=isolated_slice, sibling_scopes=sibling_scopes, uncommitted=uncommitted,
-                prior_written_files=prior_written_snapshot, contract_boundaries=contract_boundaries)
+                prior_written_files=prior_written_snapshot, contract_boundaries=authorized_boundaries)
             violations = delegation_runtime.detect_steward_boundary_violation(
                 observed, boundaries, cwd=repair_cwd, workspace_roots=(repair_cwd, gate_cwd))
             if violations:
@@ -15205,7 +15268,8 @@ def _run_dynamic_flow(
         if steward_state.get('active') and current_role['id'] == steward_state.get('role_id'):
             current_role = dict(current_role, can_delegate=True, _execution_steward_active=True)
             roles_by_id[current_role['id']] = current_role
-            blocking = _blocking_async_review(root_sid)
+            blocking = _blocking_async_review(root_sid, cwd=gate_cwd, turn_start_seq=turn_start_seq,
+                    current_turn_files=[*turn_written_files, *turn_dispatched_code_scopes], base_ref=worktree_base_ref)
             if blocking and revoke_steward('后台异构审查发现实锤 P0/P1 阻塞缺陷', json.dumps(blocking, ensure_ascii=False)):
                 continue
             if (gate_rejects >= 1 or steward_state.get('rework_failures', 0) >= 2) and revoke_steward('返修或终验失败', current_prompt):
@@ -15375,9 +15439,13 @@ def _run_dynamic_flow(
                 failed_step = bool(step_meta.get('worker_error') or step_meta.get('step_status') in ('failed', 'blocked') or res.get('verdict') == 'REVISE' or verify_outcome == 'failed')
                 failures = (int(steward_state.get('rework_failures') or 0) + 1 if failed_step else
                             0 if verify_outcome == 'passed' else int(steward_state.get('rework_failures') or 0))
-                blocking = _blocking_async_review(root_sid)
+                blocking = _blocking_async_review(root_sid, cwd=gate_cwd, turn_start_seq=turn_start_seq,
+                    current_turn_files=[*turn_written_files, *turn_dispatched_code_scopes], base_ref=worktree_base_ref)
                 teams.update_team_state(root_sid, execution_steward=dict(steward_state, rework_failures=failures))
-                reason = ('后台异构审查发现实锤 P0/P1 阻塞缺陷' if blocking else '越界生产文件' if violations else
+                steward_status = str(step_meta.get('structured_step_status') or step_meta.get('step_status') or res.get('status') or '').strip().lower()
+                reason = ('领班显式声明阻塞' if steward_status == 'blocked' or res.get('blocked_escalations') else
+                          '领班显式声明执行失败' if steward_status == 'failed' and not res.get('delegations') else
+                          '后台异构审查发现实锤 P0/P1 阻塞缺陷' if blocking else '越界生产文件' if violations else
                           '领班显式升级' if explicit_up else '领班集成验收失败' if steward_state.get('integration_required') and verify_outcome == 'failed' else
                           '领班声明契约矛盾' if res.get('contract_conflict') or step_meta.get('contract_conflict') else '连续返修失败' if failures >= 2 else '')
                 if reason:
@@ -15942,7 +16010,8 @@ def _run_dynamic_flow(
                 if (audit and audit['gate_verdict'] == 'ERROR' and teams.is_company_only_team(team_cfg)
                         and audit.get('channel_error', True) is True):
                     return pause_closing_review('自动复核')
-                blocking = _blocking_async_review(root_sid)
+                blocking = _blocking_async_review(root_sid, cwd=gate_cwd, turn_start_seq=turn_start_seq,
+                    current_turn_files=[*turn_written_files, *turn_dispatched_code_scopes], base_ref=worktree_base_ref)
                 if blocking and revoke_steward('后台异构审查发现实锤 P0/P1 阻塞缺陷', json.dumps(blocking, ensure_ascii=False)):
                     continue
                 if not audit or audit['gate_verdict'] != 'REJECT':
@@ -16699,7 +16768,8 @@ def _run_dynamic_flow(
                     st = 'failed'
                 with state_lock:
                     _commit_role_reply(board, root_sid, step_role, sub_res)
-                    track_step_writer(step_role, sub_res, cwd=cwd or gate_cwd)
+                    if not cwd or os.path.realpath(cwd) == os.path.realpath(gate_cwd):
+                        track_step_writer(step_role, sub_res, cwd=cwd or gate_cwd)
                     _accumulate_stage_usage([sub_res], stage_t0)
                     _record_review_history_entry(review_history, rev_ctx['rkey'], sub_res, step_role, root_sid=root_sid,
                         warm_reuse=rev_ctx['warm_reuse'], scope_paths=d_pmeta.get('scope') or [],
@@ -16762,13 +16832,27 @@ def _run_dynamic_flow(
                 'targeted_handoff_count': sum(bool(n['deps']) and n['node_id'] in dag_sub_results for n in nodes_spec),
                 'canceled_count': len(dag_outcome.get('canceled_node_ids') or ())})
             integration = dag_outcome.get('integration')
-            if integration is not None and not getattr(integration, 'ok', True):
+            integration_ok = integration is None or (integration.get('ok', False) if isinstance(integration, dict) else integration.ok)
+            dag_slice_files = dag_outcome.get('slice_changed_files') or {}
+            if not integration_ok:
                 feedback_blocks.append('并行写合龙冲突（主工作区未落盘）：' + str(getattr(integration, 'conflicts', ())))
             for spec in nodes_spec:
                 nid = spec['node_id']
                 if nid in dag_sub_results:
                     step_role, d_brief, d_pmeta, tid, sub_res = dag_sub_results[nid]
-                    track_step_writer(step_role, sub_res)
+                    if integration is not None:
+                        meta = sub_res.setdefault('reply_meta', {})
+                        meta['parallel_integration'] = asdict(integration) if is_dataclass(integration) else dict(integration)
+                        if integration_ok:
+                            for key in ('changed_files', 'scoped_changed_files'):
+                                files = list(dict.fromkeys([*(sub_res.get(key) or ()), *(meta.get(key) or ()), *dag_slice_files.get(nid, ())]))
+                                sub_res[key] = meta[key] = files
+                            _rebase_cow_slice_result_to_workspace(sub_res, gate_cwd, slice_scope=d_pmeta.get('scope') or (),
+                                sibling_scopes=[other['scope'] for other in nodes_spec if other['node_id'] != nid])
+                        else:
+                            meta.update(step_status='blocked', error='并行子副本合龙冲突，主工作区未落盘')
+                    if integration_ok:
+                        track_step_writer(step_role, sub_res)
                     last_executed_role = step_role
                     role_total_calls[step_role['id']] = role_total_calls.get(step_role['id'], 0) + 1
             dag_canceled.update(dag_outcome.get('canceled_node_ids') or ())
@@ -16780,7 +16864,7 @@ def _run_dynamic_flow(
             with state_lock:
                 _checkpoint_dag()
             pos = len(delegations)
-            if dag_canceled or (integration is not None and not getattr(integration, 'ok', True)):
+            if dag_canceled or not integration_ok:
                 closing_disqualified = True
             else:
                 # Feed only terminal DAG nodes into the same bounded auto-chain used by ordinary waves.
@@ -17909,7 +17993,8 @@ def _run_dynamic_flow(
             _maybe_append_auto_chain()
 
         saved = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('execution_steward') or {}
-        blocking = _blocking_async_review(root_sid)
+        blocking = _blocking_async_review(root_sid, cwd=gate_cwd, turn_start_seq=turn_start_seq,
+                    current_turn_files=[*turn_written_files, *turn_dispatched_code_scopes], base_ref=worktree_base_ref)
         wave_entries = _turn_receipt_entries(root_sid, max(turn_start_seq, wave_receipt_start_seq), current_role['id'])
         critical_chunks = [e for e in wave_entries if any((e.get('meta') or {}).get(k) for k in
                            ('chunk_boundary_violation', 'chunk_repair_exhausted', 'chunk_contract_conflict', 'contract_conflict', 'chunk_blocked'))
@@ -19555,6 +19640,10 @@ def start_team_turn(
                 settled_state = teams.update_team_state(
                     root_session_id, record_manual_stop=outcome == 'stopped', **updates,
                 ) or {}
+                try:
+                    runtime_bridge.finalize_turn_run(root_session_id, req_id, outcome=outcome, error=err_msg)
+                except Exception:
+                    _LOG.exception('Failed to settle orchestration turn for %s', root_session_id)
             except Exception:
                 _LOG.exception('Failed to settle team state for %s', root_session_id)
             try:
