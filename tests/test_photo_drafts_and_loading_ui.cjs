@@ -1633,7 +1633,7 @@ test('CSS specificity: #messages .markdown img does NOT override .attachment img
   assert.equal(previewDesktop.styles['max-height'], undefined);
 });
 
-test('chat markdown resolves mapped file:// inline_images without exposing unmapped file:// URIs', () => {
+test('chat markdown safely maps escaped, HTML and stripped local image sources', () => {
   const requested = [];
   const h = createImageLoadingHarness({
     imageHandler(url, apply) {
@@ -1642,7 +1642,7 @@ test('chat markdown resolves mapped file:// inline_images without exposing unmap
       return Promise.resolve('blob:mapped-file-img');
     },
   });
-  // Simulate real DOMPurify stripping disallowed file:// src between before/after hooks.
+  // Strip all non-remote sources to prove only backend-authorized mappings can restore them.
   const hooks = new Map();
   h.scope.DOMPurify = {
     addHook(name, fn) { if (!hooks.has(name)) hooks.set(name, []); hooks.get(name).push(fn); },
@@ -1654,7 +1654,7 @@ test('chat markdown resolves mapped file:// inline_images without exposing unmap
         for (const child of [...(node.children || [])]) {
           if (child.tagName === '#TEXT') continue;
           for (const fn of hooks.get('beforeSanitizeAttributes') || []) fn(child);
-          if (child.tagName === 'IMG' && /^file:/i.test(child.getAttribute('src') || '')) {
+          if (child.tagName === 'IMG' && !/^(?:https?:|data:|blob:)/i.test(child.getAttribute('src') || '')) {
             child.removeAttribute('src');
           }
           for (const fn of hooks.get('afterSanitizeAttributes') || []) fn(child);
@@ -1692,4 +1692,28 @@ test('chat markdown resolves mapped file:// inline_images without exposing unmap
   assert.ok(unmappedImg);
   assert.equal(unmappedImg.getAttribute('src'), null);
   assert.deepEqual(requested, [apiUrl]);
+
+  const cases=[
+    {markdown:String.raw`![转义](shots/shot\(1\).png)`,source:'shots/shot(1).png'},
+    {markdown:'![冒号](clock:12.png)',source:'clock:12.png'},
+    {markdown:'<img src="clock:13&amp;14.png" alt="HTML">',source:'clock:13&14.png'},
+    {markdown:'![编码](shots/shot%281%29.png)',source:'shots/shot(1).png'},
+    {markdown:'<img src="shots/shot(1).png">',source:'shots/shot%281%29.png'},
+    {markdown:'<img src="shots/100%invalid.png">',source:'shots/100%invalid.png'},
+    {markdown:'<img src="/tmp/local.png">',source:'/tmp/local.png'},
+  ];
+  for(const [index,{markdown,source}] of cases.entries()){
+    const wrap=makeEl('div'),url=`/api/sessions/${SID_A}/images/6/${index}`;
+    h.scope.renderMarkdown(wrap,markdown,[null,{}, {source:42}, {source,url}],{sessionId:SID_A});
+    assert.equal(wrap.querySelector('img')?.getAttribute('src'),'blob:mapped-file-img',markdown);
+    assert.equal(requested.at(-1),url,markdown);
+    assert.equal(wrap.querySelector('img').getAttribute('data-local-src'),null);
+  }
+  const before=[...requested];
+  for(const source of ['file:///Users/test/secret.png','clock:unmapped.png','/tmp/unauthorized.png','shots/unauthorized.png','javascript:alert(1)','vbscript:evil']){
+    const wrap=makeEl('div');
+    h.scope.renderMarkdown(wrap,`<img src="${source}">`,[{source:'other.png',url:apiUrl}],{sessionId:SID_A});
+    assert.equal(wrap.querySelector('img')?.getAttribute('src'),null,source);
+    assert.deepEqual(requested,before,source);
+  }
 });

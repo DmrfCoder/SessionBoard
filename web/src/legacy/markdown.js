@@ -181,7 +181,7 @@ function renderMarkdown(element,source,inlineImages=[],options={}){
       const rawSrc=node.getAttribute('src')||'';
       if(inPreview){
         if(rawSrc&&!/^(?:https?:|data:|blob:)/i.test(rawSrc))node.setAttribute('data-local-src',rawSrc);
-      }else if(/^file:\/\/(?:localhost)?\//i.test(rawSrc)){
+      }else if(rawSrc&&!/^(?:https?:|data:|blob:|javascript:|vbscript:)/i.test(rawSrc)){
         node.setAttribute('data-local-src',rawSrc);
       }
     }
@@ -403,7 +403,7 @@ function renderMarkdown(element,source,inlineImages=[],options={}){
       image.removeAttribute('data-local-src');
       const lookupSrc=parkedSrc||localSrc;
       const decode=value=>{try{return decodeURIComponent(value)}catch{return value}};
-      const mapped=lookupSrc?inlineImages.find(ref=>decode(ref.source)===decode(lookupSrc)):null;
+      const mapped=lookupSrc?inlineImages.find(ref=>ref&&typeof ref.source==='string'&&(ref.source===lookupSrc||decode(ref.source)===decode(lookupSrc))):null;
       const target=mapped?.url||parkedSrc;
       if(target){
         if(typeof attachManagedImage==='function')attachManagedImage(image,null,target,{useAttr:true,ensureContainer:()=>wrapMdImgSlot(image)});

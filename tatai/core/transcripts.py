@@ -39,6 +39,7 @@ from tatai.hosts.codex.transcript import _read_codex_transcript
 from tatai.storage import db, wal_keeper
 
 WORKTREE_CONFLICT_PROMPT = '【Tower 内部任务】解冲突并复测'
+_TAIL_CONTRACT_VERSION = 2
 _POST_DEPLOY_REPORT_TRIGGER = re.compile(rf'(?m)^<{POST_DEPLOY_REPORT_TAG}(?=[\s>])')
 
 
@@ -276,7 +277,7 @@ def transcript_prefix_sig_v2(messages):
         commit, trigger, team = m.get('post_deploy_commit'), m.get('trigger'), m.get('team_meta')
         team = team if isinstance(team, dict) else {}
         attempt = m.get('worktree_conflict_attempt')
-        rows.append('\x1f'.join((
+        row = '\x1f'.join((
             str(m.get('role') or ''),
             str(m.get('reply_source') or ''),
             str(m.get('phase') or ''),
@@ -305,7 +306,15 @@ def transcript_prefix_sig_v2(messages):
             str(team.get('alert_id') or ''),
             str(team.get('alert_state') or team.get('resolution') or ''),
             text,
-        )))
+        ))
+        if isinstance(m.get('inline_images'), list) and m['inline_images']:
+            inline_part = ','.join(
+                f"{str(ref.get('source') or '')}\x1d{str(ref.get('url') or '')}"
+                for ref in m['inline_images'] if isinstance(ref, dict)
+            )
+            if inline_part:
+                row += '\x1f' + 'ii:' + inline_part
+        rows.append(row)
     payload = '\x1e'.join(rows).encode('utf-8')
     forward = zlib.crc32(payload) & 0xFFFFFFFF
     reverse = zlib.crc32(payload[::-1]) & 0xFFFFFFFF
@@ -1136,7 +1145,8 @@ def _tail_context_stamp(board, context):
     data_dir = vars(board).get('data_dir')
     triggers = {sid: turn_triggers.load_session_triggers(sid, data_dir=data_dir)
                 for sid in sorted(context[1]) if sid}
-    signature = repr(context[0][:-1]) + json.dumps(triggers, sort_keys=True, ensure_ascii=False)
+    signature = (f'v{_TAIL_CONTRACT_VERSION}:' + repr(context[0][:-1])
+                 + json.dumps(triggers, sort_keys=True, ensure_ascii=False))
     return hashlib.sha256(signature.encode()).hexdigest()
 
 

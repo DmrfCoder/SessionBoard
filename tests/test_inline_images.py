@@ -1,5 +1,7 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
+import shutil
 from pathlib import Path
 import sys
 import tempfile
@@ -411,6 +413,164 @@ class InlineImageTest(unittest.TestCase):
             )
             self.assertEqual(core_transcripts.read_transcript_image(board, root_sid, reply_idx, 0), ("image/png", PNG))
             self.assertEqual(core_transcripts.read_transcript_image(board, root_sid, later_idx, 0), ("image/png", PNG))
+
+    def test_commonmark_escapes_html_src_and_ordered_deduplication(self):
+        shot = self.folder / "shot(1).png"
+        shot.write_bytes(PNG)
+        html_shot = self.folder / "a&b.png"
+        html_shot.write_bytes(PNG)
+        text = (
+            f'<IMG alt="> before src=&quot;fake.png&quot;" SRC=\'{str(html_shot).replace("&", "&amp;")}\'>\n'
+            + r'![escaped](shot\(1\).png)' + '\n'
+            + '<img src="shot(1).png">\n'
+            + f'![duplicate]({html_shot})'
+        )
+        refs, locations = images.capture_images(
+            text, SID, "html-and-escapes", 7, 2, self.cache, cwd=self.folder,
+        )
+        self.assertEqual([ref["source"] for ref in refs], [str(html_shot), "shot(1).png"])
+        self.assertEqual(set(locations), {(7, 2), (7, 3)})
+        for location in locations.values():
+            self.assertEqual(images.read_saved_image(location), ("image/png", PNG))
+        for text in (None, 42, "", "plain"):
+            self.assertFalse(images.has_inline_image_syntax(text))
+        self.assertTrue(images.has_inline_image_syntax("<IMG SRC='x.png'>"))
+
+    def test_concurrent_capture_uses_thread_specific_temporary_files(self):
+        import os
+        barrier = threading.Barrier(8)
+        open_file = os.open
+        names = []
+        names_lock = threading.Lock()
+
+        def synchronized_open(path, *args, **kwargs):
+            with names_lock:
+                names.append(str(path))
+            barrier.wait(timeout=10)
+            return open_file(path, *args, **kwargs)
+
+        with patch.object(images.os, "open", side_effect=synchronized_open):
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(lambda _: self.capture(f"![shot]({self.source})"), range(8)))
+        self.assertEqual(len(set(names)), 8)
+        self.assertTrue(all(result == results[0] for result in results))
+        self.assertEqual(images.read_saved_image(results[0][1][(42, 0)]), ("image/png", PNG))
+        self.assertEqual(list((self.cache / "inline-images").glob("*.tmp")), [])
+
+    def test_failed_capture_cleans_temporary_file(self):
+        with patch.object(images.os, "replace", side_effect=OSError("write failed")):
+            self.assertEqual(self.capture(f"![shot]({self.source})"), ([], {}))
+        self.assertEqual(list((self.cache / "inline-images").glob("*.tmp")), [])
+
+    def test_extra_roots_resolve_worktree_and_external_repo_without_escapes(self):
+        home = self.folder / "home"
+        worktree = home / "worktree"
+        worktree.mkdir(parents=True)
+        external_repo = self.folder / "external-volume" / "project"
+        (external_repo / ".git").mkdir(parents=True)
+        nested = external_repo / "nested"
+        nested.mkdir()
+        (worktree / "work.png").write_bytes(PNG)
+        (external_repo / "main.png").write_bytes(PNG)
+        outside = self.folder / "private.png"
+        outside.write_bytes(PNG)
+        (external_repo / "escape.png").symlink_to(outside)
+        (external_repo / ".env.png").write_bytes(PNG)
+        refs, locations = images.capture_images(
+            "![work](work.png) ![main](main.png)", SID, "dual-roots", 3, 0,
+            self.cache, cwd=worktree, extra_roots=(None, nested, nested, ""), home=home,
+        )
+        self.assertEqual([ref["source"] for ref in refs], ["work.png", "main.png"])
+        for location in locations.values():
+            self.assertEqual(images.read_saved_image(location), ("image/png", PNG))
+        for source in ("../private.png", "../../private.png", "escape.png", ".env.png"):
+            self.assertEqual(images.capture_images(
+                f"![leak]({source})", SID, "dual-roots", 4, 0, self.cache,
+                cwd=worktree, extra_roots=(nested,), home=home,
+            ), ([], {}), source)
+
+    def test_ledger_write_caches_before_first_read_after_worktree_cleanup(self):
+        from tatai.core import team_orchestrator, teams
+        from tatai.storage.wal_keeper import close_wal_keeper
+        root_sid = "77777777-7777-4777-8777-777777777777"
+        worktree = self.folder / "managed-worktree"
+        worktree.mkdir()
+        main_repo = self.folder / "external-volume" / "main"
+        main_repo.mkdir(parents=True)
+        shot = worktree / "shot(1).png"
+        shot.write_bytes(PNG)
+        main_shot = main_repo / "main.png"
+        main_shot.write_bytes(PNG)
+        self.addCleanup(teams._invalidate_cache)
+        self.addCleanup(close_wal_keeper, self.cache)
+        with patch.object(paths, "DATA_DIR", self.cache):
+            teams.ensure_seeded()
+            cfg = teams.daily_dev_preset()
+            role_id = cfg["roles"][0]["id"]
+            teams.enable_team_session(root_sid, team_config=cfg)
+            teams.append_ledger_entry(
+                root_sid, "role_reply", r"![work](shot\(1\).png)", role_id=role_id,
+                capture_cwd=worktree, capture_roots=(main_repo,),
+            )
+            teams.append_ledger_entry(
+                root_sid, "checkpoint", "方案确认", role_id=role_id,
+                meta={"design_proposal": '<img src="main.png">', "summary": r"![work](shot\(1\).png)"},
+                capture_cwd=worktree, capture_roots=(main_repo,),
+            )
+            self.assertEqual(len(list((self.cache / "inline-images").glob("*.png"))), 3)
+            shutil.rmtree(worktree)
+            main_shot.unlink()
+            # A fresh resolver must recover even after the enclosing repo cache is gone.
+            with images._REPO_ROOT_CACHE_LOCK:
+                images._REPO_ROOT_CACHE.clear()
+            store = SimpleNamespace(list_worktrees=lambda: [{
+                "session_id": root_sid, "worktree_path": str(worktree),
+                "repo_root": str(main_repo), "meta": {},
+            }])
+            board = SimpleNamespace(
+                lock=threading.Lock(), transcript_lock=threading.Lock(),
+                sessions={root_sid: {"session_id": root_sid, "cwd": str(main_repo),
+                                     "is_team_root": True, "status": "completed"}},
+                transcripts={}, worktree_store=store,
+            )
+            context = team_orchestrator._team_capture_context(board, root_sid)
+            self.assertEqual(context, (str(worktree), (str(main_repo),)))
+            tr = team_orchestrator.read_team_transcript(board, root_sid)
+            counts = []
+            for index, msg in enumerate(tr["messages"]):
+                refs = msg.get("inline_images") or []
+                counts.append(len(refs))
+                for slot, ref in enumerate(refs):
+                    self.assertEqual(ref["url"], f"/api/sessions/{root_sid}/images/{index}/{slot}")
+                    self.assertEqual(core_transcripts.read_transcript_image(board, root_sid, index, slot),
+                                     ("image/png", PNG))
+            self.assertEqual(counts, [1, 2])
+
+    def test_ledger_precapture_is_outside_lock_and_best_effort(self):
+        from tatai.core import teams
+        from tatai.storage.wal_keeper import close_wal_keeper
+        self.addCleanup(teams._invalidate_cache)
+        self.addCleanup(close_wal_keeper, self.cache)
+        observed = []
+
+        def failing_capture(*args, **kwargs):
+            def probe():
+                acquired = teams._lock.acquire(timeout=1)
+                observed.append(acquired)
+                if acquired:
+                    teams._lock.release()
+            thread = threading.Thread(target=probe)
+            thread.start()
+            thread.join(timeout=3)
+            raise OSError("cache unavailable")
+
+        with patch.object(paths, "DATA_DIR", self.cache):
+            teams.ensure_seeded()
+            teams.enable_team_session(SID, team_config=teams.daily_dev_preset())
+            with patch.object(images, "capture_images", side_effect=failing_capture):
+                seq = teams.append_ledger_entry(SID, "role_reply", f"![shot]({self.source})")
+            self.assertEqual(observed, [True])
+            self.assertEqual(teams.list_ledger_entries(SID)[-1]["seq"], seq)
 
     def test_team_live_worker_and_timeline_remap_inline_images(self):
         import cli_continuations

@@ -1,5 +1,6 @@
 """Private disposable tail cache and cold HTTP first-screen regressions."""
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from tatai.core import transcripts, transcript_tail_store as store
+from tatai.core import events, transcripts, transcript_tail_store as store
 from tatai.web import routes
 from tests import test_transcript_instant_cache as instant
 ROOT = instant.ROOT
@@ -95,6 +96,90 @@ class TailStoreTests(unittest.TestCase):
               patch.object(routes, 'read_transcript', wraps=transcripts.read_transcript) as read):
             self.request(tail=40, pv=3)
         self.assertEqual(read.call_count, 1)
+
+    def test_legacy_unversioned_tail_is_rebuilt_once_after_upgrade(self):
+        def legacy_stamp(board, context):
+            triggers = {sid: transcripts.turn_triggers.load_session_triggers(
+                sid, data_dir=vars(board).get('data_dir')) for sid in sorted(context[1]) if sid}
+            signature = repr(context[0][:-1]) + json.dumps(triggers, sort_keys=True, ensure_ascii=False)
+            return hashlib.sha256(signature.encode()).hexdigest()
+
+        with patch.object(transcripts, '_tail_context_stamp', side_effect=legacy_stamp):
+            _, full = self.seed()
+        self.cold_board()
+        self.assertIsNone(transcripts.persisted_tail_snapshot(
+            self.board, ROOT, include_question_cards=True))
+        with patch.object(routes, 'read_transcript', wraps=transcripts.read_transcript) as read:
+            tail = self.request(tail=40, pv=3)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(tail['messages'], full['messages'][200:])
+        store.flush(self.board)
+        self.cold_board()
+        with patch.object(routes, 'read_transcript', side_effect=AssertionError('rebuilt L2 miss')):
+            self.assertEqual(self.request(tail=40, pv=3)['messages'], tail['messages'])
+
+    def test_tail_contract_version_change_invalidates_persisted_window(self):
+        with patch.object(transcripts, '_TAIL_CONTRACT_VERSION', 1):
+            self.seed()
+        self.cold_board()
+        with patch.object(routes, 'read_transcript', wraps=transcripts.read_transcript) as read:
+            self.assertEqual(self.request(tail=40, pv=3)['total'], 245)
+        self.assertEqual(read.call_count, 1)
+
+    def test_transcript_contract_changes_host_and_team_stamps_not_activity(self):
+        self.add_codex_log(ROOT, log_message('assistant', 'unchanged'))
+        task = self.board.sessions[ROOT]
+        task.update(last_activity_at=123, updated_at=100)
+        before = dict(task)
+
+        def stamps():
+            common = dict(include_outbox=False, continuations={}, outbox_stamps={},
+                          team_stamp_meta={ROOT: (True, None, None, None, None, 'lead')},
+                          team_ledger_stamps={ROOT: 'ledger'})
+            return (
+                events._raw_host_stamp(self.board, task, continuations={}),
+                events._raw_host_stamp(self.board, dict(task, session_id='missing'), continuations={}),
+                events.raw_transcript_cache_stamp(self.board, task),
+                events._session_content_stamp(self.board, task, team_flags=({ROOT}, set(), {}),
+                                             _probe=lambda _: 'unchanged-host', **common),
+                events._session_content_stamp(self.board, task, team_flags=(set(), {ROOT}, {}),
+                                             _probe=lambda _: 'unchanged-host', **common),
+            )
+
+        with patch.object(events, '_TRANSCRIPT_CONTRACT_VERSION', 1):
+            old = stamps()
+        current = stamps()
+        for index, (legacy, updated) in enumerate(zip(old, current)):
+            with self.subTest(stamp=index):
+                self.assertIsNotNone(updated)
+                self.assertNotEqual(legacy, updated)
+        self.assertEqual(task, before)
+
+    def test_contract_versions_integrator_and_deployment_without_child_changes(self):
+        from tatai.web.handlers import worktree
+
+        task = {'session_id': ROOT, 'status': 'completed'}
+        integrator = dict(task, is_repo_integrator=True,
+                          integrator={'batches': [], 'events': [], 'repo_lease': None})
+        record = {'meta': {}}
+
+        def stamps():
+            return (
+                events.content_stamp(self.board, integrator, include_outbox=False),
+                events.content_stamp(self.board, task, include_outbox=False,
+                                     deploy_records={ROOT: record}, conflict_records={}),
+            )
+
+        with (patch.object(events, '_session_content_stamp', return_value='unchanged-host'),
+              patch.object(worktree, '_record_children', return_value=[]),
+              patch.object(worktree, '_active_deploy_child', return_value=None),
+              patch.object(worktree, '_deploy_status', return_value='completed'),
+              patch('tatai.core.worktree_integrator.resolve_deploy_callback', return_value=None)):
+            with patch.object(events, '_TRANSCRIPT_CONTRACT_VERSION', 1):
+                old = stamps()
+            current = stamps()
+        self.assertNotEqual(old[0], current[0])
+        self.assertNotEqual(old[1], current[1])
 
     def test_stamp_change_invalidates_persisted_window(self):
         path, _ = self.seed()

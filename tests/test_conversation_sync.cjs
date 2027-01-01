@@ -437,6 +437,28 @@ function fixture(responses){
     assert.equal(scope.serverMessages.length,1,'late older pages cannot modify a new selection');
     assert.equal(scope.loadingOlderMessages,false);
   }
+  // An upgraded content stamp must bypass the completed-session cache; mapped
+  // signatures then force one bounded full read and persist the healed history.
+  for(const windowed of [false,true]){
+    const {scope,calls}=fixture([]);
+    const cached=[{role:'assistant',text:'![图](shots/shot.png)'}];
+    const mapped=[{...cached[0],inline_images:[{source:'shots/shot.png',url:'/api/sessions/s1/images/0/0'}]}];
+    const start=windowed?100:0;
+    scope.selected=null;scope.tasks=[{session_id:'s1',status:'completed',content_stamp:'images-v2'}];
+    scope.messageCache=scope.createMessageCache(null,80);
+    scope.messageCache.save('s1',cached,1,'old',{windowStart:start,total:start+1});
+    const responses=[
+      {start:start+1,...(windowed?{window_start:start,window_sig:scope.prefixSigV2(mapped)}:{prefix_sig_v2:scope.prefixSigV2(mapped)}),
+        total:start+2,messages:[{text:'latest'}],revision:2,stamp:'images-v2'},
+      {window_reset:true,start,window_start:start,total:start+2,messages:[...mapped,{text:'latest'}],revision:2,stamp:'images-v2'},
+    ];
+    scope.fetchBoardJson=async path=>{calls.push(path);return responses.shift()};
+    await scope.prefetchSession(scope.tasks[0]);
+    assert.equal(calls.length,2,'upgraded completed cache automatically performs one full recovery read');
+    assert.equal(calls[1],'/api/sessions/s1/messages?tail=40&pv=3');
+    assert.deepEqual(scope.messageCache.peek('s1').messages,[...mapped,{text:'latest'}]);
+    assert.equal(scope.messageCache.peek('s1').stamp,'images-v2');
+  }
   {
     const {scope,calls}=fixture([{start:502,window_start:500,total:503,has_more:true,
       messages:[{text:'new'}],window_sig:'',revision:2,stamp:'done'}]);

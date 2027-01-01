@@ -44,7 +44,7 @@ from app_server_bridge import AppServerBridge, BridgeError, query_app_server, re
 import claude_launch
 import cli_turn_runner
 import followup_outbox
-from inline_images import capture_images
+from inline_images import capture_images, has_inline_image_syntax
 import project_groups
 import session_hosts
 
@@ -1560,12 +1560,14 @@ def reconcile_interrupted_team_sessions(board):
                 and last_meta.get('kind') == 'service_restart'
                 and last_meta.get('restart_attempt') == attempt_no
             ):
+                capture_cwd, capture_roots = _team_capture_context(board, root_sid, step_cwd=resume_role.get('_orch_cwd'))
                 teams.append_ledger_entry(
                     root_sid,
                     'checkpoint',
                     cp['reason'],
                     role_id=resume_role['id'] if resume_role else None,
                     meta=cp,
+                    capture_cwd=capture_cwd, capture_roots=capture_roots,
                 )
             teams.update_team_state(
                 root_sid,
@@ -9790,7 +9792,13 @@ def _commit_role_reply(board, root_sid, role, result, gate_meta=None, *, clear_a
             root_sid, 'spec', result['spec_text'], role_id=role['id'], meta={'turn_start_seq': spec_turn_seq},
         )
         teams.update_team_state(root_sid, active_locked_spec=dict(text=result['spec_text'], spec_seq=spec_turn_seq, role_id=role['id']))
-    seq = teams.append_ledger_entry(root_sid, 'role_reply', reply, role_id=role['id'], meta=meta)
+    capture_cwd, capture_roots = _team_capture_context(
+        board, root_sid, step_cwd=role.get('_orch_cwd'),
+    )
+    seq = teams.append_ledger_entry(
+        root_sid, 'role_reply', reply, role_id=role['id'], meta=meta,
+        capture_cwd=capture_cwd, capture_roots=capture_roots,
+    )
     if meta.get('is_coordinator') and (meta.get('post_deploy_report') or 'deploy_report_request_id' in meta):
         state = (teams.get_team_session(root_sid) or {}).get('state') or {}
         teams.update_team_state(root_sid, last_settled_deploy_seq=max(
@@ -10052,12 +10060,14 @@ def _record_harness_pause_checkpoint(
         paused_at = _timestamp_epoch(last_meta.get('paused_at') or last_entry.get('created_at')) or paused_at
         checkpoint.update(paused_at=paused_at, auto_resume_until=paused_at + NATIVE_AUTO_RESUME_WINDOW)
     else:
+        capture_cwd, capture_roots = _team_capture_context(board, root_sid, step_cwd=pause.role.get('_orch_cwd'))
         teams.append_ledger_entry(
             root_sid,
             'checkpoint',
             f"{pause.reason}\n{hint}",
             role_id=pause.role['id'],
             meta=checkpoint,
+            capture_cwd=capture_cwd, capture_roots=capture_roots,
         )
     teams.update_team_state(
         root_sid,
@@ -10216,17 +10226,19 @@ def _build_dynamic_guard_checkpoint(
     return _redact_guard_values(checkpoint) if kind == 'convergence_guard' else checkpoint
 
 
-def _record_dynamic_pause_checkpoint(board, root_sid, checkpoint, *, role_id, ledger_text):
+def _record_dynamic_pause_checkpoint(board, root_sid, checkpoint, *, role_id, ledger_text, capture_cwd=None):
     """Persist a dynamic guard checkpoint (`hop_limit_guard` / `convergence_guard`) and pause turn."""
     if checkpoint.get('kind') == 'convergence_guard':
         ledger_text = checkpoint['reason'] + ('\n想按原计划再试这一步可点击下方按钮；'
             '想换方案、跳过或直接拍板，请在下方输入框直接回复。')
+    capture_cwd, capture_roots = _team_capture_context(board, root_sid, step_cwd=capture_cwd)
     teams.append_ledger_entry(
         root_sid,
         'checkpoint',
         ledger_text,
         role_id=role_id,
         meta=checkpoint,
+        capture_cwd=capture_cwd, capture_roots=capture_roots,
     )
     teams.update_team_state(
         root_sid,
@@ -10548,12 +10560,14 @@ def _run_pipeline_flow(
                     'role_harness_overrides': overrides,
                     'revisions_used': revisions_used,
                 }
+                capture_cwd, capture_roots = _team_capture_context(board, root_sid, step_cwd=role.get('_orch_cwd'))
                 teams.append_ledger_entry(
                     root_sid,
                     'checkpoint',
                     f"阶段「{role['name']}」已完成，暂停等待你确认后再交由 @{next_role['mention']}（{next_role['name']}）继续。",
                     role_id=role['id'],
                     meta=checkpoint,
+                    capture_cwd=capture_cwd, capture_roots=capture_roots,
                 )
                 teams.update_team_state(
                     root_sid,
@@ -17021,6 +17035,7 @@ def _run_dynamic_flow(
                     checkpoint,
                     role_id=current_role['id'],
                     ledger_text=pause_reason,
+                    capture_cwd=current_role.get('_orch_cwd') or gate_cwd,
                 )
             if (
                 routed_role.get('review_gate') and routed_role['id'] in write_role_ids
@@ -20346,8 +20361,8 @@ def _ledger_turn_boundary(entry):
             or (kind == 'user' and teams.sanitize_team_user_message(entry['text']) is not None))
 
 
-def _attach_ledger_inline_images(msg, *, root_session_id, timestamp, msg_index, cwd, inline_locations=None, extra_texts=()):
-    parts = [text for text in (msg.get('text'), *extra_texts) if isinstance(text, str) and '![' in text]
+def _attach_ledger_inline_images(msg, *, root_session_id, timestamp, msg_index, cwd, inline_locations=None, extra_texts=(), extra_roots=()):
+    parts = [text for text in (msg.get('text'), *extra_texts) if has_inline_image_syntax(text)]
     if not parts:
         return msg
     existing = [ref for ref in (msg.get('inline_images') or []) if isinstance(ref, dict)]
@@ -20355,7 +20370,7 @@ def _attach_ledger_inline_images(msg, *, root_session_id, timestamp, msg_index, 
     first_index = len(msg.get('images') or []) + len(existing)
     combined = parts[0] if len(parts) == 1 else '\n\n'.join(parts)
     refs, locations = capture_images(
-        combined, root_session_id, timestamp, msg_index, first_index, paths.DATA_DIR, cwd=cwd,
+        combined, root_session_id, timestamp, msg_index, first_index, paths.DATA_DIR, cwd=cwd, extra_roots=extra_roots,
     )
     if not refs:
         return msg
@@ -20382,7 +20397,7 @@ def _attach_ledger_inline_images(msg, *, root_session_id, timestamp, msg_index, 
 
 
 def _format_team_ledger(root_session_id, entries, team_cfg, include_question_cards, *,
-                        last_boundary=None, cwd=None, inline_locations=None, message_offset=0):
+                        last_boundary=None, cwd=None, extra_roots=(), inline_locations=None, message_offset=0):
     messages = []
     image_sources = {}
     local_inline = {} if inline_locations is not None else None
@@ -20395,7 +20410,7 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
         captured = {} if local_inline is not None else None
         msg = _attach_ledger_inline_images(
             msg, root_session_id=root_session_id, timestamp=ts, msg_index=abs_idx,
-            cwd=cwd, inline_locations=captured, extra_texts=extra_texts,
+            cwd=cwd, extra_roots=extra_roots, inline_locations=captured, extra_texts=extra_texts,
         )
         if local_inline is not None and abs_idx in captured:
             local_inline[local_idx] = captured[abs_idx]
@@ -20579,14 +20594,14 @@ def _measure_ledger_messages(messages, image_sources, immutable_digest, immutabl
 
 
 def _team_ledger_prefix(root_session_id, config, include_question_cards, prefix_key, previous):
-    stamp, _, formatting, async_review_rev, basis, cwd = prefix_key
+    stamp, _, formatting, async_review_rev, basis, cwd, extra_roots = prefix_key
     parts = stamp.split(':')
     last_seq, count = map(int, parts[1:]) if len(parts) == 3 else (0, 0)
     added = None
     if (previous is not None and basis is not None and basis[1] is not None
             and previous['basis'] == basis and previous['formatting'] == formatting
             and previous['async_review_rev'] == async_review_rev
-            and previous.get('cwd') == cwd
+            and previous.get('cwd') == cwd and previous.get('extra_roots', ()) == extra_roots
             and last_seq > previous['last_seq'] and count > previous['entry_count']):
         added = teams.list_ledger_entries(root_session_id, after_seq=previous['last_seq'])
         if (len(added) != count - previous['entry_count'] or added[-1]['seq'] != last_seq
@@ -20613,7 +20628,8 @@ def _team_ledger_prefix(root_session_id, config, include_question_cards, prefix_
     inline_locations = {}
     formatted, image_sources = _format_team_ledger(
         root_session_id, tail_entries, config, include_question_cards,
-        last_boundary=boundary, cwd=cwd or None, inline_locations=inline_locations, message_offset=message_offset,
+        last_boundary=boundary, cwd=cwd or None, extra_roots=extra_roots,
+        inline_locations=inline_locations, message_offset=message_offset,
     )
     immutable_digest, immutable_bytes, digest, messages_bytes = _measure_ledger_messages(
         formatted, image_sources, immutable_digest, immutable_bytes, boundary[1],
@@ -20636,7 +20652,7 @@ def _team_ledger_prefix(root_session_id, config, include_question_cards, prefix_
         'snapshots': {}, 'tail_entries': tail_entries[boundary[0]:], 'baseline_at': baseline_at,
         'max_created_at': max_created_at if max_created_at is not None else 0.0,
         'last_seq': last_seq, 'entry_count': count,
-        'formatting': formatting, 'async_review_rev': async_review_rev, 'basis': basis, 'cwd': cwd,
+        'formatting': formatting, 'async_review_rev': async_review_rev, 'basis': basis, 'cwd': cwd, 'extra_roots': extra_roots,
         'last_user_entry_idx': entry_offset + boundary[0], 'last_user_msg_idx': message_offset + boundary[1],
         'immutable_digest': immutable_digest, 'immutable_bytes': immutable_bytes,
         'prefix_digest': f"{last_seq}:{count}:{digest}", 'messages_bytes': messages_bytes,
@@ -20689,6 +20705,34 @@ def _refresh_team_durations(result):
     return dict(result, current_turn_metrics=updated)
 
 
+def _team_capture_context(board, root_session_id, *, root_task=None, target_task=None, step_cwd=None):
+    """Read existing checkout snapshots only; never create a worktree store."""
+    if root_task is None:
+        with board.lock:
+            root_task = dict(vars(board).get('sessions', {}).get(root_session_id) or {})
+    target_task = target_task or {}
+    checkout = {}
+    store = vars(board).get('worktree_store')
+    if store is not None:
+        try:
+            records = store.list_worktrees()
+            identities = {root_session_id, root_task.get('session_id'), target_task.get('session_id')}
+            identities.discard(None)
+            checkout = next((record for record in records
+                             if record.get('session_id') in identities
+                             or (record.get('meta') or {}).get('bound_session_id') in identities
+                             or record.get('worktree_path') == root_task.get('cwd')), {})
+        except Exception:
+            pass
+    roots = tuple(dict.fromkeys(
+        str(root) for root in (
+            step_cwd, checkout.get('worktree_path'), root_task.get('cwd'),
+            checkout.get('repo_root'), target_task.get('cwd'),
+        ) if isinstance(root, (str, Path)) and str(root).strip()
+    ))
+    return (roots[0], roots[1:]) if roots else ('', ())
+
+
 def _team_transcript_context(board, root_session_id, ledger_only, include_question_cards, *,
                              allow_migration=False, include_live=False):
     ledger_stamp, basis = teams.ledger_replay_basis(root_session_id)
@@ -20707,10 +20751,12 @@ def _team_transcript_context(board, root_session_id, ledger_only, include_questi
     virtual = root_task.get('is_team_root') or state.get('virtual_root')
     project_root = not ledger_only and root_task.get('provider') == 'antigravity' and not virtual
     has_delta = not (ledger_only or enabled or (target == root_session_id and virtual))
-    effective_cwd = root_task.get('worktree_path') or root_task.get('cwd') or target_task.get('cwd') or ''
+    effective_cwd, extra_roots = _team_capture_context(
+        board, root_session_id, root_task=root_task, target_task=target_task,
+    )
     prefix_key = (
         _team_ledger_content_stamp(ledger_stamp), include_question_cards, config,
-        int(state.get('async_review_rev') or 0), basis, effective_cwd,
+        int(state.get('async_review_rev') or 0), basis, effective_cwd, extra_roots,
     )
     projection_stamp = _team_raw_cache_stamp(board, root_task) if project_root else None
     delta_stamp = _team_raw_cache_stamp(board, target_task) if has_delta else None

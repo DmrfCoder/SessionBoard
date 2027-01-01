@@ -6285,7 +6285,8 @@ def _insert_ledger_entry(conn, root_session_id, entry_kind, text, role_id, meta,
     return cursor.lastrowid
 
 
-def append_ledger_entry(root_session_id, entry_kind, text='', *, role_id=None, meta=None, data_dir=None):
+def append_ledger_entry(root_session_id, entry_kind, text='', *, role_id=None, meta=None, data_dir=None,
+                        capture_cwd=None, capture_roots=()):
     now = time.time()
     with _lock:
         conn = _open_db(data_dir, write=True)
@@ -6295,7 +6296,28 @@ def append_ledger_entry(root_session_id, entry_kind, text='', *, role_id=None, m
                 conn.execute('UPDATE team_sessions SET updated_at=? WHERE root_session_id=?', (now, root_session_id))
         finally:
             conn.close()
-        return seq
+    # Image IO must never hold the ledger lock or its SQLite connection.
+    try:
+        from inline_images import capture_images, has_inline_image_syntax
+        from tatai.core.team_orchestrator import _iso_utc_timestamp
+        visible = entry_kind in {
+            'user', 'role_reply', 'checkpoint', 'system', 'handoff', 'user_confirmation',
+        } or isinstance((meta or {}).get('single_model_message'), dict)
+        parts = [text]
+        if entry_kind == 'checkpoint':
+            parts.extend((meta or {}).get(field) for field in ('design_proposal', 'summary'))
+        imported = (meta or {}).get('single_model_message')
+        if isinstance(imported, dict):
+            parts.append(imported.get('text'))
+        parts = [part for part in parts if has_inline_image_syntax(part)]
+        if visible and parts:
+            capture_images(
+                '\n\n'.join(parts), root_session_id, _iso_utc_timestamp(now), 0, 0,
+                data_dir or paths.DATA_DIR, cwd=capture_cwd, extra_roots=capture_roots,
+            )
+    except Exception:
+        pass  # A preview failure cannot invalidate a committed ledger entry.
+    return seq
 
 
 def _normalize_qa_pairs(answers, questions=None):
