@@ -49,7 +49,7 @@ import session_hosts
 
 from tatai import identity, paths
 from tatai.core.orchestration import runtime_bridge, delegation_runtime
-from tatai.core import archive_bridge, compliance_sanitizer, final_gate, final_gate_evidence, goal_anchor, goal_ledger, hook_bridge, probe_wait, proposal_review, review_guard, schedule_store, step_state_sensor, team_policy, teams
+from tatai.core import archive_bridge, async_code_review, compliance_sanitizer, final_gate, final_gate_evidence, goal_anchor, goal_ledger, hook_bridge, probe_wait, proposal_review, review_guard, schedule_store, step_state_sensor, team_policy, teams
 from tatai.core.convergence_guard import (
     ConvergenceTracker as _ConvergenceTracker,
     _BENIGN_FAILURE_PHRASE_RE,
@@ -5346,6 +5346,7 @@ def _role_routing_metadata(role, phase_label=''):
         **({'role_level': role_level, 'effective_level': effective_level} if effective_level else {}),
         **({'action_mode': role['action_mode']} if role.get('action_mode') else {}),
         **({'phase_label': phase} if phase else {}),
+        **({'quota_routed_from': role['quota_routed_from']} if role.get('quota_routed_from') else {}),
         **({'ops_demoted_from': role['ops_demoted_from']} if role.get('ops_demoted_from') else {}),
         **({'ops_effort_optimized': role['ops_effort_optimized']} if role.get('ops_effort_optimized') else {}),
         **({'effort_clamped_from': role['effort_clamped_from']} if role.get('effort_clamped_from') else {}),
@@ -9611,7 +9612,12 @@ def _execute_role_attempt(
         **({'step_status': step_status} if step_status else {}),
         **({'step_progress': step_progress} if step_progress else {}),
         **({'structured_verification': next((i.payload['receipt']['outputs'].get('verification')
-            for i in control_intents if i.kind.value == 'submit_result'), None)} if control_intents else {}),
+            for i in control_intents if i.kind.value == 'submit_result'), None),
+            'structured_verifications': delegation_runtime.extract_structured_verifications({
+                'verifications': [v for i in control_intents if i.kind.value == 'submit_result'
+                    for v in delegation_runtime.extract_structured_verifications(i.payload['receipt']['outputs'])]}),
+            'structured_step_status': step_status}
+           if any(i.kind.value == 'submit_result' for i in control_intents) else {}),
         **({'probe_wait': {key: probe_directive[key] for key in ('label', 'expect', 'interval', 'timeout', 'cmd_timeout')}}
            if probe_directive else {}),
         'step_index': step_index,
@@ -12840,10 +12846,24 @@ def _route_dynamic_delegation(
                     code_demoted_from = '2-1'
                     code_demote_reason = reason
                     role = demoted_role
+    quota_routed_from = None
+    if (action == 'code' and role['id'] != coordinator_id and team_cfg
+            and not routing.get('handoff_steward') and not routing.get('escalate')
+            and team_policy.classify_quota_pool(role.get('model', ''), role.get('host', '')) == 'gemini_scarce'):
+        candidates = [r for r in teams.delegatable_roles(team_cfg)
+                      if r.get('enabled', True) and not r.get('review_gate') and not r.get('operator')
+                      and r.get('id') != 'operator' and r.get('permission_mode') == 'write'
+                      and teams._company_delegation_allowed(team_cfg, r)
+                      and team_policy.classify_quota_pool(r.get('model', ''), r.get('host', '')) == 'aiden_abundant']
+        if candidates:
+            quota_routed_from = role['id']
+            role = max(candidates, key=teams._role_level_rank)
     routed = _apply_level_and_mode_routing(
         role, level_override=routing.get('level'), action_mode=action,
         effort_override=effort_override, team_cfg=team_cfg,
     )
+    if quota_routed_from:
+        routed['quota_routed_from'] = quota_routed_from
     if ops_demoted_from or code_demoted_from:
         if not explicit_effort:
             routed = apply_step_effort_override(routed, 'medium')
@@ -13373,6 +13393,7 @@ def _record_review_history_entry(
     reviewed_files=None,
     cwd=None,
     head_sha=None,
+    root_sid=None,
 ):
     if rkey is None or not isinstance(sub_res, dict):
         return
@@ -13437,6 +13458,10 @@ def _record_review_history_entry(
         _goal_tree_fingerprint(cwd, resolved_head) if verdict in {'PASS', 'CLEAN'} and cwd and resolved_head else ''
     )
     certified = verdict in {'PASS', 'CLEAN'}
+    if certified and root_sid and (reviewed_files or scope_paths) and (
+            teams.normalize_action_mode(step_role.get('action_mode')) == 'review' or step_role.get('review_gate')):
+        async_code_review.resolve_covered_async_review_alerts(root_sid, reviewed_files or scope_paths,
+                                                             resolved_by='sync_review_pass', cwd=cwd)
     normalized_scope = _normalize_review_rel_paths(scope_paths, cwd=cwd, keep_full_scope=True)
     review_history[rkey]['covers_all_files'] = bool(certified and _scope_covers_all_files(normalized_scope))
     review_history[rkey]['verified_content_tree_sha'] = snap_fn(cwd) if certified and cwd and callable(snap_fn) else ''
@@ -13974,9 +13999,63 @@ def _deflect_unsolicited_sync_reviews(root_sid, delegations, *, changed_files, c
     return kept, deferred, list(dict.fromkeys(notices))
 
 
+def _chunk_boundary_evidence(result, *, repair_cwd, gate_cwd, isolated_slice, sibling_scopes,
+                             uncommitted, prior_written_files, contract_boundaries):
+    """Separate physical writes from shared workspace and historical commit observations."""
+    meta = result.get('reply_meta') or {}
+    roots = (repair_cwd, gate_cwd)
+    def normalize(paths):
+        return [delegation_runtime._path(p, workspace_roots=roots) or p for p in paths]
+    direct = normalize(meta.get('boundary_observed_files') or ())
+    local = normalize(uncommitted) if isolated_slice else []
+    shared, commits = ([] if isolated_slice else normalize(uncommitted)), []
+    for source in (result, meta):
+        for key in ('changed_files', 'scoped_changed_files', 'external_changed_files'):
+            for path in source.get(key) or ():
+                full = str(path).removesuffix(_DELETION_SUFFIX)
+                is_shared = isolated_slice and os.path.isabs(full) and (
+                    os.path.commonpath((os.path.realpath(full), os.path.realpath(gate_cwd))) == os.path.realpath(gate_cwd))
+                target = shared if is_shared or not isolated_slice else local
+                target.extend(normalize([path]))
+        for delta in source.get('commit_deltas') or ():
+            if isinstance(delta, dict):
+                commits.extend(normalize([os.path.join(delta.get('worktree') or repair_cwd, p)
+                                          for p in delta.get('files') or ()]))
+    prior = {p.removesuffix(_DELETION_SUFFIX) for p in normalize(prior_written_files)}
+    working_set = {p.removesuffix(_DELETION_SUFFIX) for p in normalize(uncommitted)}
+    direct_set = {p.removesuffix(_DELETION_SUFFIX) for p in direct}
+    historical = {p.removesuffix(_DELETION_SUFFIX) for p in commits if (
+        p.removesuffix(_DELETION_SUFFIX) in prior and p.removesuffix(_DELETION_SUFFIX) not in direct_set
+        and p.removesuffix(_DELETION_SUFFIX) not in working_set
+        and _path_covered_by_scopes(p, contract_boundaries))}
+    commits = [p for p in commits if p.removesuffix(_DELETION_SUFFIX) not in historical]
+    local = [p for p in local if p.removesuffix(_DELETION_SUFFIX) not in historical]
+    shared = [p for p in shared if p.removesuffix(_DELETION_SUFFIX) not in historical]
+    shared = [p for p in shared if p in direct_set or not _path_covered_by_scopes(p, sibling_scopes)]
+    observed = [*direct, *local, *shared, *commits]
+    return list(dict.fromkeys(p for p in observed if not team_policy.is_ephemeral_temp_path(p)
+                             and not final_gate.is_ephemeral_doc_fetch_artifact(p)))
+
+
 def _objective_verification_outcome(result):
     """Only actual verification receipts affect the consecutive failure counter."""
     meta = result.get('reply_meta') or {}
+    if not meta.get('structured_step_status') and (
+            meta.get('step_status') or result.get('status')) in ('waiting', 'canceled', 'cancelled', 'blocked'):
+        return ''
+    verifications = delegation_runtime.extract_structured_verifications(result)
+    if any(v.get('failed_count', 0) not in (None, 0) or v.get('exit_code') not in (None, 0)
+           for v in verifications):
+        return 'failed'
+    if verifications and all(v.get('exit_code') == 0 and v.get('failed_count') in (None, 0)
+                             for v in verifications) and any(
+            v.get('command') or (v.get('passed_count') or 0) > 0 for v in verifications):
+        return 'passed'
+    if meta.get('structured_step_status') == 'ok' and not (
+            meta.get('worker_error') or result.get('worker_error') or meta.get('chunk_boundary_violation')):
+        return ''
+    if verifications or meta.get('structured_step_status'):
+        return 'failed' if meta.get('structured_step_status') == 'failed' else ''
     if (meta.get('step_status') or result.get('status')) in ('waiting', 'canceled', 'cancelled', 'blocked'):
         return ''
     verification = meta.get('structured_verification') or result.get('verification')
@@ -14000,14 +14079,20 @@ def _objective_verification_outcome(result):
 
 
 def _steward_verified_commands(result, commands):
-    if _objective_verification_outcome(result) != 'passed':
+    verifications = delegation_runtime.extract_structured_verifications(result)
+    verified = delegation_runtime.match_verified_commands(commands, verifications)
+    if _objective_verification_outcome(result) == 'failed':
         return []
+    if len(verified) == len(commands):
+        return verified
+    if _objective_verification_outcome(result) != 'passed':
+        return verified
     meta = result.get('reply_meta') or {}
     verification = meta.get('structured_verification') or result.get('verification') or {}
     evidence = str(result.get('clean_reply') or '').replace('`', '')
     reported = str(verification.get('command') or '') if isinstance(verification, dict) else ''
     return [command for command in commands if command.strip() and
-            (command.strip() == reported.strip() or command.strip().strip('`') in evidence)]
+            (command in verified or command.strip() == reported.strip() or command.strip().strip('`') in evidence)]
 
 
 def _chunk_repair_excluded(result):
@@ -14998,11 +15083,16 @@ def _run_dynamic_flow(
             f'本次暂缓的工单：\n{deferred_orders}'
         )
 
+    published_contract_cache = {}
     def steward_contract_inputs(items=(), spec_text=''):
         state = (teams.get_team_session(root_sid) or {}).get('state') or {}
         locked = spec_text or teams.latest_turn_spec(root_sid, after_seq=turn_start_seq) or (state.get('active_locked_spec') or {}).get('text') or ''
         spec_epoch_at = float(state.get('spec_epoch_at') or 0.0)
         bb_ctx = runtime_bridge.get_blackboard_context(root_sid, min_spec_updated_at=spec_epoch_at)
+        if bb_ctx.get('published_spec'):
+            published_contract_cache.update(spec=bb_ctx['published_spec'], epoch=spec_epoch_at)
+        elif published_contract_cache.get('epoch') == spec_epoch_at:
+            bb_ctx['published_spec'] = published_contract_cache.get('spec')
         blackboard = bb_ctx.get('blackboard')
         if spec_epoch_at > 0 and float((blackboard or {}).get('updated_at') or 0.0) < spec_epoch_at:
             blackboard = None
@@ -15014,7 +15104,7 @@ def _run_dynamic_flow(
                     blackboard=blackboard, wave_file_boundaries=scopes,
                     wave_verify_commands=commands, cwd=gate_cwd)
 
-    def _execute_chunk_step(board, root_sid, team_cfg, role, brief, *, _chunk_scope=(), _chunk_brief=None, **options):
+    def _execute_chunk_step(board, root_sid, team_cfg, role, brief, *, _chunk_scope=(), _chunk_brief=None, _settle_parent_on_exit=False, **options):
         if (team_cfg.get('mode') != 'dynamic' or team_cfg.get('chunk_self_repair_enabled', True) is False
                 or teams.normalize_action_mode(role.get('action_mode')) != 'code'):
             return _execute_role_step(board, root_sid, team_cfg, role, brief, **options)
@@ -15024,8 +15114,9 @@ def _run_dynamic_flow(
             max_rounds = 2
         if not max_rounds:
             return _execute_role_step(board, root_sid, team_cfg, role, brief, **options)
-        boundaries = list(_chunk_scope or delegation_runtime.resolve_steward_contract(
-            **steward_contract_inputs())[0]['file_boundaries'])
+        contract_boundaries = delegation_runtime.resolve_steward_contract(
+            **steward_contract_inputs())[0]['file_boundaries']
+        boundaries = list(_chunk_scope or contract_boundaries)
         if not boundaries:
             return _execute_role_step(board, root_sid, team_cfg, role, brief, **options)
         identity = [turn_start_seq, role['id'], options.get('slice_label'), sorted(boundaries),
@@ -15042,22 +15133,28 @@ def _run_dynamic_flow(
         isolated_slice = os.path.realpath(repair_cwd) != os.path.realpath(gate_cwd)
         use_raw_snapshot = isolated_slice or callable(options.get('worker_executor'))
         before_attempt = None
+        parent_node_id = str(role.get('_orch_node_id') or '').strip()
+        legacy_root_id = None
+        prior_written_snapshot = set(turn_written_files)
         sibling_scopes = tuple(_normalize_review_rel_paths(options.get('sibling_scope_paths') or (), cwd=repair_cwd))
-        def chunk_paths(paths, *, exclude_siblings=False):
-            normalized = [delegation_runtime._path(p, workspace_roots=(repair_cwd, gate_cwd)) or p for p in paths]
-            return [p for p in normalized if not team_policy.is_ephemeral_temp_path(p)
-                    and not final_gate.is_ephemeral_doc_fetch_artifact(p)
-                    and not (exclude_siblings and not isolated_slice and _path_covered_by_scopes(p, sibling_scopes))]
         def run_attempt(prompt, repair_round, **attempt_options):
-            nonlocal before_attempt
+            nonlocal before_attempt, legacy_root_id
             before_attempt = _snapshot_workspace_files(repair_cwd) if use_raw_snapshot else None
             # MCP must settle the attempt, not the dependency parent: a failed attempt
             # cannot cancel the downstream DAG while the block still has repair budget.
-            attempt_role = dict(role, _orch_node_id=uuid.uuid4().hex,
+            attempt_id = uuid.uuid4().hex
+            if not parent_node_id and legacy_root_id is None:
+                legacy_root_id = attempt_id
+            attempt_role = dict(role, _orch_node_id=attempt_id, attempt=repair_round + 1,
                                 idempotency_key=f'{key}:repair:{repair_round}')
-            return _execute_role_step(board, root_sid, team_cfg, attempt_role, prompt, **attempt_options)
+            if parent_node_id or repair_round:
+                attempt_role['_orch_parent_node_id'] = parent_node_id or legacy_root_id
+            attempt_result = _execute_role_step(board, root_sid, team_cfg, attempt_role, prompt, **attempt_options)
+            attempt_result.setdefault('reply_meta', {})['chunk_root_node_id'] = parent_node_id or legacy_root_id
+            return attempt_result
         saved = saved_state()
         repair_round = _safe_nonneg_int(saved.get('repair_round'))
+        legacy_root_id = (saved.get('result') or {}).get('reply_meta', {}).get('chunk_root_node_id')
         if saved.get('pending'):
             # Budget was reserved before the interrupted call. Resume that call, not a new attempt.
             prompt = saved['repair_prompt']
@@ -15069,13 +15166,11 @@ def _run_dynamic_flow(
             result = run_attempt(brief, repair_round, **options)
         while True:
             _check_step_cancellation(options.get('stop_event'), options.get('cancel_event'))
-            step_files = _step_changed_files(result, scoped=bool(options.get('parallel_group') and not isolated_slice), cwd=repair_cwd)
-            observed = chunk_paths(step_files, exclude_siblings=True)
-            # Tool-attributed writes remain evidence even inside a sibling's scope.
-            observed.extend(chunk_paths((result.get('reply_meta') or {}).get('boundary_observed_files') or ()))
-            if use_raw_snapshot and before_attempt is not None:
-                observed.extend(chunk_paths(_diff_workspace_snapshots(before_attempt, _snapshot_workspace_files(repair_cwd)), exclude_siblings=True))
-            observed = list(dict.fromkeys(observed))
+            uncommitted = (_diff_workspace_snapshots(before_attempt, _snapshot_workspace_files(repair_cwd))
+                           if use_raw_snapshot and before_attempt is not None else [])
+            observed = _chunk_boundary_evidence(result, repair_cwd=repair_cwd, gate_cwd=gate_cwd,
+                isolated_slice=isolated_slice, sibling_scopes=sibling_scopes, uncommitted=uncommitted,
+                prior_written_files=prior_written_snapshot, contract_boundaries=contract_boundaries)
             violations = delegation_runtime.detect_steward_boundary_violation(
                 observed, boundaries, cwd=repair_cwd, workspace_roots=(repair_cwd, gate_cwd))
             if violations:
@@ -15095,6 +15190,14 @@ def _run_dynamic_flow(
                     result['reply_meta'].update(step_status='blocked', chunk_blocked=True)
                 persist(dict(repair_round=repair_round, pending=False, result={
                     k: v for k, v in result.items() if k in ('clean_reply', 'raw_reply', 'reply_meta', 'changed_files', 'verdict')}))
+                if _settle_parent_on_exit and parent_node_id:
+                    meta = result.get('reply_meta') or {}
+                    raw_status = meta.get('step_status') or result.get('status') or 'ok'
+                    status = 'failed' if violations or outcome == 'failed' or raw_status in ('failed', 'blocked') else (
+                        'running' if raw_status == 'waiting' else 'completed')
+                    runtime_bridge.settle_parent_chunk_node(result.get('orchestration_run_id') or role.get('_orch_run_id'),
+                        parent_node_id, status=status, summary=result.get('clean_reply') or '',
+                        verdict=result.get('verdict') or '', error=str(meta.get('worker_error') or ''))
                 return result
             _commit_role_reply(board, root_sid, role, result)
             _accumulate_stage_usage([result])
@@ -16628,7 +16731,7 @@ def _run_dynamic_flow(
                     _commit_role_reply(board, root_sid, step_role, sub_res)
                     track_step_writer(step_role, sub_res, cwd=cwd or gate_cwd)
                     _accumulate_stage_usage([sub_res], stage_t0)
-                    _record_review_history_entry(review_history, rev_ctx['rkey'], sub_res, step_role,
+                    _record_review_history_entry(review_history, rev_ctx['rkey'], sub_res, step_role, root_sid=root_sid,
                         warm_reuse=rev_ctx['warm_reuse'], scope_paths=d_pmeta.get('scope') or [],
                         reviewed_files=rev_ctx.get('reviewed_files'), cwd=cwd or gate_cwd)
                     if rev_ctx['rkey'] is not None:
@@ -17216,7 +17319,7 @@ def _run_dynamic_flow(
                         team_cfg,
                         step_role,
                         brief + batch_restart_context,
-                        _chunk_scope=single_scope, _chunk_brief=brief,
+                        _chunk_scope=single_scope, _chunk_brief=brief, _settle_parent_on_exit=True,
                         allow_delegation=False,
                         expect_verdict=bool(step_role.get('review_gate')),
                         step_index=total_hops + 1,
@@ -17294,7 +17397,7 @@ def _run_dynamic_flow(
                 _commit_role_reply(board, root_sid, step_role, sub_res, clear_active_worker=True)
                 _accumulate_stage_usage([sub_res], sub_t0)
                 _record_review_history_entry(
-                    review_history, rev_ctx['rkey'], sub_res, step_role,
+                    review_history, rev_ctx['rkey'], sub_res, step_role, root_sid=root_sid,
                     warm_reuse=rev_ctx['warm_reuse'],
                     scope_paths=single_scope,
                     reviewed_files=rev_ctx.get('reviewed_files'),
@@ -17532,7 +17635,7 @@ def _run_dynamic_flow(
                         team_cfg,
                         s_role,
                         b_brief + (batch_restart_context if b_idx == 0 or '【Tower 重启自动续跑 · 外部操作先核验再动作】' in batch_restart_context else ''),
-                        _chunk_scope=s_info['scope_paths'], _chunk_brief=b_brief,
+                        _chunk_scope=s_info['scope_paths'], _chunk_brief=b_brief, _settle_parent_on_exit=True,
                         allow_delegation=False,
                         expect_verdict=bool(s_role.get('review_gate')),
                         step_index=base_hop + 1,
@@ -17692,7 +17795,7 @@ def _run_dynamic_flow(
                         sub_res['verdict'] = None
                     _commit_role_reply(board, root_sid, b_role, sub_res)
                     _record_review_history_entry(
-                        review_history, rev_ctx['rkey'], sub_res, b_role,
+                        review_history, rev_ctx['rkey'], sub_res, b_role, root_sid=root_sid,
                         warm_reuse=rev_ctx['warm_reuse'],
                         scope_paths=s_info['scope_paths'],
                         reviewed_files=rev_ctx.get('reviewed_files'),

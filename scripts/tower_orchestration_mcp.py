@@ -239,6 +239,7 @@ def main(argv=None):
     transport = BoardTransport()
     server = OrchestrationMCPServer(transport.invoke, step_token=transport.step_token,
         is_coordinator=os.environ.get('TOWER_TEAM_IS_COORDINATOR', '').lower() in ('1', 'true', 'yes'),
+        allow_submit_result=os.environ.get('TOWER_TEAM_ALLOW_SUBMIT_RESULT', '').lower() in ('1', 'true', 'yes'),
         tools_provider=transport.tools)
     server.serve()
 

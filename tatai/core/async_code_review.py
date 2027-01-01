@@ -57,6 +57,36 @@ _jobs_lock = threading.Lock()
 _active_jobs: dict[str, dict[str, Any]] = {}
 
 
+def resolve_covered_async_review_alerts(root_session_id, reviewed_files, *,
+                                       resolved_by='async_review_clean', cwd=None,
+                                       data_dir=None) -> list[str]:
+    """Resolve open alerts only when every outstanding finding file was reviewed."""
+    covered = set(teams.canonicalize_workspace_paths(reviewed_files, cwd=cwd))
+    if not covered:
+        return []
+    resolved = []
+    for entry in teams.list_ledger_entries(root_session_id, data_dir=data_dir):
+        meta = entry.get('meta') or {}
+        if (meta.get('kind') != 'async_review_alert'
+                or meta.get('status') in ('resolved', 'dismissed', 'clean')):
+            continue
+        findings = [f for f in meta.get('findings') or [] if isinstance(f, dict)]
+        if any('file' in f for f in findings):
+            files = [f.get('file') for f in findings
+                     if f.get('severity') in ('P0', 'P1') and not f.get('resolved')]
+        else:
+            files = meta.get('checked_files') or []
+        alert_files = set(teams.canonicalize_workspace_paths(files, cwd=cwd))
+        alert_id = meta.get('alert_id')
+        if alert_id and alert_files and alert_files.issubset(covered):
+            _, changed = teams.resolve_async_review_alert(
+                root_session_id, alert_id, status='resolved',
+                resolved_by=resolved_by, data_dir=data_dir)
+            if changed:
+                resolved.append(alert_id)
+    return resolved
+
+
 def _run_git(cwd: str, args: list[str]) -> subprocess.CompletedProcess[str] | None:
     """Run a read-only git command with a tight timeout, returning None on failure."""
     try:
@@ -796,6 +826,10 @@ def schedule_async_code_review(
                             'updated_at': time.time(),
                         },
                     )
+                    if resolve_covered_async_review_alerts(
+                            root_session_id, checked_files,
+                            resolved_by='async_review_clean', cwd=cwd):
+                        _bump_board_seq(board)
                     return
 
                 max_sev = (

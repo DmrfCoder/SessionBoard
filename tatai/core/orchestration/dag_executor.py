@@ -275,6 +275,9 @@ def _settle_node(store, node_id: str, out: Any, t0: float, t1: float) -> NodeSta
         if existing is None:
             return status
         telem_updates = _merge_missing_telemetry(existing, telem, t0, t1)
+        if any(n.parent_node_id == node_id for n in store.list_nodes(existing.run_id)):
+            telem_updates = {key: value for key, value in telem_updates.items()
+                             if key in ('started_at', 'finished_at')}
         if existing.receipt is not None:
             final_status = existing.status if existing.status in _TERMINAL else status
             if existing.status == NodeStatus.COMPLETED and status in (NodeStatus.FAILED, NodeStatus.CANCELED):

@@ -38,14 +38,18 @@ def _tool(name, description, schema):
     return {'name': name, 'description': description, 'inputSchema': schema}
 
 
+VERIFICATION_SCHEMA = _object({'command': _string(), 'exit_code': {'type': 'integer'},
+                              'passed_count': {'type': 'integer', 'minimum': 0},
+                              'failed_count': {'type': 'integer', 'minimum': 0}}, '')
+
+
 ORCHESTRATION_TOOLS = [
     _tool('tower_dispatch_tasks', 'Submit a task DAG; returns a handle without waiting for workers.',
           _object({'tasks': _array(TASK_SCHEMA, 1)}, 'tasks')),
     _tool('tower_submit_result', 'Submit a structured worker result.', _object({
         'status': _string('ok|failed|blocked|waiting'), 'summary': _string(),
-        'verification': _object({'command': _string(), 'exit_code': {'type': 'integer'},
-                                 'passed_count': {'type': 'integer', 'minimum': 0},
-                                 'failed_count': {'type': 'integer', 'minimum': 0}}, ''),
+        'verification': VERIFICATION_SCHEMA,
+        'verifications': _array(VERIFICATION_SCHEMA, 1),
         'evidence_refs': _array(), 'progress': _string(),
         'verdict': dict(_string('PASS|REVISE'), description='Review tasks only; required for successful review completion.'),
     }, 'status summary')),
@@ -81,11 +85,11 @@ _WORKER_ONLY_TOOLS = frozenset({'tower_submit_result'})
 _SHARED_TOOLS = frozenset({'tower_read_context'})
 
 
-def tools_for_context(*, is_team_session, is_coordinator):
+def tools_for_context(*, is_team_session, is_coordinator, allow_submit_result=False):
     if not is_team_session:
         return []
     if is_coordinator:
-        selected = [tool for tool in ORCHESTRATION_TOOLS if tool['name'] not in _WORKER_ONLY_TOOLS]
+        selected = [tool for tool in ORCHESTRATION_TOOLS if tool['name'] not in _WORKER_ONLY_TOOLS or allow_submit_result]
     else:
         selected = [tool for tool in ORCHESTRATION_TOOLS
                     if tool['name'] in _WORKER_ONLY_TOOLS or tool['name'] in _SHARED_TOOLS]
@@ -163,9 +167,9 @@ def _dispatch_errors(tasks):
     return errors
 
 
-def validate_tool_call(name, arguments, *, is_team_session, is_coordinator, task_kind=''):
+def validate_tool_call(name, arguments, *, is_team_session, is_coordinator, task_kind='', allow_submit_result=False):
     allowed = {tool['name']: tool for tool in tools_for_context(
-        is_team_session=is_team_session, is_coordinator=is_coordinator)}
+        is_team_session=is_team_session, is_coordinator=is_coordinator, allow_submit_result=allow_submit_result)}
     if not isinstance(name, str) or name not in allowed:
         return False, {'ok': False, 'error': 'permission_denied', 'validation_errors': [
             {'path': 'name', 'message': 'Tool not available in this authenticated role'}]}
@@ -205,17 +209,18 @@ class OrchestrationMCPServer:
     No worker execution or polling is performed in this stdio process.
     """
     def __init__(self, transport_invoker, *, step_token=None, is_team_session=None,
-                 is_coordinator=False, tools_provider=None):
+                 is_coordinator=False, tools_provider=None, allow_submit_result=False):
         self.transport_invoker = transport_invoker
         self.step_token = (os.environ.get('TOWER_TEAM_STEP_TOKEN', '')
                            if step_token is None else step_token)
         self.is_team_session = bool(self.step_token) and is_team_session is not False
         self.is_coordinator = bool(is_coordinator)
+        self.allow_submit_result = bool(allow_submit_result)
         self.tools_provider = tools_provider
 
     def _tools(self):
         local = tools_for_context(is_team_session=self.is_team_session,
-                                  is_coordinator=self.is_coordinator)
+                                  is_coordinator=self.is_coordinator, allow_submit_result=self.allow_submit_result)
         if not local or self.tools_provider is None:
             return local
         remote = self.tools_provider()
@@ -251,7 +256,7 @@ class OrchestrationMCPServer:
                 else:
                     name, arguments = params.get('name'), params.get('arguments', {})
                     valid, payload = validate_tool_call(name, arguments,
-                        is_team_session=self.is_team_session, is_coordinator=self.is_coordinator)
+                        is_team_session=self.is_team_session, is_coordinator=self.is_coordinator, allow_submit_result=self.allow_submit_result)
                     if valid and name not in {tool['name'] for tool in available}:
                         valid, payload = False, {'ok': False, 'error': 'permission_denied'}
                     if valid:

@@ -639,5 +639,73 @@ class PolicyTests(unittest.TestCase):
                     self.assertNotIn(role, source)
 
 
+class StewardResultCapabilityTests(unittest.TestCase):
+    def test_coordinator_capability_schema_and_server(self):
+        payload = dict(status='ok', summary='done', verifications=[
+            dict(command='test a', exit_code=0), dict(command='test b', exit_code=0)])
+        for allowed in (False, True):
+            with self.subTest(allowed=allowed):
+                names = {t['name'] for t in tools_for_context(
+                    is_team_session=True, is_coordinator=True, allow_submit_result=allowed)}
+                self.assertEqual('tower_submit_result' in names, allowed)
+                invoker = Mock(return_value={'ok': True})
+                server = OrchestrationMCPServer(invoker, step_token='scoped', is_coordinator=True,
+                                                allow_submit_result=allowed)
+                result = server.handle(request('tools/call', dict(name='tower_submit_result',
+                                                                  arguments=payload)))
+                self.assertEqual(result['result']['isError'], not allowed)
+                self.assertEqual(invoker.called, allowed)
+        for extra in (dict(verification=dict(command='legacy', exit_code=0)),
+                      dict(verifications=[]), dict(verifications=[dict(exit_code=True)])):
+            item = dict(status='ok', summary='done', **extra)
+            valid, _ = validate_tool_call('tower_submit_result', item, is_team_session=True,
+                                         is_coordinator=True, allow_submit_result=True)
+            self.assertEqual(valid, 'verification' in extra)
+        self.assertEqual(tools_for_context(is_team_session=False, is_coordinator=True,
+                                           allow_submit_result=True), [])
+
+    def test_desktop_role_capability_and_ticket_revocation(self):
+        from tatai.core.orchestration import desktop_auth as auth
+        auth.reset_for_tests()
+        self.addCleanup(auth.reset_for_tests)
+        for cid, coordinator, allowed in [('ordinary', True, False), ('steward', True, True),
+                                          ('worker', False, False)]:
+            auth.register_active_conversation(cid, cid + '-token', is_coordinator=coordinator,
+                                               allow_submit_result=allowed)
+            ok, ticket, _ = auth.mint_call_ticket(cid, action='submit_result')
+            self.assertEqual(ok, not coordinator or allowed)
+            if ticket:
+                self.assertEqual(auth.consume_call_ticket(ticket, expected_action='submit_result'), cid + '-token')
+                self.assertIsNone(auth.consume_call_ticket(ticket))
+            ok, _, _ = auth.mint_call_ticket(cid, action='dispatch_tasks')
+            self.assertEqual(ok, coordinator)
+        ok, ticket, _ = auth.mint_call_ticket('steward', action='submit_result')
+        self.assertTrue(ok)
+        auth.unregister_step_token('steward-token')
+        self.assertIsNone(auth.consume_call_ticket(ticket))
+
+    def test_legacy_token_table_migrates_and_capability_is_scoped(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / 'orchestration.sqlite3'
+            with sqlite3.connect(db_path) as db:
+                db.execute('CREATE TABLE orch_step_tokens (token TEXT PRIMARY KEY, run_id TEXT, '
+                           'root_session_id TEXT, node_id TEXT, role_id TEXT, is_coordinator INTEGER, '
+                           'expires_at REAL, revoked INTEGER, created_at REAL)')
+                db.execute("INSERT INTO orch_step_tokens VALUES ('legacy','r','root',NULL,'lead',1,9999999999,0,0)")
+            for _ in range(2):
+                with closing(OrchestrationStore(db_path)) as store:
+                    self.assertFalse(store.validate_step_token('legacy')['allow_submit_result'])
+            with closing(OrchestrationStore(db_path)) as store:
+                store.create_run(RunRecord('r', 'root', coordinator_role='lead'))
+                for allowed in (False, True):
+                    token = store.issue_step_token('r', role_id='lead', is_coordinator=True,
+                                                   allow_submit_result=allowed)
+                    self.assertIs(store.validate_step_token(token)['allow_submit_result'], allowed)
+                    self.assertEqual('tower_submit_result' in {
+                        t['name'] for t in bridge.control_tools(token, data_dir=tmp)['tools']},
+                        allowed)
+
+
 if __name__ == '__main__':
     unittest.main()
