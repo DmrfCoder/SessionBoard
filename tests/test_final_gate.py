@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from tatai.core import final_gate, goal_anchor, teams, turn_triggers, worktree_integrator
+from tatai.core import final_gate, goal_anchor, team_policy, teams, turn_triggers, worktree_integrator
 
 
 def passing_verdict():
@@ -1401,3 +1401,44 @@ class FinalGateTests(unittest.TestCase):
             cmd = run_proc.call_args.args[0]
             self.assertEqual(json.loads(cmd[cmd.index('--json-schema') + 1]), custom_schema)
         self.assertEqual(res_c, {'verdict': 'ALERT'})
+
+
+class FinalGateHostAuthTests(unittest.TestCase):
+    def setUp(self):
+        team_policy.clear_host_auth_unavailable()
+        self.addCleanup(team_policy.clear_host_auth_unavailable)
+
+    def test_known_unauthed_claude_is_not_a_timeout_fallback(self):
+        target = {'host': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'low'}
+        with patch.object(final_gate.claude_launch, 'resolve_claude', return_value='/bin/claude'), \
+             patch.object(final_gate.claude_launch, 'is_trusted', return_value=True):
+            self.assertEqual(final_gate._resolve_timeout_fallback(target, cwd='/unused')['host'], 'claude')
+            team_policy.mark_host_auth_unavailable('claude')
+            self.assertIsNone(final_gate._resolve_timeout_fallback(target, cwd='/unused'))
+            with patch.object(final_gate, 'run_readonly_structured_call',
+                              side_effect=subprocess.TimeoutExpired('cli', 60)) as call:
+                result = final_gate.evaluate(target, '/unused', user_goal='', items=[], receipts=[],
+                                             workspace_status=[], draft='done')
+            self.assertEqual(result['verdict'], 'ERROR')
+            call.assert_called_once()
+
+    def test_auth_error_cools_personal_host_but_not_aiden(self):
+        args = dict(user_goal='', items=[], receipts=[], workspace_status=[], draft='done')
+        for target in ({'host': 'claude', 'model': 'sonnet', 'effort': 'low'},
+                       {'host': 'codex', 'model': 'aiden_gw/gpt-6.1-sol',
+                        'model_provider': 'aiden_gw', 'effort': 'low'}):
+            with patch.object(final_gate, 'run_readonly_structured_call',
+                              side_effect=final_gate.GateProcessError('failed', stderr_tail='Not logged in')):
+                result = final_gate.evaluate(target, '/unused', allow_fallback=False, **args)
+            self.assertEqual(result['verdict'], 'ERROR')
+        self.assertTrue(team_policy.host_auth_unavailable('claude'))
+        self.assertFalse(team_policy.host_auth_unavailable('codex'))
+
+    def test_known_unauthed_claude_is_not_selected_auto_or_explicit(self):
+        team_policy.mark_host_auth_unavailable('claude')
+        with patch.object(final_gate, '_codex_cli_available', return_value=False), \
+             patch.object(final_gate.claude_launch, 'resolve_claude', return_value='/bin/claude'), \
+             patch.object(final_gate.claude_launch, 'is_trusted', return_value=True):
+            for host in ('auto', 'claude'):
+                target = final_gate.resolve_gate_target({'final_gate': {'host': host}}, '/unused')
+                self.assertNotEqual(target['host'], 'claude')

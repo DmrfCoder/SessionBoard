@@ -604,6 +604,7 @@ class AsyncReviewLifecycleTests(unittest.TestCase):
         meta = entries[0]['meta']
         self.assertEqual(meta['kind'], 'async_review_alert')
         self.assertEqual(meta['alert_id'], job_id)
+        self.assertEqual(meta['head_sha'], 'abc')
         self.assertEqual(meta['status'], 'open')
         self.assertEqual(meta['severity'], 'P0')
         self.assertEqual(meta['reviewer_host'], 'antigravity')
@@ -616,6 +617,22 @@ class AsyncReviewLifecycleTests(unittest.TestCase):
         self.assertEqual(meta['reviewer_harness'], 'app')
         self.assertEqual(meta['initial_reviewer_host'], 'claude')
         self.assertEqual([a['status'] for a in meta['attempts']], ['error', 'ok'])
+
+    def test_auth_failure_cools_personal_host_and_subsequent_selection_skips_it(self):
+        team_policy.clear_host_auth_unavailable()
+        self.addCleanup(team_policy.clear_host_auth_unavailable)
+        targets = [
+            {'host': 'claude', 'model': 'sonnet', 'reviewer_family': 'claude'},
+            {'host': 'antigravity', 'model': 'gemini-4-neon-medium', 'reviewer_family': 'gemini'},
+        ]
+        self._run_candidates(targets, [RuntimeError('Not logged in · Please run /login'),
+                                     {'verdict': 'CLEAN', 'summary': 'ok', 'findings': []}])
+        self.assertTrue(team_policy.host_auth_unavailable('claude'))
+        with patch.object(async_code_review, '_claude_target_available', return_value=True):
+            target = async_code_review.select_reviewer_target(
+                '/test/repo', writer_models=[('gpt-6.2-sol', 'codex')])
+        self.assertEqual(target['host'], 'antigravity')
+        self.assertEqual(target['fallback_targets'], [])
 
     def _run_candidates(self, targets, call):
         target = dict(targets[0], fallback_targets=targets[1:], writer_families=['codex'])
@@ -782,6 +799,92 @@ class AsyncReviewLifecycleTests(unittest.TestCase):
         self.assertEqual(state['async_review_state']['cancel_reason'], 'new_turn')
         self.assertEqual(teams.list_ledger_entries(self.root_sid, data_dir=self.data_dir), [])
         self.assertEqual(self.board.bumps, 0)
+
+
+class ReviewCausalMetadataAndAuthTests(unittest.TestCase):
+    def setUp(self):
+        team_policy.clear_host_auth_unavailable()
+        self.addCleanup(team_policy.clear_host_auth_unavailable)
+
+    def test_explicit_auth_errors_only_and_bounded_expiring_cooldown(self):
+        for text in ('Not logged in · Please run /login', 'AUTHENTICATION_ERROR',
+                     'not authenticated', 'Login Required', 'Invalid API Key'):
+            self.assertTrue(team_policy.is_host_auth_unavailable_error(text))
+        for text in ('timeout', 'rate limit', 'network unavailable', 'invalid request',
+                     'authentication_errorish', None):
+            self.assertFalse(team_policy.is_host_auth_unavailable_error(text))
+        self.assertEqual(team_policy.mark_host_auth_unavailable(' Claude ', now=10,
+                                                               cooldown_seconds=20), 30)
+        self.assertTrue(team_policy.host_auth_unavailable('claude', now=29))
+        self.assertFalse(team_policy.host_auth_unavailable('claude', now=30))
+        self.assertFalse(team_policy.host_auth_unavailable('claude', now=0))
+        self.assertEqual(team_policy.mark_host_auth_unavailable('claude', now=10,
+                                                               cooldown_seconds=9999), 1810)
+        team_policy.clear_host_auth_unavailable('CLAUDE')
+        self.assertFalse(team_policy.host_auth_unavailable('claude', now=11))
+
+    def test_unresolved_paths_and_checked_files_fallback(self):
+        alert = {'findings': [
+            {'severity': 'P0', 'file': './a.py'},
+            {'severity': 'P1', 'file': 'dir\\b.py'},
+            {'severity': 'P1', 'file': 'fixed.py', 'resolved': True},
+            {'severity': 'P2', 'file': 'minor.py'},
+            {'severity': 'P0', 'file': ' '}, None], 'checked_files': ['./legacy.py']}
+        self.assertEqual(async_code_review.alert_unresolved_files(alert), {'a.py', 'dir/b.py'})
+        self.assertEqual(async_code_review.alert_unresolved_files(
+            {'findings': [{'severity': 'P1', 'file': '', 'resolved': False}],
+             'checked_files': ['./legacy.py']}), {'legacy.py'})
+        self.assertEqual(async_code_review.alert_unresolved_files({}), set())
+
+    def test_real_git_dirty_unmerged_and_merged_paths_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertIsNone(async_code_review.active_unmerged_workspace_files(tmp))
+            def git(*args):
+                return subprocess.run(['git', '-C', tmp, *args], capture_output=True,
+                                      text=True, check=True).stdout.strip()
+            git('init', '-b', 'main')
+            git('config', 'user.email', 'test@example.invalid')
+            git('config', 'user.name', 'Test')
+            (root / 'tracked.py').write_text('base')
+            git('add', '.')
+            git('commit', '-m', 'base')
+            self.assertIsNone(async_code_review.active_unmerged_workspace_files(tmp))
+            self.assertEqual(async_code_review.active_unmerged_workspace_files(
+                tmp, include_unmerged_commits=False), set())
+            git('checkout', '-b', 'slice')
+            (root / 'branch.py').write_text('new')
+            git('add', '.')
+            git('commit', '-m', 'branch')
+            (root / 'tracked.py').write_text('dirty')
+            (root / 'untracked.py').write_text('new')
+            (root / 'staged.py').write_text('staged')
+            git('add', 'staged.py')
+            expected = {'tracked.py', 'untracked.py', 'staged.py'}
+            self.assertEqual(async_code_review.active_unmerged_workspace_files(
+                tmp, base_ref='main'), expected | {'branch.py'})
+            self.assertEqual(async_code_review.active_unmerged_workspace_files(
+                tmp, include_unmerged_commits=False), expected)
+            self.assertIsNone(async_code_review.active_unmerged_workspace_files(tmp, base_ref='missing'))
+            git('add', '.')
+            git('commit', '-m', 'finish')
+            git('checkout', 'main')
+            git('merge', '--ff-only', 'slice')
+            git('checkout', 'slice')
+            self.assertEqual(async_code_review.active_unmerged_workspace_files(tmp, base_ref='main'), set())
+            git('update-ref', 'refs/remotes/test/main', git('rev-parse', 'main'))
+            git('config', 'branch.slice.remote', '.')
+            git('config', 'branch.slice.merge', 'refs/heads/main')
+            self.assertEqual(async_code_review.active_unmerged_workspace_files(tmp), set())
+            with patch.object(async_code_review, '_run_git', return_value=None):
+                self.assertIsNone(async_code_review.active_unmerged_workspace_files(tmp))
+            real_run = async_code_review._run_git
+            def fail_diff(cwd, args):
+                return None if args[0] == 'diff' else real_run(cwd, args)
+            with patch.object(async_code_review, '_run_git', side_effect=fail_diff):
+                self.assertIsNone(async_code_review.active_unmerged_workspace_files(tmp, base_ref='main'))
+        self.assertIsNone(async_code_review.active_unmerged_workspace_files(''))
+        self.assertIsNone(async_code_review.active_unmerged_workspace_files('/nonexistent-test-workspace'))
 
 
 if __name__ == '__main__':

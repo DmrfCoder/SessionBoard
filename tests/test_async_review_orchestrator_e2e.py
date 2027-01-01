@@ -77,6 +77,43 @@ class SimplifiedGateAndAsyncReviewE2ETests(unittest.TestCase):
             p.stop()
         self._tmp.cleanup()
 
+    def test_historical_alert_causal_scope_is_read_only_and_fail_closed(self):
+        sid = 'causal-test'
+        alert = dict(kind='async_review_alert', status='open', turn_seq=1,
+                     findings=[dict(severity='P1', file='app.py')])
+        entries = [dict(seq=2, meta=alert)]
+        def check(**kwargs):
+            with patch.object(teams, 'get_team_session', return_value={'state': {}}), \
+                    patch.object(teams, 'list_ledger_entries', return_value=entries):
+                return team_orchestrator._blocking_async_review(sid, **kwargs)
+        self.assertTrue(check())
+        self.assertTrue(check(cwd=str(self.repo), turn_start_seq=2))
+        # No upstream: a known integration target proves the old findings left no branch delta.
+        base = _git(self.repo, 'rev-parse', 'HEAD')
+        self.assertFalse(check(cwd=str(self.repo), turn_start_seq=10, base_ref=base))
+        self.assertTrue(check(cwd=str(self.repo), turn_start_seq=10))
+        self.assertTrue(check(cwd=str(self.repo), turn_start_seq=10, base_ref=base, current_turn_files=['app.py']))
+        (self.repo / 'app.py').write_text('VAL=2')
+        self.assertTrue(check(cwd=str(self.repo), turn_start_seq=10, base_ref=base))
+        _git(self.repo, 'add', '.'); _git(self.repo, 'commit', '-m', 'new branch write')
+        self.assertTrue(check(cwd=str(self.repo), turn_start_seq=10, base_ref=base))
+        entries.append(dict(seq=5, meta={'worktree_deploy_settled': True}))
+        self.assertFalse(check(cwd=str(self.repo), turn_start_seq=10))
+        (self.repo / 'app.py').write_text('VAL=3')
+        self.assertTrue(check(cwd=str(self.repo), turn_start_seq=10))
+        non_git = self.root / 'nongit'; non_git.mkdir()
+        self.assertTrue(check(cwd=str(non_git), turn_start_seq=10))
+        self.assertEqual(alert['status'], 'open')
+
+    def test_worktree_base_ref_rejects_self_head_and_unmanaged(self):
+        from tatai.web.handlers import worktree
+        checkout = dict(managed_by_tower=True, branch_name='slice', base_ref='main', meta={})
+        for changes, expected in [({}, 'main'), ({'base_ref': 'HEAD'}, None),
+                                  ({'base_ref': 'slice'}, None), ({'managed_by_tower': False}, None),
+                                  ({'meta': {'default_target_branch': 'integration'}}, 'integration')]:
+            with patch.object(worktree, 'bound_worktree', return_value=dict(checkout, **changes)):
+                self.assertEqual(team_orchestrator._worktree_integration_base_ref(self.board, 'sid'), expected)
+
     def _init_session(self, sid: str, cfg=None):
         team_cfg = dict(cfg or teams.tiered_dev_preset(), entry_role='2-2', entry_role_pinned=True)
         teams.enable_team_session(sid, team_cfg)

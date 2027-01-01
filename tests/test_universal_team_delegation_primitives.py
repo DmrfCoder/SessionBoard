@@ -20,6 +20,49 @@ def role(key, **extra):
 
 
 class UniversalDelegationTests(unittest.TestCase):
+    def test_nested_structured_contracts(self):
+        from tatai.core.orchestration.delegation_runtime import extract_spec_contract
+        spec = dict(slices=[dict(scope='src/a.py, src/b.py', files=['src/a.py'],
+                                verify_cmd='make lint;;make test')],
+                    milestones={'first': [dict(scope_paths=['src/c.py'])],
+                                'second': dict(slices=[dict(files=['src/d.py'],
+                                                           verify_commands=['make test'])])})
+        contract = extract_spec_contract(json.dumps(spec))
+        self.assertEqual(contract['file_boundaries'], ['src/a.py', 'src/b.py', 'src/c.py', 'src/d.py'])
+        self.assertEqual(contract['verify_commands'], ['make lint', 'make test'])
+        self.assertEqual(extract_spec_contract(json.dumps({'summary': 'scope src/evil.py'})),
+                         dict(file_boundaries=[], verify_commands=[]))
+
+    def test_structured_test_command_equivalence_is_fail_closed(self):
+        from tatai.core.orchestration.delegation_runtime import match_verified_commands as match
+        locked = 'python3 -m unittest tests/test_one.py tests/test_two.py'
+        actual = '/opt/python/bin/python3.14 -B scripts/run_isolated.py service tests/test_one.py tests/test_two.py'
+        receipt = lambda command, **kw: dict(command=command, exit_code=0, **kw)
+        self.assertEqual(match([locked], [receipt(actual)]), [locked])
+        self.assertEqual(match([locked], [receipt('env KEY=value ' + actual)]), [locked])
+        for command in (actual.replace(' tests/test_two.py', ''), actual + ' -k selected',
+                        actual + ' -run Selected', actual + " '"):
+            with self.subTest(command=command):
+                self.assertEqual(match([locked], [receipt(command)]), [])
+        self.assertEqual(match([locked], [dict(command=actual, exit_code=1)]), [])
+        self.assertEqual(match([locked], [receipt(actual, failed_count=1)]), [])
+        self.assertEqual(match(['go test -race ./...'], [receipt('/usr/bin/go test ./...')]), [])
+        self.assertEqual(match(['go test -race ./...'], [receipt('/usr/bin/go test -race ./...')]), ['go test -race ./...'])
+        self.assertEqual(match(['go test ./...'], [receipt('go test ./... -run Selected')]), [])
+        for locked_cmd, executed in [
+                ('go test -count=2 ./...', 'go test -count=1 ./...'),
+                ('npx vitest tests/a.test.js --strict', 'npx vitest tests/a.test.js'),
+                ('make test', 'make test --grep selected'),
+                ('python3 -m pytest tests/test_one.py', 'python3 -m pytest tests/test_one.py -m slow'),
+                ('python3 -m unittest -q tests/test_one.py', 'python3 -m unittest tests/test_one.py')]:
+            with self.subTest(locked=locked_cmd, executed=executed):
+                self.assertEqual(match([locked_cmd], [receipt(executed)]), [])
+        self.assertEqual(match(['python3 -m unittest tests.test_one'],
+                              [receipt('python3.14 -B -m unittest -v tests/test_one.py')]),
+                         ['python3 -m unittest tests.test_one'])
+        self.assertEqual(match(['python3 -m unittest'], [receipt(actual)]), [])
+        self.assertEqual(match(['python3 -m unittest'], [receipt('/opt/bin/python3.14 -B -m unittest -v')]), ['python3 -m unittest'])
+
     def test_boundary_absolute_paths_workspace_roots_and_symlink_are_safe(self):
         from tatai.core.orchestration.delegation_runtime import detect_steward_boundary_violation as check
         with tempfile.TemporaryDirectory() as tmp:

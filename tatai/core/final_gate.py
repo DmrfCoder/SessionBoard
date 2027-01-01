@@ -318,14 +318,17 @@ def resolve_gate_target(
     if host == 'auto':
         if _codex_cli_available():
             host = 'codex'
-        elif cwd and claude_launch.resolve_claude() and (
+        elif not team_policy.host_auth_unavailable('claude') and cwd and claude_launch.resolve_claude() and (
             claude_launch.is_trusted(cwd) or claude_launch.auto_trust_folder(cwd)
         ):
             host = 'claude'
         else:
             host = 'codex'
+    auth_fallback = host == 'claude' and team_policy.host_auth_unavailable(host)
+    if auth_fallback:
+        host = 'codex' if _codex_cli_available() else 'antigravity'
     effort = 'medium' if host == 'antigravity' else 'low'
-    model = config['model']
+    model = '' if auth_fallback else config['model']
     if host == 'antigravity' and model in {'gemini-4-neon-high', 'gemini-4-neon-xhigh'}:
         model = 'gemini-4-neon-medium'
     default_model = {
@@ -1325,7 +1328,7 @@ def _resolve_timeout_fallback(target, *, cwd='', coordinator_host=None, team_cfg
     allow_coordinator = target.get('same_family_fallback')
 
     def permitted(candidate):
-        return candidate != coordinator_host or allow_coordinator
+        return (candidate != coordinator_host or allow_coordinator) and not team_policy.host_auth_unavailable(candidate)
 
     def compact(candidate, model):
         return {
@@ -1581,6 +1584,8 @@ def evaluate(
                 telemetry['timed_out'] = True
                 detail = _gate_error_detail(exc, attempt_target, attempt)
                 errors.append(detail)
+                if not _is_aiden_channel_target(attempt_target) and team_policy.is_host_auth_unavailable_error(detail):
+                    team_policy.mark_host_auth_unavailable(attempt_target['host'], detail)
                 if stop_event is not None and stop_event.is_set():
                     raise InterruptedError('协同任务已停止') from exc
                 if allow_fallback and _is_aiden_target(attempt_target) and aiden_hops < 2:
@@ -1599,6 +1604,8 @@ def evaluate(
             except (app_server_bridge.BridgeError, OSError, ValueError, RuntimeError) as exc:
                 detail = _gate_error_detail(exc, attempt_target, attempt)
                 errors.append(detail)
+                if not _is_aiden_channel_target(attempt_target) and team_policy.is_host_auth_unavailable_error(detail):
+                    team_policy.mark_host_auth_unavailable(attempt_target['host'], detail)
                 is_queue_err = getattr(app_server_bridge, 'is_aiden_queue_or_quota_error', None)
                 if (
                     allow_fallback

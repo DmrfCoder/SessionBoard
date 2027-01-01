@@ -68,6 +68,82 @@ class OrchestrationIntegrationTests(unittest.TestCase):
     def invoke(self, name, arguments, token=None):
         return bridge.invoke_control(token or self.token, name, arguments)
 
+    def test_finalize_preview_and_paused_authority_preserve_gate(self):
+        for gate in (DeliveryState.PREVIEW_PENDING_REVIEW, DeliveryState.PAUSED_NEEDS_HUMAN,
+                     DeliveryState.BLOCKED_BY_REVIEW):
+            with closing(self.store()) as store:
+                store.create_run(RunRecord(self.sid + ':current', self.sid, status=RunStatus.RUNNING,
+                                           delivery_state=gate))
+            run = bridge.finalize_turn_run(self.sid, None, outcome='completed')
+            self.assertEqual(run.delivery_state, gate)
+            if gate == DeliveryState.PREVIEW_PENDING_REVIEW:
+                self.assertEqual(run.status, RunStatus.COMPLETED)
+            run = bridge.finalize_turn_run(self.sid, '', outcome='failed')
+            self.assertEqual(run.status, RunStatus.FAILED)
+            if gate != DeliveryState.PREVIEW_PENDING_REVIEW:
+                self.assertEqual(run.delivery_state, gate)
+            with closing(self.store()) as store:
+                store._db.execute('DELETE FROM orch_runs WHERE run_id=?', (run.run_id,))
+                store._db.commit()
+
+    def test_cow_prompt_rebind_preserves_main_repository_prohibition(self):
+        text = 'work /parent/repo; forbidden /main/repo'
+        rebound = team_orchestrator._cow_slice_prompt(text, '/parent/repo', '/isolated/repo', main_root='/main/repo')
+        self.assertIn('work /isolated/repo', rebound)
+        self.assertIn('forbidden /main/repo', rebound)
+        self.assertIn('严禁读写共享父工作区：/parent/repo', rebound)
+        unchanged = team_orchestrator._cow_slice_prompt(text, '/main/repo', '/isolated/repo', main_root='/main/repo')
+        self.assertIn('forbidden /main/repo', unchanged)
+
+    def test_managed_wave_waits_for_authoritative_turn_finalization(self):
+        from tatai.core.orchestration.state_machine import advance_run
+        run_id = self.sid + ':managed'
+        with closing(self.store()) as store:
+            store.create_run(RunRecord(run_id, self.sid, meta={'turn_lifecycle_managed': True}))
+            store.add_nodes(run_id, [TaskNode('wave-done', status=NodeStatus.COMPLETED)])
+            self.assertEqual(advance_run(store, run_id).status, RunStatus.RUNNING)
+            store.add_nodes(run_id, [TaskNode('wave-failed', status=NodeStatus.FAILED),
+                                     TaskNode('dependent', deps=['wave-failed']),
+                                     TaskNode('residual', status=NodeStatus.RUNNING)])
+            self.assertEqual(advance_run(store, run_id).status, RunStatus.RUNNING)
+            self.assertEqual(store.get_node('dependent').status, NodeStatus.CANCELED)
+        run = bridge.finalize_turn_run(self.sid, 'managed', outcome='completed')
+        self.assertEqual(run.status, RunStatus.COMPLETED)
+        self.assertEqual(run.delivery_state, DeliveryState.VERIFIED_DELIVERABLE)
+        self.assertTrue(run.meta['turn_settled'])
+        with closing(self.store()) as store:
+            self.assertEqual(store.get_node('residual').status, NodeStatus.CANCELED)
+        self.assertIsNone(bridge.finalize_turn_run(self.sid, 'missing', outcome='completed'))
+
+    def test_turn_finalization_outcomes_and_gates(self):
+        for outcome, expected in [('failed', RunStatus.FAILED), ('stopped', RunStatus.CANCELED),
+                                  ('awaiting_async', RunStatus.AWAITING_ASYNC),
+                                  ('paused_checkpoint', RunStatus.PAUSED)]:
+            with closing(self.store()) as store:
+                run_id = self.sid + ':' + outcome
+                store.create_run(RunRecord(run_id, self.sid))
+                store.add_nodes(run_id, [TaskNode('node-' + outcome, status=NodeStatus.RUNNING)])
+            run = bridge.finalize_turn_run(self.sid, outcome, outcome=outcome, error='e' * 600)
+            self.assertEqual(run.status, expected)
+            self.assertEqual(len(run.meta['turn_error']), 500)
+            with closing(self.store()) as store:
+                expected_node = NodeStatus.FAILED if outcome == 'failed' else NodeStatus.CANCELED if outcome == 'stopped' else NodeStatus.RUNNING
+                self.assertEqual(store.get_node('node-' + outcome).status, expected_node)
+        for gate in (DeliveryState.BLOCKED_BY_REVIEW, DeliveryState.PREVIEW_PENDING_REVIEW,
+                     DeliveryState.PAUSED_NEEDS_HUMAN):
+            with closing(self.store()) as store:
+                store.create_run(RunRecord(self.sid + ':' + gate.value, self.sid, delivery_state=gate))
+            run = bridge.finalize_turn_run(self.sid, gate.value, outcome='completed')
+            self.assertEqual(run.delivery_state, gate)
+
+    def test_unmanaged_wave_retains_terminal_transitions(self):
+        from tatai.core.orchestration.state_machine import advance_run
+        with closing(self.store()) as store:
+            store.add_nodes(self.run_id, [TaskNode('plain-completed', status=NodeStatus.COMPLETED)])
+            self.assertEqual(advance_run(store, self.run_id).status, RunStatus.COMPLETED)
+            store.add_nodes(self.run_id, [TaskNode('plain-failed', status=NodeStatus.FAILED)])
+            self.assertEqual(advance_run(store, self.run_id).status, RunStatus.FAILED)
+
     def test_cancel_pending_dispatch_and_transitive_dependents_is_run_scoped(self):
         with closing(self.store()) as store:
             store.add_nodes(self.run_id, [TaskNode('blocked'), TaskNode('child', deps=['blocked']),
@@ -805,6 +881,9 @@ class OrchestrationIntegrationTests(unittest.TestCase):
                              [NodeStatus.CANCELED, NodeStatus.CANCELED, NodeStatus.COMPLETED])
             node = store.list_nodes(new_id)[0]
             self.assertEqual((node.input_tokens, node.cached_input_tokens, node.duration_ms), (1200, 200, 123))
+        with closing(self.store()) as store:
+            self.assertEqual(store.get_run(new_id).status, RunStatus.RUNNING)
+        bridge.finalize_turn_run(self.sid, 'new', outcome='completed')
         self.assertEqual(bridge.cancel_stale_runs(self.sid, keep_run_id=new_id), [])
         for raw, cache, expected in ((1000, 900, 1000), (100, 900, 1000)):
             tele = bridge._extract_node_telemetry({'usage': {'input_tokens': raw, 'cached_input_tokens': cache}}, {}, 1, 2)
@@ -1253,6 +1332,152 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         (self.workspace / 'same').write_text('base\n')
         self.git('add', '-A')
         self.git('commit', '-qm', 'initial')
+
+    def test_dag_cow_merge_reattributes_only_successful_physical_writes(self):
+        self.init_git()
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict):
+                self.git('reset', '--hard', 'HEAD'); self.git('clean', '-fd')
+                cfg = dict(self.cfg, auto_chain=False, auto_steward_handoff=False,
+                           orchestration_control_enabled=True, orchestration_cow_enabled=True)
+                next(r for r in cfg['roles'] if r['id'] == 'coder')['permission_mode'] = 'write'
+                teams.enable_team_session(self.sid, cfg)
+                teams.update_team_state(self.sid, sticky_role_id=None, sticky_role_source=None, final_gate_state=None)
+                lead_calls, captured, sub_results = [], [], []
+                original = bridge.execute_structured_dag
+                original_step = team_orchestrator._execute_role_step
+                def step(*args, **kw):
+                    result = original_step(*args, **kw)
+                    if args[3].get('_orch_cwd'): sub_results.append(result)
+                    return result
+                def dag(*args, **kw):
+                    result = original(*args, **kw); captured.append(result); return result
+                def worker(role, prompt, instruction):
+                    if role['id'] == 'lead':
+                        lead_calls.append(True)
+                        if len(lead_calls) == 1:
+                            token = bridge.current_control_env()['TOWER_TEAM_STEP_TOKEN']
+                            tasks = [dict(id=key, target_role='coder', task_kind='code',
+                                          side_effect_class='local_isolated_write', scope_paths=[key + '.txt'],
+                                          brief=key) for key in ('left', 'right')]
+                            tasks.append(dict(id='check', target_role='coder', task_kind='ops',
+                                              side_effect_class='read_only_idempotent', depends_on=['left', 'right'], brief='check'))
+                            self.assertTrue(bridge.invoke_control(token, 'tower_dispatch_tasks', {'tasks': tasks})['ok'])
+                            return '执行依赖链', self.sid
+                        return '已核对执行回执', self.sid
+                    if role.get('action_mode') == 'code':
+                        cwd = role.get('_orch_cwd')
+                        env = bridge.current_control_env()
+                        with closing(self.store()) as store:
+                            self.assertEqual(store.get_run(env['TOWER_TEAM_RUN_ID']).status, RunStatus.RUNNING)
+                        self.assertTrue(cwd)
+                        self.assertIn('独立 CoW 切片工作区：' + cwd, prompt)
+                        self.assertIn('严禁读写共享父工作区：' + str(self.workspace), prompt)
+                        key = instruction.splitlines()[0]
+                        (Path(cwd) / (key + '.txt')).write_text(key)
+                        if conflict:
+                            (Path(cwd) / 'tests').mkdir(exist_ok=True)
+                            (Path(cwd) / 'tests/test_shared.py').write_text(key)
+                    return '测试通过', 'worker-' + role['id']
+                with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None), \
+                        patch.object(bridge, 'execute_structured_dag', side_effect=dag), \
+                        patch.object(team_orchestrator, '_execute_role_step', side_effect=step):
+                    team_orchestrator.start_team_turn(self.board, self.sid, prompt='DAG CoW', worker_executor=worker)
+                    deadline = time.monotonic() + 10
+                    while team_orchestrator.is_team_run_active(self.sid) and time.monotonic() < deadline:
+                        time.sleep(.02)
+                self.assertFalse(team_orchestrator.is_team_run_active(self.sid))
+                self.assertTrue(captured, teams.get_team_session(self.sid)['state'])
+                outcome = captured[0]
+                self.assertIsNotNone(outcome['integration'])
+                self.assertEqual(outcome['integration'].ok, not conflict)
+                self.assertEqual(len(outcome['slice_changed_files']), 2)
+                if conflict:
+                    self.assertEqual((self.workspace / 'same').read_text(), 'base\n')
+                    self.assertFalse((self.workspace / 'left.txt').exists())
+                    self.assertFalse((self.workspace / 'tests/test_shared.py').exists())
+                else:
+                    self.assertEqual((self.workspace / 'left.txt').read_text(), 'left')
+                    self.assertEqual((self.workspace / 'right.txt').read_text(), 'right')
+                self.assertEqual(len(sub_results), 2)
+                for result in sub_results:
+                    meta = result['reply_meta']
+                    json.dumps(meta['parallel_integration'])
+                    self.assertEqual(meta['parallel_integration']['ok'], not conflict)
+                    if conflict:
+                        self.assertEqual(meta['step_status'], 'blocked')
+                    else:
+                        self.assertIn(meta['slice_label'] + '.txt', result['scoped_changed_files'])
+                with closing(self.store()) as store:
+                    run = bridge._latest_run(store, self.sid)
+                    self.assertTrue(run.meta['turn_settled'])
+                    self.assertFalse(any(n.status == NodeStatus.RUNNING for n in store.list_nodes(run.run_id)))
+
+    def test_shell_write_then_commit_remains_physical_boundary_evidence(self):
+        self.init_git()
+        (self.workspace / 'src').mkdir()
+        (self.workspace / 'src/a.py').write_text('a=0')
+        (self.workspace / 'src/b.py').write_text('b=0')
+        self.git('add', '.'); self.git('commit', '-qm', 'files')
+        coder = dict(next(r for r in self.cfg['roles'] if r['id'] == 'coder'), permission_mode='write')
+        def worker(role, prompt, instruction):
+            (self.workspace / 'src/b.py').write_text('b=1')
+            self.git('add', '.'); self.git('commit', '-qm', 'shell write')
+            return '测试通过', 'shell-worker'
+        result = team_orchestrator._execute_role_step(self.board, self.sid, self.cfg, coder,
+            '实现 a', worker_executor=worker, scope_paths=['src/a.py'], root_req_id='shell-test')
+        self.assertIn('src/b.py', result['reply_meta']['disk_diff_files'])
+        evidence = team_orchestrator._chunk_boundary_evidence(result, repair_cwd=str(self.workspace),
+            gate_cwd=str(self.workspace), isolated_slice=False, sibling_scopes=[], uncommitted=[],
+            prior_written_files=['src/b.py'], contract_boundaries=['src/a.py', 'src/b.py'])
+        self.assertIn('src/b.py', evidence)
+        self.assertEqual(team_orchestrator.delegation_runtime.detect_steward_boundary_violation(
+            evidence, ['src/a.py'], cwd=str(self.workspace)), ['src/b.py'])
+
+    def test_managed_checkout_prompt_uses_slice_directory(self):
+        from tatai.web.handlers import worktree
+        slice_dir = Path(self.temp.name) / 'slice'; slice_dir.mkdir()
+        main_dir = Path(self.temp.name) / 'main'; main_dir.mkdir()
+        checkout = dict(managed_by_tower=True, status='active', worktree_path=str(self.workspace),
+                        repo_root=str(main_dir), meta={})
+        coder = dict(next(r for r in self.cfg['roles'] if r['id'] == 'coder'),
+                     permission_mode='write', _orch_cwd=str(slice_dir))
+        prompts = []
+        def deploy(prompt, record, **kw):
+            self.assertEqual(record['worktree_path'], str(slice_dir))
+            self.assertEqual(record['repo_root'], str(main_dir))
+            return prompt
+        def worker(role, prompt, instruction):
+            prompts.append(prompt)
+            self.assertIn(str(slice_dir), instruction)
+            self.assertNotIn(str(self.workspace), instruction)
+            self.assertIn('独立 CoW 切片工作区：' + str(slice_dir), prompt)
+            return '完成', 'slice-worker'
+        with patch.object(worktree, 'bound_worktree', return_value=checkout), \
+                patch.object(worktree, 'worktree_deploy_prompt', side_effect=deploy):
+            team_orchestrator._execute_role_step(self.board, self.sid, self.cfg, coder,
+                '处理 ' + str(self.workspace), worker_executor=worker, scope_paths=['src/a.py'], root_req_id='slice-test')
+        self.assertEqual(len(prompts), 1)
+
+    def test_app_direct_worktree_envelope_is_rebound_to_slice(self):
+        from tatai.web.handlers import worktree
+        checkout = dict(worktree_path=str(self.workspace), repo_root='/forbidden/main')
+        coder = dict(next(r for r in self.cfg['roles'] if r['id'] == 'coder'),
+                     host='antigravity', harness='app', _orch_cwd='/isolated/slice')
+        class Captured(Exception): pass
+        def prompt(text, record, **kw):
+            self.assertEqual(record['worktree_path'], '/isolated/slice')
+            self.assertEqual(record['repo_root'], '/forbidden/main')
+            raise Captured()
+        with patch.object(worktree, 'bound_worktree', return_value=checkout), \
+                patch.object(worktree, 'antigravity_worktree_prompt', side_effect=prompt), \
+                patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(True, '', {'direct': True})), \
+                patch.object(team_orchestrator, '_format_worker_app_title', return_value=''), \
+                patch.object(team_orchestrator, 'resolve_project_id_for_cwd', return_value='project'), \
+                patch.object(team_orchestrator.antigravity_launch, 'resolve_agy', return_value=None):
+            with self.assertRaises(Captured):
+                team_orchestrator._launch_or_resume_antigravity_worker(self.board, self.sid, coder,
+                    '/isolated/slice', 'task', 'task', [], None)
 
     def test_parallel_bridge_real_git_isolation_and_cleanup(self):
         self.init_git()

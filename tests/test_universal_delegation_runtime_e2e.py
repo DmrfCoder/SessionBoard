@@ -45,7 +45,7 @@ class PureRuntimeTests(unittest.TestCase):
         text = '<tower-spec>\n## 文件边界\n- `src/a.py`\n- lib/core.py\n## 验收命令\n- `python -m unittest`\n## 说明\nfoo/bar.py\n</tower-spec>'
         self.assertEqual(runtime.extract_spec_contract(text)['file_boundaries'], ['src/a.py', 'lib/core.py'])
         self.assertEqual(runtime.extract_spec_contract('调研 src/a.py')['file_boundaries'], [])
-        self.assertEqual(runtime.extract_spec_contract('{"file_boundaries":"src"}')['file_boundaries'], [])
+        self.assertEqual(runtime.extract_spec_contract('{"file_boundaries":"src"}')['file_boundaries'], ['src'])
         self.assertEqual(runtime.extract_spec_contract('## 文件边界\n- src')['file_boundaries'], ['src'])
         self.assertEqual(runtime.detect_steward_boundary_violation(['src/a.py', 'lib/a.py', 'lib2/a.py', 'tests/x.py', '.ui-audit/a.png'], payload['file_boundaries']), ['lib2/a.py'])
         self.assertEqual(runtime.detect_steward_boundary_violation(['x.py'], []), [])
@@ -1447,6 +1447,64 @@ class StageTwoRuntimeE2ETests(RuntimeSandbox, unittest.TestCase):
         self.assertFalse(settled['constraints'])
         self.assertFalse(any(item.startswith('boundary:') for item in settled['contracts']))
 
+    def test_same_turn_authorized_prior_commit_is_not_current_chunk_write(self):
+        self.install_config(dict(self.flat_runtime_config(), auto_steward_handoff=False))
+        (self.workspace / 'src').mkdir(exist_ok=True)
+        (self.workspace / 'src/a.py').write_text('a=0')
+        (self.workspace / 'src/b.py').write_text('b=0')
+        def git(*args):
+            subprocess.run(['git', '-C', str(self.workspace), *args], check=True, capture_output=True)
+        git('init', '-q'); git('add', '.')
+        git('-c', 'user.name=Test', '-c', 'user.email=test@local', 'commit', '-qm', 'baseline')
+        leads, results = [], []
+        def worker(role, prompt, instruction):
+            if role['id'] == 'lead':
+                leads.append(True)
+                if len(leads) == 1:
+                    return '<tower-delegate to="builder" mode="code" scope="src/a.py">块一</tower-delegate>', None
+                if len(leads) == 2:
+                    return '<tower-delegate to="builder" mode="code" scope="src/b.py">块二</tower-delegate>', None
+                return '完成。<tower-no-proposal/>', None
+            target = 'src/a.py' if instruction.startswith('块一') else 'src/b.py'
+            (self.workspace / target).write_text(target + '=1')
+            git('add', '.'); git('-c', 'user.name=Test', '-c', 'user.email=test@local', 'commit', '-qm', target)
+            return 'Ran 1 test in 0.01s OK', None
+        original = engine._execute_role_step
+        def execute(*args, **kw):
+            result = original(*args, **kw)
+            if args[3]['id'] == 'builder':
+                if args[4].startswith('块二'):
+                    result.setdefault('commit_deltas', []).append(dict(files=['src/a.py']))
+                    result['changed_files'].append('src/a.py')
+                results.append(result)
+            return result
+        with patch.object(engine, '_execute_role_step', side_effect=execute):
+            self.run_inline(worker, prompt='分两波完成')
+        self.assertEqual(len(results), 2)
+        self.assertFalse(any(r['reply_meta'].get('chunk_boundary_violation') for r in results))
+
+    def test_explicit_steward_blocked_or_failed_returns_to_senior_immediately(self):
+        for status in ('blocked', 'failed'):
+            with self.subTest(status=status):
+                self.install_config(dict(self.flat_runtime_config(), auto_steward_handoff=False))
+                teams.update_team_state(self.sid, execution_steward=dict(active=True, role_id='builder',
+                    granted_by='lead', handoff_id='explicit', file_boundaries=['src/a.py'], rework_failures=0),
+                    sticky_role_id='builder', sticky_role_source='steward_handoff')
+                calls = []
+                def worker(role, prompt, instruction):
+                    calls.append(role['id'])
+                    return ('依赖待处理' if role['id'] == 'builder' else '原主控完成。<tower-no-proposal/>'), None
+                original = engine._execute_role_step
+                def execute(*args, **kw):
+                    result = original(*args, **kw)
+                    if args[3]['id'] == 'builder': result['reply_meta']['structured_step_status'] = status
+                    return result
+                with patch.object(engine, '_execute_role_step', side_effect=execute):
+                    self.run_inline(worker, prompt='继续', record_user_entry=False)
+                self.assertEqual(calls[:2], ['builder', 'lead'])
+                events = [e for e in teams.list_ledger_entries(self.sid) if e['meta'].get('kind') == 'steward_re_escalation']
+                self.assertIn('显式声明', events[-1]['meta']['reason'])
+
     def test_blocked_chunk_revokes_active_steward_without_repair(self):
         self.install_config(dict(self.flat_runtime_config(), auto_steward_handoff=False))
         teams.update_team_state(self.sid, execution_steward=dict(active=True, role_id='builder', granted_by='lead',
@@ -1522,6 +1580,7 @@ class WiringEvidenceTests(unittest.TestCase):
             delta = dict(commit_deltas=[dict(worktree=gate, files=['src/b.py'])])
             self.assertEqual(check(delta), [])
             self.assertEqual(check(delta, uncommitted=['src/b.py']), ['src/b.py'])
+            self.assertEqual(check(dict(delta, reply_meta={'disk_diff_files': ['src/b.py']})), ['src/b.py'])
             self.assertEqual(check(delta, prior_written_files=[]), ['src/b.py'])
             self.assertEqual(check(delta, contract_boundaries=['src/a.py']), ['src/b.py'])
             self.assertEqual(check(dict(changed_files=['src/b.py']), isolated_slice=False), [])
@@ -1530,6 +1589,14 @@ class WiringEvidenceTests(unittest.TestCase):
                 commit_deltas=[dict(files=['src/b.py'])])), [])
             self.assertEqual(check(dict(reply_meta=dict(boundary_observed_files=['src/b.py'])),
                                    isolated_slice=False), ['src/b.py'])
+
+    def test_steward_equivalent_wrapper_requires_complete_success(self):
+        locked = 'python3 -m unittest tests/test_a.py tests/test_b.py'
+        actual = '/opt/bin/python3.14 -B scripts/run_isolated.py service tests/test_a.py tests/test_b.py'
+        result = dict(reply_meta={'structured_step_status': 'ok', 'structured_verifications': [dict(command=actual, exit_code=0)]})
+        self.assertEqual(engine._steward_verified_commands(result, [locked]), [locked])
+        result['reply_meta']['structured_verifications'][0]['command'] += ' -k selected'
+        self.assertEqual(engine._steward_verified_commands(result, [locked]), [])
 
     def test_structured_success_is_not_prose_failure_and_receipt_failures_win(self):
         result = dict(clean_reply='此前扩展回归超时仍保留', reply_meta=dict(
