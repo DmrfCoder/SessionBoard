@@ -473,6 +473,88 @@ class AsyncReviewLifecycleTests(unittest.TestCase):
         self.assertEqual(teams.list_ledger_entries(self.root_sid, data_dir=self.data_dir), [])
         self.assertEqual(self.board.bumps, 0)
 
+    def _seed_alert(self, alert_id, files, *, findings=None, status='open'):
+        teams.append_ledger_entry(
+            self.root_sid, 'system', 'historical alert', data_dir=self.data_dir,
+            meta={'kind': 'async_review_alert', 'alert_id': alert_id, 'status': status,
+                  'checked_files': files,
+                  'findings': findings if findings is not None else [
+                      {'severity': 'P1', 'file': f} for f in files]})
+
+    def _clean_review(self):
+        threads = []
+        thread_type = threading.Thread
+        def make_thread(*args, **kwargs):
+            thread = thread_type(*args, **kwargs)
+            threads.append(thread)
+            return thread
+
+        with patch.object(async_code_review.claude_launch, 'resolve_claude', return_value='/bin/claude'), \
+             patch.object(async_code_review.claude_launch, 'is_trusted', return_value=True), \
+             patch.object(async_code_review.threading, 'Thread', side_effect=make_thread):
+            job_id = async_code_review.schedule_async_code_review(
+                self.board, self.root_sid, team_cfg=self.cfg, cwd=str(self.data_dir),
+                snapshot=self.snapshot, user_goal='修复逻辑',
+                writer_models=[('gpt-6.2-sol', 'codex')],
+                trigger_reason='large_file_count', turn_seq=3,
+                runner=lambda *args, **kwargs: {
+                    'verdict': 'CLEAN', 'summary': '无 P0/P1 问题', 'findings': []})
+        self.assertIsNotNone(job_id)
+        for thread in threads:
+            thread.join(timeout=3)
+            self.assertFalse(thread.is_alive())
+        self.assertTrue(_wait_until(lambda: not async_code_review.is_async_review_active(self.root_sid)))
+        state = teams.get_team_session(self.root_sid, data_dir=self.data_dir)['state']
+        self.assertEqual(state['async_review_state']['status'], 'clean')
+
+    def _alert_meta(self, alert_id):
+        return teams.get_async_review_alert(self.root_sid, alert_id, data_dir=self.data_dir)['meta']
+
+    def test_clean_review_resolves_fully_covered_historical_alert(self):
+        self._seed_alert('covered', ['elsewhere.py'], findings=[
+            {'severity': 'P0', 'file': str(self.data_dir / 'a.py')},
+            {'severity': 'P1', 'file': './b.py (已删除/还原)'},
+            {'severity': 'P1', 'file': 'old.py', 'resolved': True},
+            {'severity': 'P2', 'file': 'nit.py'}])
+        self._clean_review()
+        meta = self._alert_meta('covered')
+        self.assertEqual(meta['status'], 'resolved')
+        self.assertEqual(meta['resolved_by'], 'async_review_clean')
+        self.assertEqual(self.board.bumps, 1)
+        self.assertEqual(async_code_review.resolve_covered_async_review_alerts(
+            self.root_sid, self.snapshot['real_code_files'], data_dir=self.data_dir), [])
+
+    def test_clean_review_leaves_unrelated_historical_alert_open(self):
+        self._seed_alert('unrelated', ['other.py'])
+        self._clean_review()
+        self.assertEqual(self._alert_meta('unrelated')['status'], 'open')
+        self.assertEqual(self.board.bumps, 0)
+
+    def test_clean_review_resolves_only_fully_covered_alert_in_mixed_set(self):
+        self._seed_alert('covered', ['a.py', 'b.py'])
+        self._seed_alert('partial', ['a.py', 'outside.py'])
+        self._seed_alert('unrelated', ['other.py'])
+        self._clean_review()
+        self.assertEqual(self._alert_meta('covered')['status'], 'resolved')
+        for alert_id in ('partial', 'unrelated'):
+            self.assertEqual(self._alert_meta(alert_id)['status'], 'open')
+        self.assertEqual(self.board.bumps, 1)
+
+    def test_covered_alert_resolution_legacy_fallback_and_empty_paths(self):
+        self._seed_alert('legacy', ['./a.py (已删除/还原)'], findings=[{'severity': 'P1'}])
+        self._seed_alert('empty', [], findings=[])
+        self._seed_alert('missing-file', ['a.py'], findings=[{'severity': 'P1', 'file': ''}])
+        self._seed_alert('dismissed', ['a.py'], status='dismissed')
+        self.assertEqual(async_code_review.resolve_covered_async_review_alerts(
+            self.root_sid, [], data_dir=self.data_dir), [])
+        self.assertEqual(async_code_review.resolve_covered_async_review_alerts(
+            self.root_sid, ['a.py'], resolved_by='sync_review_pass',
+            data_dir=self.data_dir), ['legacy'])
+        self.assertEqual(self._alert_meta('legacy')['resolved_by'], 'sync_review_pass')
+        for alert_id in ('empty', 'missing-file'):
+            self.assertEqual(self._alert_meta(alert_id)['status'], 'open')
+        self.assertEqual(self._alert_meta('dismissed')['status'], 'dismissed')
+
     def test_alert_review_falls_back_to_secondary_heterogeneous_host_and_writes_ledger(self):
         seen_hosts = []
         seen_prompts = []

@@ -644,5 +644,39 @@ class StructuredStewardContractTests(unittest.TestCase):
         self.assertFalse(validate(dict(task, verify_commands=[1])))
 
 
+class StructuredVerificationTests(unittest.TestCase):
+    def test_extract_preserves_order_and_deduplicates_envelopes(self):
+        from tatai.core.orchestration.delegation_runtime import extract_structured_verifications as extract
+        a, b = dict(command='a', exit_code=0), dict(command='b', exit_code=0)
+        self.assertEqual(extract(dict(reply_meta=dict(structured_verifications=[a, None],
+            structured_verification=b), verifications=[b, a], verification=a)), [a, b])
+        self.assertEqual(extract(None), [])
+        self.assertEqual(extract(dict(reply_meta='malformed', verification='text')), [])
+
+    def test_single_composite_and_failed_commands(self):
+        from tatai.core.orchestration.delegation_runtime import match_verified_commands as match
+        ok = lambda command: dict(command=command, exit_code=0, failed_count=0)
+        self.assertEqual(match(['test a && test b', 'test c'], [ok('test a'), ok('test b')]),
+                         ['test a && test b'])
+        self.assertEqual(match(['test a', 'test b', 'test a; test b'], [ok(' test  a && test b ')]),
+                         ['test a', 'test b', 'test a; test b'])
+        for receipt in [dict(command='test a', exit_code=1), dict(command='test a', exit_code=0, failed_count=1),
+                        dict(command='test a'), dict(command='test a', exit_code=False)]:
+            self.assertEqual(match(['test a'], [receipt]), [])
+        self.assertEqual(match(['test a'], [ok('test ab')]), [])
+        self.assertEqual(match(['test a'], [ok('echo "test a; test b"')]), [])
+        self.assertEqual(match(['echo "a;b"'], [ok('echo "a;b"')]), ['echo "a;b"'])
+        self.assertEqual(match(['a && b'], [ok('a'), ok('b'), ok('a')]), ['a && b'])
+        self.assertEqual(match(['a && b'], [ok('a')]), [])
+
+    def test_steward_prompt_requires_structured_multi_command_receipt(self):
+        from tatai.core.orchestration.delegation_runtime import build_steward_handoff_prompt
+        prompt = build_steward_handoff_prompt('task', dict(id='lead'), 'spec',
+                                             dict(verify_commands=['a', 'b']))
+        for text in ('verify_commands', 'tower_submit_result', 'verifications=[...]',
+                     'status="ok"', 'status="failed"', '"blocked"', 'command/exit_code'):
+            self.assertIn(text, prompt)
+
+
 if __name__ == '__main__':
     unittest.main()

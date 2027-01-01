@@ -102,6 +102,7 @@ class ArchitectureGuards(unittest.TestCase):
         cases = [('3-1', dict(is_coordinator=True)), ('2-2', dict(is_coordinator=True)),
                  ('2-2', dict(action_mode='review')), ('2-1', dict(action_mode='code')),
                  ('1-2', dict(action_mode='ops')), ('operator', {}), ('qa', {})]
+        cases += [(role['id'], {}) for role in config['roles']]
         for role_id, options in cases:
             with self.subTest(role=role_id, options=options):
                 role = next(r for r in config['roles'] if r['id'] == role_id)
@@ -128,12 +129,24 @@ class ArchitectureGuards(unittest.TestCase):
                     if options.get('is_coordinator'):
                         rules.append(teams._COMPACT_SCHEDULE_WATCH_RULE)
                     self.assertEqual(state['outer_rules_chars'], sum(map(len, rules)))
-                    self.assertEqual('<tower-no-proposal/>' in ''.join(rules), role_id == '3-1')
+                    coordinator = options.get('is_coordinator', False)
+                    self.assertEqual('<tower-no-proposal/>' in ''.join(rules),
+                                     coordinator and role_id == '3-1')
                     self.assertTrue(all(rule in prompt for rule in rules))
-                    self.assertEqual('摸底合并为 1–2 次批量只读' in prompt, role_id == '3-1')
-                    self.assertEqual('2–3 个轻重均衡小片并发' in prompt, role_id == '3-1')
+                    self.assertEqual('摸底合并为 1–2 次批量只读' in prompt,
+                                     coordinator and role_id == '3-1')
+                    self.assertEqual('2–3 个轻重均衡小片并发' in prompt,
+                                     coordinator and role_id == '3-1')
                     self.assertEqual('同类读查与改码合并批量完成' in prompt,
-                                     role_id in ('2-1', '1-2', 'qa'))
+                                     options.get('action_mode') in ('code', 'ops') or role_id == 'qa')
+                    if coordinator and role_id == '2-2':
+                        for required in ('≤4 生产文件/≤2 子系统', '在改码或长耗时执行前',
+                                         '禁先硬扛再撞线移交', '派低阶并发取证', '原生子代理默认关闭'):
+                            self.assertIn(required, prompt)
+                    if coordinator and role_id == '3-1':
+                        for required in ('充裕额度可写角色', '同角色多槽并发',
+                                         '无活跃 <tower-spec>', '显式附 verify_cmd'):
+                            self.assertIn(required, prompt)
                     state['is_cold_session'] = False
                     hot, _ = teams.build_worker_prompt_with_delta(
                         'outer-guard', config, role, 'task', lifecycle_state=state, **options)

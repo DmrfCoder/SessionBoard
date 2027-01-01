@@ -111,7 +111,7 @@ class OrchestrationStore:
             CREATE TABLE IF NOT EXISTS orch_step_tokens (
                 token TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES orch_runs(run_id),
                 root_session_id TEXT NOT NULL, node_id TEXT, role_id TEXT NOT NULL,
-                is_coordinator INTEGER NOT NULL, expires_at REAL NOT NULL,
+                is_coordinator INTEGER NOT NULL, allow_submit_result INTEGER NOT NULL DEFAULT 0, expires_at REAL NOT NULL,
                 revoked INTEGER NOT NULL, created_at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS orch_blackboard (
                 root_session_id TEXT PRIMARY KEY,
@@ -133,6 +133,10 @@ class OrchestrationStore:
             CREATE INDEX IF NOT EXISTS idx_orch_handoffs_root ON orch_handoffs(root_session_id, created_at);
         ''')
         self._migrate_node_columns()
+        with self.transaction():
+            columns = {r['name'] for r in self._db.execute('PRAGMA table_info(orch_step_tokens)')}
+            if 'allow_submit_result' not in columns:
+                self._db.execute('ALTER TABLE orch_step_tokens ADD COLUMN allow_submit_result INTEGER NOT NULL DEFAULT 0')
 
     def _migrate_node_columns(self):
         existing = {row["name"] for row in self._db.execute("PRAGMA table_info(orch_nodes)").fetchall()}
@@ -175,7 +179,7 @@ class OrchestrationStore:
         return run
 
     def prepare_step_node(self, root_session_id, default_run_id, *, explicit_run_id=None,
-                          requested_node_id=None, role_id='', coordinator=False,
+                          requested_node_id=None, parent_node_id=None, role_id='', coordinator=False,
                           turn_seq=0, task_kind='research', scope=(),
                           side_effect_class='read_only_idempotent', idempotency_key='',
                           session_mode='auto', cancel_stale_fn=None, **metadata):
@@ -197,7 +201,9 @@ class OrchestrationStore:
             reallocated = existing is not None and existing.run_id != run_id
             node_id = uuid.uuid4().hex if reallocated else requested_node_id or uuid.uuid4().hex
             if existing is None or reallocated:
-                self.add_nodes(run_id, [TaskNode(node_id, role_id=role_id, task_kind=task_kind,
+                parent = self.get_node(parent_node_id) if parent_node_id else None
+                parent_id = parent.node_id if parent and parent.run_id == run_id else None
+                self.add_nodes(run_id, [TaskNode(node_id, parent_node_id=parent_id, role_id=role_id, task_kind=task_kind,
                     scope=list(scope), side_effect_class=side_effect_class,
                     idempotency_key=idempotency_key or requested_node_id or node_id,
                     session_mode=session_mode)])
@@ -213,6 +219,19 @@ class OrchestrationStore:
         with self._lock:
             row = self._db.execute("SELECT * FROM orch_runs WHERE run_id=?", (run_id,)).fetchone()
             return _decode(row, RunRecord, _RUN_JSON)
+
+    def settle_chunk_parent(self, run_id, parent_node_id, *, status, summary='', verdict='', error=''):
+        """Settle a same-run chunk container, leaving all execution telemetry on leaves."""
+        from .contracts import StepReceipt
+        with self.transaction():
+            parent = self.get_node(parent_node_id)
+            if not parent or parent.run_id != run_id or not any(
+                    n.parent_node_id == parent_node_id for n in self.list_nodes(run_id)):
+                return None
+            status = NodeStatus(status)
+            receipt = StepReceipt(node_id=parent_node_id, status=status, summary=summary, verdict=verdict)
+            return self.update_node(parent_node_id, status=status, receipt=receipt,
+                                    error=error, finished_at=time.time())
 
     def update_run(self, run_id, **changes):
         with self.transaction():
@@ -302,7 +321,7 @@ class OrchestrationStore:
             return [_decode(row, OrchestrationEvent, {"payload": "payload_json"}) for row in rows]
 
     def issue_step_token(self, run_id, root_session_id=None, node_id=None, role_id="",
-                         is_coordinator=False, ttl_seconds=300, expires_at=None):
+                         is_coordinator=False, ttl_seconds=300, expires_at=None, allow_submit_result=False):
         with self.transaction():
             run = self.get_run(run_id)
             if run is None:
@@ -321,7 +340,7 @@ class OrchestrationStore:
             now = time.time()
             self._insert("orch_step_tokens", dict(token=token, run_id=run_id,
                 root_session_id=root_session_id, node_id=node_id, role_id=role_id,
-                is_coordinator=int(is_coordinator), expires_at=expires_at if expires_at is not None
+                is_coordinator=int(is_coordinator), allow_submit_result=int(bool(allow_submit_result)), expires_at=expires_at if expires_at is not None
                 else now + ttl_seconds, revoked=0, created_at=now))
             return token
 
@@ -334,6 +353,7 @@ class OrchestrationStore:
             if any(key not in result or result[key] != value for key, value in scope.items()):
                 return None
             result["is_coordinator"] = bool(result["is_coordinator"])
+            result["allow_submit_result"] = bool(result["allow_submit_result"])
             return result
 
     def revoke_step_token(self, token):

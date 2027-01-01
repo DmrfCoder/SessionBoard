@@ -2088,5 +2088,31 @@ class TeamLevelTests(unittest.TestCase):
             self.assertEqual(responses[denied_idx][1]['message'], cli_turn_runner.COORDINATOR_DELEGATE_ONLY_DENIED)
 
 
+class QuotaPoolDelegationTests(unittest.TestCase):
+    def test_generic_code_quota_routing_preserves_entry_review_and_steward(self):
+        scarce = dict(id='custom-scarce', mention='custom-scarce', name='Scarce', level='2-2',
+                      host='antigravity', model='gemini-4-neon', permission_mode='write', enabled=True)
+        junior = dict(id='custom-junior', mention='custom-junior', name='Junior', level='1-2',
+                      host='codex', model='aiden_gw/aiu-gpt-6.1-sol', permission_mode='write', enabled=True)
+        senior = dict(junior, id='custom-senior', mention='custom-senior', level='2-1')
+        cfg = dict(mode='dynamic', roles=[scarce, junior, senior], entry_role='custom-scarce')
+        with patch.object(teams, '_company_delegation_allowed', return_value=True):
+            def route(action, **routing):
+                item = (scarce, '实现模块', False, None, False, None, {}, dict(action_mode=action, **routing))
+                return orchestrator._route_dynamic_delegation(item, 'lead', scarce['id'], team_cfg=cfg)
+            routed = route('code')
+            self.assertEqual(routed['id'], senior['id'])
+            self.assertEqual(routed['quota_routed_from'], scarce['id'])
+            self.assertEqual(route('review')['id'], scarce['id'])
+            self.assertEqual(route('code', handoff_steward=True)['id'], scarce['id'])
+            self.assertEqual(route('code', escalate=True)['id'], scarce['id'])
+            self.assertEqual(teams.entry_role_id(cfg), scarce['id'])
+            self.assertEqual(orchestrator._route_dynamic_delegation(
+                (scarce, '实现', False, None, False, None, {}, dict(action_mode='code')),
+                scarce['id'], scarce['id'], team_cfg=cfg)['id'], scarce['id'])
+            with patch.object(teams, '_company_delegation_allowed', return_value=False):
+                self.assertEqual(route('code')['id'], scarce['id'])
+
+
 if __name__ == '__main__':
     unittest.main()

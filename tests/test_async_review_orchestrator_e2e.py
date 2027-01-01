@@ -424,5 +424,24 @@ class SimplifiedGateAndAsyncReviewE2ETests(unittest.TestCase):
         self.assertFalse(team_orchestrator._blocking_async_review(sid))
 
 
+class SyncReviewAlertResolutionTests(unittest.TestCase):
+    def test_sync_pass_only_resolves_current_review_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(paths, 'DATA_DIR', Path(tmp)):
+            sid = 'sync-alert'
+            teams.enable_team_session(sid, teams.daily_dev_preset())
+            teams.append_ledger_entry(sid, 'system', 'defect', meta=dict(
+                kind='async_review_alert', alert_id='old', status='open', severity='P1',
+                findings=[dict(file='src/a.py', severity='P1'), dict(file='src/b.py', severity='P1')]))
+            role = dict(id='reviewer', action_mode='review', permission_mode='read_only')
+            for verdict, files, expected in [('PASS', ['src/c.py'], True),
+                                              ('PASS', ['src/a.py'], True),
+                                              ('REVISE', ['src/a.py', 'src/b.py'], True),
+                                              ('PASS', ['src/a.py', 'src/b.py'], False)]:
+                team_orchestrator._record_review_history_entry({}, 'key', dict(
+                    verdict=verdict, clean_reply='核验', reply_meta={}), role,
+                    root_sid=sid, reviewed_files=files)
+                self.assertEqual(bool(team_orchestrator._blocking_async_review(sid)), expected)
+
+
 if __name__ == '__main__':
     unittest.main()

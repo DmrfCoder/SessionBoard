@@ -2136,5 +2136,122 @@ class OrchestrationIntegrationTests(unittest.TestCase):
             self.assertGreaterEqual(review_nodes[-1].finished_at, review_nodes[-1].started_at)
 
 
+class ChunkAccountingTests(unittest.TestCase):
+    def test_steward_receipt_roundtrip_and_default_coordinator_denial(self):
+        from tatai.core.orchestration import desktop_auth
+        with tempfile.TemporaryDirectory() as tmp, patch.object(paths, 'DATA_DIR', Path(tmp)):
+            with closing(OrchestrationStore(Path(tmp) / 'orchestration.sqlite3')) as store:
+                store.create_run(RunRecord('r', 'root', coordinator_role='lead'))
+                store.add_nodes('r', [TaskNode('lead-node', role_id='lead', status=NodeStatus.RUNNING)])
+            for allowed in (False, True):
+                env = bridge.begin_step_control_session('root', 'lead', is_coordinator=True,
+                    node_id='lead-node', run_id='r', allow_submit_result=allowed)
+                self.assertEqual(env['TOWER_TEAM_ALLOW_SUBMIT_RESULT'], '1' if allowed else '0')
+                args = dict(status='ok', summary='done', verification=dict(command='legacy', exit_code=0),
+                            verifications=[dict(command='test a', exit_code=0), dict(command='test b', exit_code=0)])
+                result = bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_submit_result', args)
+                self.assertEqual(result['ok'], allowed)
+                intents = bridge.finish_step_control_session(env['TOWER_TEAM_STEP_TOKEN'], 'r')
+                if allowed:
+                    out = bridge.project_control_intents(intents, dict(roles=[]))
+                    self.assertEqual(out['structured_step_status'], 'ok')
+                    self.assertEqual(out['structured_verifications'],
+                                     [args['verifications'][0], args['verifications'][1], args['verification']])
+                self.assertFalse(desktop_auth.mint_call_ticket('root', action='submit_result')[0])
+
+    def test_controlled_step_grants_only_active_dynamic_steward(self):
+        from types import SimpleNamespace
+        from tatai.core.orchestration import desktop_auth
+        with tempfile.TemporaryDirectory() as tmp, patch.object(paths, 'DATA_DIR', Path(tmp)):
+            board = SimpleNamespace(sessions={})
+            role = dict(id='lead', can_delegate=True, action_mode='code', _orch_node_id='child',
+                        _orch_parent_node_id='parent', _orch_run_id='r')
+            with closing(OrchestrationStore(Path(tmp) / 'orchestration.sqlite3')) as store:
+                store.create_run(RunRecord('r', 'root', coordinator_role='lead'))
+                store.add_nodes('r', [TaskNode('parent', role_id='lead', status=NodeStatus.RUNNING)])
+            observed = []
+            @bridge.controlled_step
+            def run(board, root_sid, team_cfg, role, dynamic_controller=False):
+                env = bridge.current_control_env()
+                observed.append(env['TOWER_TEAM_ALLOW_SUBMIT_RESULT'])
+                allowed = env['TOWER_TEAM_ALLOW_SUBMIT_RESULT'] == '1' or env['TOWER_TEAM_IS_COORDINATOR'] == '0'
+                result = bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_submit_result',
+                    dict(status='ok', summary='done', verifications=[dict(command='test', exit_code=0)]))
+                self.assertEqual(result['ok'], allowed)
+                return dict(clean_reply='done', reply_meta={})
+            with patch.object(teams, 'get_team_session', return_value=dict(state={})), \
+                    patch.object(teams, 'is_execution_steward_role', return_value=True), \
+                    patch.object(teams, 'coordinator_role_id', return_value='lead'), \
+                    patch.object(teams, 'entry_role_id', return_value='lead'):
+                for index, (mode, dynamic, expected) in enumerate(
+                        [('dynamic', True, '1'), ('dynamic', False, '0'), ('pipeline', True, '0')]):
+                    step_role = dict(role, _orch_node_id='child' + str(index))
+                    run(board, 'root', dict(mode=mode), step_role, dynamic_controller=dynamic)
+                    self.assertEqual(observed[-1], expected)
+                    with closing(OrchestrationStore(Path(tmp) / 'orchestration.sqlite3')) as store:
+                        self.assertEqual(store.get_node(step_role['_orch_node_id']).parent_node_id, 'parent')
+                self.assertFalse(desktop_auth.mint_call_ticket('root', action='submit_result')[0])
+
+    def test_parent_link_is_same_run_and_immutable(self):
+        with closing(OrchestrationStore(':memory:')) as store:
+            store.create_run(RunRecord('r', 'root'))
+            store.create_run(RunRecord('other', 'root'))
+            store.add_nodes('r', [TaskNode('parent')])
+            store.add_nodes('other', [TaskNode('foreign')])
+            for parent, expected in [('parent', 'parent'), ('foreign', None), ('missing', None)]:
+                _, node = store.prepare_step_node('root', 'r', role_id='worker', parent_node_id=parent)
+                self.assertEqual(store.get_node(node).parent_node_id, expected)
+            store.prepare_step_node('root', 'r', requested_node_id=node, parent_node_id='parent')
+            self.assertIsNone(store.get_node(node).parent_node_id)
+
+    def test_dag_parent_has_no_duplicate_leaf_telemetry(self):
+        from tatai.core.orchestration import dag_executor, state_machine
+        with closing(OrchestrationStore(':memory:')) as store:
+            store.create_run(RunRecord('r', 'root'))
+            store.add_nodes('r', [TaskNode('parent', status=NodeStatus.RUNNING),
+                                 TaskNode('leaf', parent_node_id='parent', status=NodeStatus.COMPLETED,
+                                          duration_ms=100, input_tokens=20, cached_input_tokens=10, output_tokens=5)])
+            for _ in range(2):
+                dag_executor._settle_node(store, 'parent', dict(clean_reply='done',
+                    reply_meta=dict(usage=dict(input_tokens=20, cached_input_tokens=10, output_tokens=5))), 1, 2)
+            parent = store.get_node('parent')
+            self.assertEqual(parent.status, NodeStatus.COMPLETED)
+            self.assertEqual((parent.duration_ms, parent.input_tokens,
+                              parent.cached_input_tokens, parent.output_tokens), (0, 0, 0, 0))
+            self.assertEqual(sum(n.input_tokens for n in store.list_nodes('r')), 20)
+            # A non-container execution still owns its telemetry.
+            dag_executor._settle_node(store, 'leaf', dict(clean_reply='done'), 1, 2)
+            self.assertEqual(store.get_node('leaf').input_tokens, 20)
+
+    def test_non_dag_parent_settles_without_telemetry(self):
+        with tempfile.TemporaryDirectory() as tmp, closing(OrchestrationStore(
+                Path(tmp) / 'orchestration.sqlite3')) as store:
+            store.create_run(RunRecord('r', 'root'))
+            store.create_run(RunRecord('other', 'root'))
+            store.add_nodes('r', [TaskNode('parent', status=NodeStatus.RUNNING),
+                                 TaskNode('leaf', parent_node_id='parent', status=NodeStatus.COMPLETED,
+                                          duration_ms=100, input_tokens=20, output_tokens=5)])
+            self.assertIsNone(bridge.settle_parent_chunk_node('other', 'parent', status='completed', data_dir=tmp))
+            result = bridge.settle_parent_chunk_node('r', 'parent', status='completed',
+                                                     summary='done', data_dir=tmp)
+            self.assertEqual(result.receipt.summary, 'done')
+            self.assertGreater(result.finished_at, 0)
+            self.assertEqual(result.duration_ms, 0)
+            self.assertEqual(result.input_tokens, 0)
+            self.assertEqual(store.get_run('r').status, RunStatus.COMPLETED)
+
+    def test_failed_attempt_only_resolves_through_its_parent_or_later_sibling(self):
+        from tatai.core.orchestration.state_machine import _unresolved_failures as failures
+        parent = TaskNode('parent', status=NodeStatus.RUNNING)
+        failed = TaskNode('bad', parent_node_id='parent', status=NodeStatus.FAILED)
+        good = TaskNode('good', parent_node_id='parent', status=NodeStatus.COMPLETED)
+        unrelated = TaskNode('unrelated', parent_node_id='other', status=NodeStatus.COMPLETED)
+        self.assertEqual(failures([parent, failed, good]), [])
+        self.assertEqual(failures([parent, failed, unrelated]), [failed])
+        self.assertEqual(failures([parent, good, failed]), [failed])
+        parent.status = NodeStatus.COMPLETED
+        self.assertEqual(failures([parent, failed]), [])
+
+
 if __name__ == '__main__':
     unittest.main()

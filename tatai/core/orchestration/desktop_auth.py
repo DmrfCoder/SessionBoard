@@ -78,6 +78,7 @@ def register_active_conversation(
     step_token: str,
     *,
     is_coordinator: bool,
+    allow_submit_result: bool = False,
     role_id: str = '',
     run_id: str = '',
     ttl_seconds: float = 14400,
@@ -104,6 +105,7 @@ def register_active_conversation(
             _ACTIVE_CONVS[cid] = {
                 'step_token': token,
                 'is_coordinator': bool(is_coordinator),
+                'allow_submit_result': bool(allow_submit_result),
                 'role_id': str(role_id or ''),
                 'run_id': str(run_id or ''),
                 'expires_at': expires_at,
@@ -158,6 +160,8 @@ def mint_call_ticket(
         if act not in ALL_ACTIONS:
             return False, None, _DENY_UNKNOWN_ACTION
         allowed_actions = COORDINATOR_ACTIONS if entry['is_coordinator'] else WORKER_ACTIONS
+        if entry['is_coordinator'] and entry.get('allow_submit_result'):
+            allowed_actions = allowed_actions | {'submit_result'}
         if act not in allowed_actions:
             return False, None, _DENY_ROLE_FORBIDDEN
         ticket = secrets.token_urlsafe(24)

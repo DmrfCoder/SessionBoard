@@ -36,7 +36,7 @@ def cancel_stale_runs(root_sid, *, keep_run_id=None, reason='superseded', data_d
     with _lock, closing(_store(data_dir)) as store, store.transaction():
         return _cancel_stale_runs(store, root_sid, keep_run_id, reason)
 def begin_step_control_session(root_sid, role_id, *, is_coordinator, node_id=None,
-                               board_url=None, token_file=None, run_id=None, conversation_ids=None):
+                               board_url=None, token_file=None, run_id=None, conversation_ids=None, allow_submit_result=False):
     with _lock, closing(_store()) as store:
         run = store.get_run(run_id) if run_id else _latest_run(store, root_sid)
         if run is None:
@@ -46,12 +46,13 @@ def begin_step_control_session(root_sid, role_id, *, is_coordinator, node_id=Non
         if not is_coordinator and node_id is None:
             node_id = uuid.uuid4().hex
             store.add_nodes(run.run_id, [TaskNode(node_id, role_id=role_id)])
-        token = store.issue_step_token(run.run_id, node_id=node_id, role_id=role_id, is_coordinator=is_coordinator, ttl_seconds=14400)
+        token = store.issue_step_token(run.run_id, node_id=node_id, role_id=role_id, is_coordinator=is_coordinator, ttl_seconds=14400, allow_submit_result=allow_submit_result)
     conv_ids = [c for c in (([root_sid] if is_coordinator else []) + list(conversation_ids or ()))
                 if is_coordinator or (isinstance(c, str) and c.strip() != root_sid)]
-    desktop_auth.register_active_conversation(conv_ids, token, is_coordinator=is_coordinator, role_id=role_id, run_id=run.run_id, ttl_seconds=14400)
+    desktop_auth.register_active_conversation(conv_ids, token, is_coordinator=is_coordinator, role_id=role_id, run_id=run.run_id, ttl_seconds=14400, allow_submit_result=allow_submit_result)
     return {'TOWER_TEAM_STEP_TOKEN': token, 'TOWER_TEAM_RUN_ID': run.run_id, 'TOWER_TEAM_NODE_ID': node_id or '',
             'TOWER_TEAM_IS_COORDINATOR': '1' if is_coordinator else '0',
+            'TOWER_TEAM_ALLOW_SUBMIT_RESULT': '1' if allow_submit_result else '0',
             'TOWER_BOARD_URL': board_url or 'http://127.0.0.1:' + str(paths.PORT),
             'TOWER_BOARD_TOKEN_FILE': str(token_file or Path(paths.DATA_DIR) / 'token')}
 def finish_step_control_session(step_token, run_id):
@@ -64,7 +65,7 @@ def control_tools(step_token, *, data_dir=None):
     with closing(_store(data_dir)) as store:
         context = store.validate_step_token(step_token)
         if not context: raise PermissionError('Step token missing, expired or revoked')
-        return {'tools': control_mcp.tools_for_context(is_team_session=True, is_coordinator=context['is_coordinator'])}
+        return {'tools': control_mcp.tools_for_context(is_team_session=True, is_coordinator=context['is_coordinator'], allow_submit_result=bool(context.get('allow_submit_result')))}
 def _translate(name, arguments, context):
     payload = dict(arguments)
     kind = name.removeprefix('tower_') if hasattr(name, 'removeprefix') else name[6:]
@@ -108,7 +109,7 @@ def invoke_control(step_token, name, arguments, *, data_dir=None):
                     node = store.get_node(context['node_id'])
                     task_kind = node.task_kind.value if node else ''
                 valid, result = control_mcp.validate_tool_call(name, arguments,
-                    is_team_session=True, is_coordinator=context['is_coordinator'], task_kind=task_kind)
+                    is_team_session=True, is_coordinator=context['is_coordinator'], task_kind=task_kind, allow_submit_result=bool(context.get('allow_submit_result')))
                 if not valid: return result
                 if name in ('tower_read_context', 'tower_update_blackboard'): return _invoke_context_tool(store, name, arguments, context)
                 intent = _translate(name, arguments, context)
@@ -143,37 +144,7 @@ def get_blackboard_context(root_sid, *, data_dir=None, min_spec_updated_at=0.0):
         bb = context_store.get_blackboard(store, root_sid)
         spec = context_store.read_published_spec(store, root_sid, active_only=True, min_updated_at=min_spec_updated_at).get('spec') or None
     return {'version': int(bb.get('version') or 0), 'text': context_store.format_blackboard_prompt(bb), 'blackboard': bb, 'published_spec': spec}
-def _first_int(mapping, *keys, default=0):
-    if isinstance(mapping, dict):
-        for key in keys:
-            val = mapping.get(key)
-            if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
-                return int(val)
-    return default
-def _extract_node_telemetry(result, role, started_at, finished_at):
-    res = result if isinstance(result, dict) else {}
-    meta = res.get('reply_meta') if isinstance(res.get('reply_meta'), dict) else {}
-    tm = meta.get('turn_metrics') if isinstance(meta.get('turn_metrics'), dict) else {}
-    usage = (tm.get('usage') if isinstance(tm.get('usage'), dict)
-             else meta.get('usage') if isinstance(meta.get('usage'), dict)
-             else res.get('usage') if isinstance(res.get('usage'), dict) else tm)
-    if _first_int(tm, 'segment_count') > 1:
-        usage = meta.get('usage') if isinstance(meta.get('usage'), dict) else res.get('usage') if isinstance(res.get('usage'), dict) else usage
-    dur = _first_int(tm, 'step_duration_ms', 'duration_ms', default=_first_int(meta, 'duration_ms', default=max(0, int(round((finished_at - started_at) * 1000)))))
-    raw_in = _first_int(usage, 'input_tokens', 'prompt_tokens', 'input')
-    cached_in = _first_int(usage, 'cached_input_tokens', 'cache_read_input_tokens', 'cached_tokens', 'cache_read_tokens')
-    total_in = raw_in + cached_in if 'cache_read_tokens' in usage or raw_in < cached_in else raw_in
-    if 'step_input_tokens' in tm or 'step_cache_read_tokens' in tm:
-        total_in, cached_in = _first_int(tm, 'step_input_tokens') + _first_int(tm, 'step_cache_read_tokens'), _first_int(tm, 'step_cache_read_tokens')
-    return {'started_at': float(started_at), 'finished_at': float(finished_at), 'duration_ms': int(dur),
-            'input_tokens': total_in,
-            'cached_input_tokens': cached_in,
-            'output_tokens': _first_int(tm, 'step_output_tokens', default=_first_int(usage, 'output_tokens', 'completion_tokens', 'output')),
-            'model': str(meta.get('effective_model') or meta.get('model') or res.get('model') or role.get('model') or ''),
-            'host': str(meta.get('host') or res.get('host') or role.get('host') or ''),
-            'attempt': max(1, _first_int(meta, 'attempt', default=_first_int(res, 'attempt', default=1))),
-            'rotation_reason': str(meta.get('rotation_reason') or res.get('rotation_reason') or ''),
-            'handoff_id': str(meta.get('handoff_id') or res.get('handoff_id') or role.get('_orch_handoff_id') or '')}
+_extract_node_telemetry = delegation_runtime.extract_node_telemetry
 def current_control_env(): return dict(getattr(_local, 'env', {}))
 def call_with_control(function, *args, **kwargs):
     env = current_control_env()
@@ -227,13 +198,16 @@ def controlled_step(function):
         if task_kind not in ('research', 'plan', 'code', 'ops', 'review', 'integrate'):
             task_kind = 'plan'
         team_info = teams.get_team_session(sid) or {}
-        if bound.get('dynamic_controller') and cfg.get('mode') != 'pipeline' and teams.is_execution_steward_role(cfg, team_info.get('state'), role['id']): coordinator = True
+        is_steward = bool(bound.get('dynamic_controller') and cfg.get('mode') != 'pipeline' and
+            teams.is_execution_steward_role(cfg, team_info.get('state'), role['id']))
+        if is_steward: coordinator = True
         turn_seq = bound.get('turn_start_seq') or team_info.get('state', {}).get('turn_start_seq', 0)
         started_at = time.time()
         with _lock, closing(_store()) as store:
             run_id, node_id = store.prepare_step_node(sid, run_id,
                 explicit_run_id=str(role.get('_orch_run_id') or '').strip(), requested_node_id=node_id,
                 role_id=role['id'], coordinator=coordinator, turn_seq=turn_seq,
+                parent_node_id=str(role.get('_orch_parent_node_id') or '').strip() or None,
                 task_kind=task_kind, scope=bound.get('scope_paths') or (),
                 side_effect_class=classify_checkpoint_side_effect({}, role),
                 idempotency_key=role.get('idempotency_key') or node_id,
@@ -244,7 +218,7 @@ def controlled_step(function):
         previous = dict(_local.__dict__)
         _local.__dict__.clear()
         conv_ids = _step_conversation_ids(board, sid, role, bound, team_info, is_coordinator=coordinator)
-        _local.env = begin_step_control_session(sid, role['id'], is_coordinator=coordinator, node_id=node_id, run_id=run_id, conversation_ids=conv_ids)
+        _local.env = begin_step_control_session(sid, role['id'], is_coordinator=coordinator, node_id=node_id, run_id=run_id, conversation_ids=conv_ids, allow_submit_result=is_steward)
         if getattr(board, 'token', None):
             _local.env['TOWER_BOARD_TOKEN'] = str(board.token)
         try:
@@ -355,7 +329,9 @@ def project_control_intents(intents, cfg):
             receipt = payload['receipt']
             output = receipt['outputs']
             out.update(step_status=output['status'], step_progress=output.get('progress', ''),
-                       verdict=output.get('verdict'), verdict_reason=output['summary'])
+                       verdict=output.get('verdict'), verdict_reason=output['summary'],
+                       structured_verifications=delegation_runtime.extract_structured_verifications(output),
+                       structured_step_status=output['status'])
         elif kind == 'publish_spec':
             out['spec_text'] = json.dumps(payload['spec'], ensure_ascii=False)
         elif kind == 'cancel_or_replan':
@@ -377,6 +353,12 @@ def project_control_intents(intents, cfg):
     return delegation_runtime.prune_canceled_projection(out, canceled)
 def completed_node_ids(run_id, *, data_dir=None):
     return OrchestrationStore.completed_node_ids_readonly(_db_path(data_dir), run_id)
+def settle_parent_chunk_node(run_id, parent_node_id, *, status, summary='', verdict='', error='', data_dir=None):
+    if not run_id or not parent_node_id or not _db_path(data_dir).exists(): return None
+    with _lock, closing(_store(data_dir)) as store, store.transaction():
+        parent = store.settle_chunk_parent(run_id, parent_node_id, status=status, summary=summary, verdict=verdict, error=error)
+        if parent: state_machine.advance_run(store, run_id)
+        return parent
 def cancel_dispatch_nodes(run_id, node_ids, *, reason='', data_dir=None):
     if not run_id or not node_ids or not _db_path(data_dir).exists():
         return []

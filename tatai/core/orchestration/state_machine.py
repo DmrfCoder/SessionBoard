@@ -135,14 +135,25 @@ def _review_passed(nodes):
 
 
 def _unresolved_failures(nodes):
-    # Independent tasks with a different role/scope cannot erase each other's
-    # failures. Replacements are appended, so a successful retry is auditable.
-    return [n for i, n in enumerate(nodes) if n.status == NodeStatus.FAILED and not any(
-        later.status == NodeStatus.COMPLETED and later.task_kind == n.task_kind
-        and later.role_id == n.role_id and later.scope == n.scope
-        and (n.side_effect_class != SideEffectClass.EXTERNAL_SIDE_EFFECT
-             or later.idempotency_key == n.idempotency_key)
-        for later in nodes[i + 1:])]
+    by_id = {n.node_id: n for n in nodes}
+    unresolved = []
+    for i, node in enumerate(nodes):
+        if node.status != NodeStatus.FAILED:
+            continue
+        later = nodes[i + 1:]
+        if node.parent_node_id:
+            parent = by_id.get(node.parent_node_id)
+            if (parent and parent.status == NodeStatus.COMPLETED or any(
+                    n.parent_node_id == node.parent_node_id and n.status == NodeStatus.COMPLETED
+                    for n in later)):
+                continue
+            unresolved.append(node)
+        elif not any(n.status == NodeStatus.COMPLETED and n.task_kind == node.task_kind
+                     and n.role_id == node.role_id and n.scope == node.scope
+                     and (node.side_effect_class != SideEffectClass.EXTERNAL_SIDE_EFFECT
+                          or n.idempotency_key == node.idempotency_key) for n in later):
+            unresolved.append(node)
+    return unresolved
 
 
 def propagate_upstream_failures(store, run_id) -> list[str]:

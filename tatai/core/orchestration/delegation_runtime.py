@@ -370,6 +370,9 @@ def detect_steward_boundary_violation(changed_files, file_boundaries, *, cwd=Non
 def build_steward_handoff_prompt(brief, senior_role, locked_spec, contract, handoff_id=''):
     return (f'{brief}\n\n执行领班授权，发起主控 {_role_label(senior_role)}；handoff_id={handoff_id}。'
             '仅在锁定契约与文件边界内推进修测、等待部署及全绿收口。越界、连续失败或需改方案立即升级原主控。'
+            '先执行 verify_commands 全部命令，再调用 tower_submit_result(status="ok", summary="...", '
+            'verifications=[...])，逐条提交真实 command/exit_code 回执；失败、越界或契约矛盾时提交 '
+            'status="failed" 或 "blocked" 交回原主控。提交后再输出大白话结单或部署标签。'
             f'\n锁定契约：{locked_spec}\n明确边界与验收：{json.dumps(contract, ensure_ascii=False)}')
 
 
@@ -517,3 +520,91 @@ def prune_canceled_projection(out, canceled):
     out['delegations'] = [d for d in out['delegations'] if d[0]['_orch_node_id'] not in canceled]
     out['has_dependencies'] = any(n['depends_on'] for n in out['dag_nodes'])
     return out
+
+
+def extract_structured_verifications(result):
+    """Normalize structured evidence from current and legacy result envelopes."""
+    if not isinstance(result, dict):
+        return []
+    meta = result.get('reply_meta')
+    meta = meta if isinstance(meta, dict) else {}
+    items = []
+    for source, keys in ((meta, ('structured_verifications', 'structured_verification')),
+                         (result, ('verifications', 'verification'))):
+        for key in keys:
+            value = source.get(key)
+            for item in value if isinstance(value, list) else [value]:
+                if isinstance(item, dict) and item not in items:
+                    items.append(dict(item))
+    return items
+
+
+def _command_parts(command):
+    """Split only unquoted shell sequence separators, never natural language."""
+    parts, start, quote, escaped, index = [], 0, '', False, 0
+    while index < len(command):
+        char = command[index]
+        if escaped:
+            escaped = False
+        elif char == chr(92) and quote != "'":
+            escaped = True
+        elif quote:
+            if char == quote:
+                quote = ''
+        elif char in ("'", '"'):
+            quote = char
+        elif char == ';' or command[index:index + 2] == '&&':
+            parts.append(' '.join(command[start:index].split()))
+            index += 1 if char == ';' else 2
+            start = index
+            continue
+        index += 1
+    parts.append(' '.join(command[start:].split()))
+    return parts if not quote and not escaped and all(parts) else []
+
+
+def match_verified_commands(commands, verifications):
+    """Return locked commands covered by successful structured receipts, in order."""
+    verified = set()
+    for item in verifications:
+        if (not isinstance(item, dict) or type(item.get('exit_code')) is not int
+                or item['exit_code'] != 0 or item.get('failed_count') not in (None, 0)):
+            continue
+        command = item.get('command')
+        if isinstance(command, str):
+            verified.update(_command_parts(command.strip()))
+    return [command for command in commands if isinstance(command, str)
+            and (parts := _command_parts(command.strip())) and all(p in verified for p in parts)]
+
+
+def _first_int(mapping, *keys, default=0):
+    if isinstance(mapping, dict):
+        for key in keys:
+            val = mapping.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                return int(val)
+    return default
+def extract_node_telemetry(result, role, started_at, finished_at):
+    res = result if isinstance(result, dict) else {}
+    meta = res.get('reply_meta') if isinstance(res.get('reply_meta'), dict) else {}
+    tm = meta.get('turn_metrics') if isinstance(meta.get('turn_metrics'), dict) else {}
+    usage = (tm.get('usage') if isinstance(tm.get('usage'), dict)
+             else meta.get('usage') if isinstance(meta.get('usage'), dict)
+             else res.get('usage') if isinstance(res.get('usage'), dict) else tm)
+    if _first_int(tm, 'segment_count') > 1:
+        usage = meta.get('usage') if isinstance(meta.get('usage'), dict) else res.get('usage') if isinstance(res.get('usage'), dict) else usage
+    dur = _first_int(tm, 'step_duration_ms', 'duration_ms', default=_first_int(meta, 'duration_ms', default=max(0, int(round((finished_at - started_at) * 1000)))))
+    raw_in = _first_int(usage, 'input_tokens', 'prompt_tokens', 'input')
+    cached_in = _first_int(usage, 'cached_input_tokens', 'cache_read_input_tokens', 'cached_tokens', 'cache_read_tokens')
+    total_in = raw_in + cached_in if 'cache_read_tokens' in usage or raw_in < cached_in else raw_in
+    if 'step_input_tokens' in tm or 'step_cache_read_tokens' in tm:
+        total_in, cached_in = _first_int(tm, 'step_input_tokens') + _first_int(tm, 'step_cache_read_tokens'), _first_int(tm, 'step_cache_read_tokens')
+    return {'started_at': float(started_at), 'finished_at': float(finished_at), 'duration_ms': int(dur),
+            'input_tokens': total_in,
+            'cached_input_tokens': cached_in,
+            'output_tokens': _first_int(tm, 'step_output_tokens', default=_first_int(usage, 'output_tokens', 'completion_tokens', 'output')),
+            'model': str(meta.get('effective_model') or meta.get('model') or res.get('model') or role.get('model') or ''),
+            'host': str(meta.get('host') or res.get('host') or role.get('host') or ''),
+            'attempt': max(1, _first_int(meta, 'attempt', default=_first_int(res, 'attempt', default=1))),
+            'rotation_reason': str(meta.get('rotation_reason') or res.get('rotation_reason') or ''),
+            'handoff_id': str(meta.get('handoff_id') or res.get('handoff_id') or role.get('_orch_handoff_id') or '')}

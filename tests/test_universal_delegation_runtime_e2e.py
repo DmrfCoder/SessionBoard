@@ -657,6 +657,96 @@ class MilestoneEngineE2ETests(RuntimeSandbox, unittest.TestCase):
             stats = [e['meta'] for e in teams.list_ledger_entries(self.sid) if e['meta'].get('kind') == 'dag_execution_summary'][-1]
             self.assertEqual(stats['canceled_count'], 0 if green else 1)
 
+    def test_real_mcp_dag_leaf_accounting_zero_and_one_repair(self):
+        for repairs in (0, 1):
+            green = True
+            self.install_config(dict(self.flat_runtime_config(), orchestration_control_enabled=True))
+            issued = False
+            attempts = 0
+            def invoke(name, payload):
+                env = engine.runtime_bridge.current_control_env()
+                response = engine.runtime_bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], name, payload)
+                self.assertTrue(response.get('ok'), response)
+            def worker(role, prompt, instr):
+                nonlocal issued, attempts
+                if role['id'] == 'lead':
+                    if issued: return ('已核对回执。<tower-no-proposal/>', None)
+                    issued = True
+                    invoke('tower_dispatch_tasks', {'tasks': [
+                        dict(id='build', target_role='builder', task_kind='code', side_effect_class='local_isolated_write',
+                             scope_paths=['src/a.py'], brief='定向测试'),
+                        dict(id='check', target_role='sensor', task_kind='ops', side_effect_class='read_only_idempotent',
+                             brief='检查产物', depends_on=['build'])]})
+                    return ('已派出功能块', None)
+                if role['id'] == 'builder':
+                    attempts += 1
+                    success = attempts > repairs
+                    invoke('tower_submit_result', dict(status='ok' if success else 'failed', summary='测试通过' if success else '测试失败',
+                        verification=dict(command='make test', exit_code=0 if success else 1, passed_count=1 if success else 0,
+                                          failed_count=0 if success else 1)))
+                    return ('测试通过' if success else '测试失败', None)
+                invoke('tower_submit_result', dict(status='ok', summary='产物检查通过'))
+                return ('产物检查通过', None)
+            calls = Mock(side_effect=worker)
+            original_telemetry = engine.runtime_bridge._extract_node_telemetry
+            def telemetry(*args):
+                return dict(original_telemetry(*args), duration_ms=100, input_tokens=30,
+                            cached_input_tokens=10, output_tokens=5)
+            with patch.object(engine.runtime_bridge, '_extract_node_telemetry', side_effect=telemetry):
+                self.run_inline(calls, prompt='完成功能块', request_id='mcp-chunk-' + str(repairs))
+            ids = [c.args[0]['id'] for c in calls.call_args_list]
+            self.assertEqual(attempts, repairs + 1)
+            self.assertEqual(ids.count('sensor'), 1 if green else 0, ids)
+            stats = [e['meta'] for e in teams.list_ledger_entries(self.sid) if e['meta'].get('kind') == 'dag_execution_summary'][-1]
+            self.assertEqual(stats['canceled_count'], 0 if green else 1)
+
+            with closing(engine.runtime_bridge._store()) as store:
+                run_id = engine.runtime_bridge._latest_run(store, self.sid).run_id
+                nodes = store.list_nodes(run_id)
+                leaves = [n for n in nodes if n.parent_node_id]
+                self.assertEqual(len(leaves), repairs + 1)
+                self.assertEqual(sum(n.input_tokens for n in leaves), 30 * (repairs + 1))
+                self.assertEqual(sum(n.duration_ms for n in leaves), 100 * (repairs + 1))
+                parents = [n for n in nodes if any(child.parent_node_id == n.node_id for child in leaves)]
+                self.assertEqual(len(parents), 1)
+                self.assertEqual(parents[0].status.value, 'completed')
+                for key in ('duration_ms', 'input_tokens', 'cached_input_tokens', 'output_tokens'):
+                    self.assertEqual(getattr(parents[0], key), 0)
+                    self.assertEqual(sum(getattr(n, key) for n in nodes),
+                                     sum(getattr(n, key) for n in nodes if n not in parents))
+                self.assertFalse(any(n.status.value == 'running' for n in nodes))
+
+    def test_real_mcp_non_dag_dispatch_parent_settles_without_duplicate_telemetry(self):
+        self.install_config(dict(self.flat_runtime_config(), orchestration_control_enabled=True,
+                                 auto_steward_handoff=False))
+        issued = False
+        def invoke(name, payload):
+            env = engine.runtime_bridge.current_control_env()
+            response = engine.runtime_bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], name, payload)
+            self.assertTrue(response['ok'], response)
+        def worker(role, prompt, instruction):
+            nonlocal issued
+            if role['id'] == 'lead':
+                if issued: return '核对完成。<tower-no-proposal/>', None
+                issued = True
+                invoke('tower_dispatch_tasks', dict(tasks=[dict(id='single', target_role='builder',
+                    task_kind='code', side_effect_class='local_isolated_write', brief='实现',
+                    scope_paths=['src/a.py'])]))
+                return '已派单', None
+            invoke('tower_submit_result', dict(status='ok', summary='通过',
+                verifications=[dict(command='test', exit_code=0)]))
+            return '当前通过', None
+        self.run_inline(worker, prompt='实现')
+        with closing(engine.runtime_bridge._store()) as store:
+            nodes = store.list_nodes(engine.runtime_bridge._latest_run(store, self.sid).run_id)
+            leaves = [n for n in nodes if n.parent_node_id]
+            self.assertEqual(len(leaves), 1)
+            parent = store.get_node(leaves[0].parent_node_id)
+            self.assertEqual(parent.status.value, 'completed')
+            self.assertEqual(parent.input_tokens, 0)
+            self.assertEqual(parent.duration_ms, 0)
+            self.assertFalse(any(n.status.value == 'running' for n in nodes))
+
     def test_blocking_alert_survives_new_clean_job_until_original_resolved(self):
         self.install_config(self.flat_runtime_config())
         self.install_blocking_alert()
@@ -872,7 +962,7 @@ class ControlledScopeE2ETests(RuntimeSandbox, unittest.TestCase):
             self.assertEqual(store.get_node(nid).to_dict(), before)
 
     def test_parallel_cow_absolute_evidence_accepts_inside_and_cancels_outside(self):
-        for variant in ('workspace', 'slice', 'observed_workspace', 'observed_slice', 'outside_scope', 'outside_workspace', 'temporary_log'):
+        for variant in ('workspace', 'slice', 'observed_workspace', 'observed_slice', 'outside_scope', 'outside_workspace', 'temporary_log', 'shared_sibling', 'local_sibling', 'tool_sibling'):
             with self.subTest(variant=variant):
                 self.install_controlled(orchestration_cow_enabled=True)
                 for name in ('src', 'tests'):
@@ -919,6 +1009,12 @@ class ControlledScopeE2ETests(RuntimeSandbox, unittest.TestCase):
                             paths.append('/outside-workspace/forbidden.py')
                         if variant == 'temporary_log':
                             paths.append('/tmp/tower-debug.log')
+                        if variant == 'shared_sibling':
+                            result['external_changed_files'] = [str(self.workspace / ('src/b.py' if name == 'a' else 'src/a.py'))]
+                        if name == 'a' and variant == 'local_sibling':
+                            paths.append(str(Path(role['_orch_cwd']) / 'src/b.py'))
+                        if name == 'a' and variant == 'tool_sibling':
+                            result['reply_meta']['boundary_observed_files'] = [str(self.workspace / 'src/b.py')]
                         # This fixture root lives under tmp: explicit boundary evidence
                         # must remain visible even when ordinary temporary paths are filtered.
                         if variant.startswith('observed') or variant == 'outside_scope':
@@ -929,14 +1025,14 @@ class ControlledScopeE2ETests(RuntimeSandbox, unittest.TestCase):
                     return result
                 with patch.object(engine, '_execute_role_step', side_effect=evidence):
                     self.flow(worker, 'cow-' + variant)
-                bad = variant.startswith('outside')
+                bad = variant.startswith('outside') or variant in ('local_sibling', 'tool_sibling')
                 self.assertEqual(sum(mode == 'ops' for _, mode in calls), 0 if bad else 1, (calls, [r['reply_meta'] for r in results]))
                 violations = [r['reply_meta'].get('chunk_boundary_violation') for r in results]
                 self.assertEqual(any(violations), bad, violations)
                 if variant == 'temporary_log':
                     self.assertTrue(any('/tmp/tower-debug.log' in r.get('changed_files', []) for r in results))
                     self.assertFalse(any(violations), violations)
-                if bad:
+                if variant.startswith('outside'):
                     self.assertTrue(any('forbidden.py' in str(v) for v in violations))
                 self.assertEqual(len(slice_dirs), 2)
                 self.assertTrue(all(not Path(p).exists() for p in slice_dirs))
@@ -1043,6 +1139,54 @@ class StageTwoRuntimeE2ETests(RuntimeSandbox, unittest.TestCase):
                 stats = [e['meta'] for e in teams.list_ledger_entries(self.sid) if e['meta'].get('kind') == 'dag_execution_summary'][-1]
                 self.assertEqual(stats['canceled_count'], 1 if bad else 0)
 
+    def test_third_dag_slice_commit_keeps_prior_authorized_writes_out_of_its_boundary(self):
+        self.install_config(dict(self.flat_runtime_config(), orchestration_control_enabled=True,
+                                 orchestration_cow_enabled=False, auto_steward_handoff=False))
+        issued, results = False, []
+        def invoke(name, arguments):
+            env = engine.runtime_bridge.current_control_env()
+            response = engine.runtime_bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], name, arguments)
+            self.assertTrue(response['ok'], response)
+        def worker(role, prompt, instruction):
+            nonlocal issued
+            if role['id'] == 'lead':
+                if issued: return '已核对。<tower-no-proposal/>', None
+                issued = True
+                invoke('tower_publish_spec', dict(essence='three slices', invariants=['scopes'],
+                    root_cause_or_exception='contract', file_boundaries=['src/a.py', 'src/b.py', 'src/c.py'],
+                    verify_commands=['test all']))
+                invoke('tower_dispatch_tasks', dict(tasks=[
+                    dict(id=key, target_role='builder' if key == 'a' else 'sensor',
+                         task_kind='code', side_effect_class='local_isolated_write',
+                         brief=key, scope_paths=['src/' + key + '.py'],
+                         depends_on=[] if key in ('a', 'b') else ['a', 'b'])
+                    for key in ('a', 'b', 'c')]))
+                return '已派单', None
+            target = self.workspace / ('src/' + instruction + '.py')
+            target.parent.mkdir(exist_ok=True)
+            target.write_text('value = 1')
+            invoke('tower_submit_result', dict(status='ok', summary='通过',
+                verifications=[dict(command='test ' + instruction, exit_code=0)]))
+            return '当前通过', None
+        original = engine._execute_role_step
+        def evidence(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if args[4] == 'c':
+                result['changed_files'] = ['src/a.py', 'src/b.py', 'src/c.py']
+                result['reply_meta']['commit_deltas'] = [dict(files=['src/a.py', 'src/b.py', 'src/c.py'])]
+                results.append(result)
+            return result
+        with patch.object(engine, '_execute_role_step', side_effect=evidence):
+            self.run_inline(worker, prompt='实现三块', request_id='third-commit')
+        self.assertEqual(len(results), 1)
+        self.assertFalse(results[0]['reply_meta'].get('chunk_boundary_violation'), results)
+        stats = [e['meta'] for e in teams.list_ledger_entries(self.sid)
+                 if e['meta'].get('kind') == 'dag_execution_summary'][-1]
+        self.assertEqual(stats['canceled_count'], 0)
+        with closing(engine.runtime_bridge._store()) as store:
+            nodes = store.list_nodes(engine.runtime_bridge._latest_run(store, self.sid).run_id)
+            self.assertFalse(any(n.status.value in ('failed', 'running') for n in nodes))
+
     def test_multiple_waves_delay_handoff_and_persist_each_gate_on_existing_handoff(self):
         self.install_config(self.flat_runtime_config())
         lead_count, steward_count = 0, 0
@@ -1146,6 +1290,45 @@ class StageTwoRuntimeE2ETests(RuntimeSandbox, unittest.TestCase):
                 verification=dict(command='run block', exit_code=0, passed_count=1)))
             return 'Ran 1 test in 0.01s OK', None
         self.run_inline(worker, prompt='按契约完成')
+        self.assertEqual(len(stewards), 1)
+        diag = self.state()['last_auto_steward_gate']
+        self.assertTrue(diag['allowed'])
+        self.assertEqual(diag['spec_source'], 'published_spec')
+        self.assertEqual(diag['verify_cmd_count'], 1)
+
+    def test_mcp_steward_multi_receipts_close_without_reawakening_senior(self):
+        self.install_config(dict(self.flat_runtime_config(), orchestration_control_enabled=True))
+        issued, stewards = False, []
+        def invoke(name, arguments):
+            env = engine.runtime_bridge.current_control_env()
+            response = engine.runtime_bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], name, arguments)
+            self.assertTrue(response['ok'], response)
+        def worker(role, prompt, instruction):
+            nonlocal issued
+            if role.get('_execution_steward_active'):
+                stewards.append(role['id'])
+                self.assertIn('run integration', prompt)
+                invoke('tower_submit_result', dict(status='ok', summary='核验完成',
+                    verifications=[dict(command='run integration', exit_code=0),
+                                   dict(command='run block', exit_code=0)]))
+                return '此前扩展回归超时仍保留，当前核验完成。', None
+            if role['id'] == 'lead' and not issued:
+                issued = True
+                invoke('tower_publish_spec', dict(essence='独立功能块', invariants=['限定源码范围'],
+                    root_cause_or_exception='结构化契约直通', file_boundaries=['src/a.py'], verify_commands=['run integration']))
+                invoke('tower_dispatch_tasks', dict(tasks=[dict(id='build', target_role='builder',
+                    task_kind='code', side_effect_class='local_isolated_write', brief='实现本块',
+                    scope_paths=['src/a.py'], verify_commands=['run block'])]))
+                return '契约已锁定，执行功能块。', None
+            if role['id'] == 'lead': return '已核对回执。<tower-no-proposal/>', None
+            invoke('tower_submit_result', dict(status='ok', summary='本块测试通过',
+                verification=dict(command='run block', exit_code=0, passed_count=1)))
+            return 'Ran 1 test in 0.01s OK', None
+        calls = Mock(side_effect=worker)
+        self.run_inline(calls, prompt='按契约完成')
+        self.assertEqual(sum(c.args[0]['id'] == 'lead' for c in calls.call_args_list), 1)
+        self.assertFalse(any(e['meta'].get('kind') == 'steward_re_escalation'
+                             for e in teams.list_ledger_entries(self.sid)))
         self.assertEqual(len(stewards), 1)
         diag = self.state()['last_auto_steward_gate']
         self.assertTrue(diag['allowed'])
@@ -1321,3 +1504,45 @@ class StageTwoRuntimeE2ETests(RuntimeSandbox, unittest.TestCase):
             self.run_inline(worker, prompt='实现本块')
         self.assertEqual(len(attempts), 2)
         self.assertFalse(any(r['reply_meta'].get('chunk_boundary_violation') for r in results))
+
+
+class WiringEvidenceTests(unittest.TestCase):
+    def test_physical_vs_shared_and_prior_commit_evidence(self):
+        with __import__('tempfile').TemporaryDirectory() as tmp:
+            gate, local = str(Path(tmp) / 'gate'), str(Path(tmp) / 'slice')
+            base = dict(repair_cwd=local, gate_cwd=gate, isolated_slice=True,
+                        sibling_scopes=['src/b.py'], uncommitted=[], prior_written_files=['src/b.py'],
+                        contract_boundaries=['src/a.py', 'src/b.py'])
+            def check(result, **extra):
+                return engine._chunk_boundary_evidence(result, **dict(base, **extra))
+            self.assertEqual(check(dict(external_changed_files=[gate + '/src/b.py'])), [])
+            self.assertEqual(check(dict(changed_files=[local + '/src/b.py'])), ['src/b.py'])
+            self.assertEqual(check(dict(reply_meta=dict(boundary_observed_files=[gate + '/src/b.py']),
+                                        external_changed_files=[gate + '/src/b.py'])), ['src/b.py'])
+            delta = dict(commit_deltas=[dict(worktree=gate, files=['src/b.py'])])
+            self.assertEqual(check(delta), [])
+            self.assertEqual(check(delta, uncommitted=['src/b.py']), ['src/b.py'])
+            self.assertEqual(check(delta, prior_written_files=[]), ['src/b.py'])
+            self.assertEqual(check(delta, contract_boundaries=['src/a.py']), ['src/b.py'])
+            self.assertEqual(check(dict(changed_files=['src/b.py']), isolated_slice=False), [])
+            self.assertEqual(check({}, isolated_slice=False, uncommitted=['src/b.py']), [])
+            self.assertEqual(check(dict(changed_files=['src/b.py'],
+                commit_deltas=[dict(files=['src/b.py'])])), [])
+            self.assertEqual(check(dict(reply_meta=dict(boundary_observed_files=['src/b.py'])),
+                                   isolated_slice=False), ['src/b.py'])
+
+    def test_structured_success_is_not_prose_failure_and_receipt_failures_win(self):
+        result = dict(clean_reply='此前扩展回归超时仍保留', reply_meta=dict(
+            structured_step_status='ok', structured_verifications=[
+                dict(command='test a', exit_code=0), dict(command='test b', exit_code=0)]))
+        self.assertEqual(engine._objective_verification_outcome(result), 'passed')
+        self.assertEqual(engine._steward_verified_commands(result, ['test a && test b']), ['test a && test b'])
+        result['reply_meta']['structured_verifications'][1]['exit_code'] = 1
+        self.assertEqual(engine._objective_verification_outcome(result), 'failed')
+        self.assertEqual(engine._steward_verified_commands(result, ['test a']), [])
+        result['reply_meta']['structured_verifications'] = []
+        self.assertEqual(engine._objective_verification_outcome(result), '')
+
+
+if __name__ == '__main__':
+    unittest.main()
