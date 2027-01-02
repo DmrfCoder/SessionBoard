@@ -133,6 +133,74 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         self.assertEqual(out['design_confirm_summary'], 'human')
         self.assertEqual(out['delegations'], [])
 
+    def test_live_completed_turn_keeps_old_failures_after_review_and_cancellation(self):
+        from tatai.core.orchestration import state_machine
+        rid = self.sid + ':turn73827'
+        with closing(self.store()) as store:
+            store.create_run(RunRecord(rid, self.sid, meta=dict(turn_lifecycle_managed=True, turn_seq=73827)))
+            store.add_nodes(rid, [TaskNode('old-attempt', status=NodeStatus.FAILED,
+                role_id='coder', scope=['prior.py']), TaskNode('840-green', status=NodeStatus.COMPLETED,
+                role_id='steward', scope=['final.py']), TaskNode('unstarted')])
+        run = bridge.finalize_turn_run(self.sid, 'turn73827', outcome='completed')
+        self.assertEqual(run.status, RunStatus.COMPLETED)
+        for event in ('cancelled', 'skipped', 'error', 'failed', 'clean', 'resolved', 'dismissed'):
+            bridge.sync_async_review_result(self.sid, dict(status=event, verdict='CLEAN', turn_seq=73827), run_id=rid)
+            bridge.cancel_dispatch_nodes(rid, ['unstarted'], reason='superseded')
+            with closing(self.store()) as store:
+                run = store.get_run(rid)
+                self.assertEqual((run.status, run.delivery_state),
+                                 (RunStatus.COMPLETED, DeliveryState.VERIFIED_DELIVERABLE))
+                self.assertEqual(run.meta['turn_outcome'], 'completed')
+                self.assertEqual(store.get_node('old-attempt').status, NodeStatus.FAILED)
+                self.assertEqual(state_machine.advance_run(store, rid).status, RunStatus.COMPLETED)
+        bridge.settle_parent_chunk_node(rid, '840-green', status='completed', summary='already settled')
+        with closing(self.store()) as store:
+            self.assertEqual(store.get_run(rid).status, RunStatus.COMPLETED)
+
+    def test_settled_noncompleted_turn_survives_review_and_run_scoped_cancel(self):
+        for outcome, expected in [('failed', RunStatus.FAILED), ('stopped', RunStatus.CANCELED),
+                                  ('awaiting_async', RunStatus.AWAITING_ASYNC), ('paused_checkpoint', RunStatus.PAUSED)]:
+            rid = self.sid + ':settled-' + outcome
+            with closing(self.store()) as store:
+                store.create_run(RunRecord(rid, self.sid, meta=dict(turn_lifecycle_managed=True)))
+                store.add_nodes(rid, [TaskNode(outcome + '-pending')])
+            bridge.finalize_turn_run(self.sid, 'settled-' + outcome, outcome=outcome)
+            bridge.cancel_dispatch_nodes(rid, [outcome + '-pending'], reason='unstarted')
+            for event in ('cancelled', 'skipped', 'clean', 'resolved', 'dismissed', 'running'):
+                bridge.sync_async_review_result(self.sid, dict(status=event, verdict='CLEAN'), run_id=rid)
+                with closing(self.store()) as store:
+                    run = store.get_run(rid)
+                    self.assertEqual((run.status, run.delivery_state), (expected, DeliveryState.IN_PROGRESS))
+                    self.assertEqual(run.meta['turn_outcome'], outcome)
+            if outcome in ('awaiting_async', 'paused_checkpoint'):
+                with closing(self.store()) as store:
+                    self.assertEqual(store.get_node(outcome + '-pending').status, NodeStatus.CANCELED)
+                    self.assertIn('node_canceled', [e.event_kind for e in store.list_events(rid)])
+
+    def test_review_adapter_turn_sequence_and_latent_alert_safety(self):
+        with closing(self.store()) as store:
+            store.update_run(self.run_id, status=RunStatus.COMPLETED,
+                delivery_state=DeliveryState.PREVIEW_PENDING_REVIEW,
+                meta=dict(turn_seq=200, turn_settled=True, turn_outcome='completed',
+                          review_tier='async_gated_merge', async_review_verdict='ALERT'))
+        for event in ('cancelled', 'running', 'clean', 'resolved'):
+            bridge.sync_async_review_result(self.sid, dict(status=event, verdict='CLEAN', turn_seq=100))
+            with closing(self.store()) as store:
+                self.assertNotIn('async_review_status', store.get_run(self.run_id).meta)
+        bridge.sync_async_review_result(self.sid, dict(status='cancelled', turn_seq=200))
+        with closing(self.store()) as store:
+            run = store.get_run(self.run_id)
+            self.assertEqual(run.meta['async_review_verdict'], 'ALERT')
+            self.assertEqual(run.delivery_state, DeliveryState.PREVIEW_PENDING_REVIEW)
+            self.assertNotIn('async_review_bypassed', run.meta)
+        bridge.sync_async_review_result(self.sid, dict(status='alert', turn_seq=200, findings=[{'severity': 'P1'}]))
+        bridge.sync_async_review_result(self.sid, dict(status='error', turn_seq=200))
+        with closing(self.store()) as store:
+            self.assertEqual(store.get_run(self.run_id).delivery_state, DeliveryState.BLOCKED_BY_REVIEW)
+        bridge.sync_async_review_result(self.sid, dict(status='clean', verdict='CLEAN', turn_seq=200))
+        with closing(self.store()) as store:
+            self.assertEqual(store.get_run(self.run_id).delivery_state, DeliveryState.VERIFIED_DELIVERABLE)
+
     def test_final_authority_clears_pending_wait(self):
         for outcome in ('completed', 'failed', 'stopped'):
             rid = self.sid + ':' + outcome
@@ -2102,7 +2170,8 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         from tatai.core.orchestration.contracts import StepReceipt
         run_id = self.sid + ':write-after-review'
         with closing(self.store()) as store:
-            store.create_run(RunRecord(run_id, self.sid))
+            store.create_run(RunRecord(run_id, self.sid, meta={'async_review_bypassed': True,
+                'async_review_verdict': 'CLEAN'}))
             store.add_nodes(run_id, [TaskNode('old-review', task_kind='review', status=NodeStatus.COMPLETED,
                 receipt=StepReceipt(verdict='CLEAN'))])
         result = step(self.board, self.sid, self.cfg,
@@ -2110,6 +2179,8 @@ class OrchestrationIntegrationTests(unittest.TestCase):
             root_req_id='write-after-review')
         with closing(self.store()) as store:
             self.assertEqual(store.get_node('old-review').receipt.verdict, 'CLEAN')
+            self.assertNotIn('async_review_bypassed', store.get_run(run_id).meta)
+            self.assertNotIn('async_review_verdict', store.get_run(run_id).meta)
             self.assertNotEqual(store.get_run(run_id).delivery_state, DeliveryState.PREVIEW_PENDING_REVIEW)
 
     def test_running_integration_observation_arms_before_delivery_gate(self):
