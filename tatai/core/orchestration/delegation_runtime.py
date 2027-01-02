@@ -4,6 +4,7 @@ import os
 import posixpath
 import tempfile
 import uuid
+from . import steward_contract
 from .contracts import TaskNode
 from .verify_match import equivalent_test_command
 from .context_store import extract_blackboard_contract
@@ -393,6 +394,8 @@ def build_steward_handoff_prompt(brief, senior_role, locked_spec, contract, hand
             '先执行 verify_commands 全部命令，再调用 tower_submit_result(status="ok", summary="...", '
             'verifications=[...])，逐条提交真实 command/exit_code 回执；失败、越界或契约矛盾时提交 '
             'status="failed" 或 "blocked" 交回原主控。提交后再输出大白话结单或部署标签。'
+            '若验收全绿但仍有后续波次、边界外改动或需主控决策收口，提交 '
+            'tower_submit_result(status="ok", return_to_coordinator=True, ...) 交回原主控，禁止未交付直接结束回合。'
             f'\n锁定契约：{locked_spec}\n明确边界与验收：{json.dumps(contract, ensure_ascii=False)}')
 
 
@@ -440,6 +443,16 @@ def evaluate_auto_handoff_steward(*, team_cfg, current_role_id, coord_id, stewar
         (bool(has_blocking_review), 'blocking_review'),
     )
     blocking = [reason for blocked, reason in gates if blocked]
+    locked_payload = _json_spec_payload(locked_spec) if isinstance(locked_spec, str) else None
+    if steward_contract.spec_looks_like_json(locked_spec) and locked_payload is None:
+        blocking.append('unparseable_locked_spec')
+    board = blackboard if isinstance(blackboard, dict) else {}
+    candidates = [published_spec, locked_payload, board]
+    for key in ('spec_text', 'contract'):
+        value = board.get(key)
+        candidates.append(_json_spec_payload(value) if isinstance(value, str) else value)
+    if any(steward_contract.spec_has_pending_waves(value) for value in candidates):
+        blocking.append('pending_waves_remaining')
     if uncovered:
         blocking.append('incomplete_spec_boundaries')
     return dict(allowed=not blocking, reason=blocking[0] if blocking else '',

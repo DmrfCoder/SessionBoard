@@ -1838,6 +1838,221 @@ class StageTwoRuntimeE2ETests(RuntimeSandbox, unittest.TestCase):
         self.assertFalse(any(r['reply_meta'].get('chunk_boundary_violation') for r in results))
 
 
+class StewardOwnershipE2ETests(RuntimeSandbox, unittest.TestCase):
+    flat_runtime_config = MilestoneEngineE2ETests.flat_runtime_config
+
+    def invoke(self, name, arguments):
+        env = engine.runtime_bridge.current_control_env()
+        result = engine.runtime_bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], name, arguments)
+        self.assertTrue(result['ok'], result)
+
+    def managed_checkout(self, *, managed=True):
+        from tatai.web.handlers import worktree
+        record = dict(managed_by_tower=managed, worktree_path=str(self.workspace), repo_root=str(self.workspace),
+                      status='active', meta={}, branch_name='isolated', session_id=self.sid, host='codex')
+        self.enterContext(patch.object(worktree, 'bound_worktree', return_value=record))
+        self.enterContext(patch.object(worktree, 'worktree_deploy_prompt', return_value=''))
+        self.enterContext(patch.object(worktree, 'prepare_post_deploy_report_wait', return_value=False))
+        return record
+
+    def test_long_mult_wave_spec_keeps_controller_for_second_wave(self):
+        for control in ({'remaining_waves': ['second']}, {'return_to_coordinator': True}):
+            self.install_config(self.flat_runtime_config())
+            leads, stewards = [], []
+            payload = dict(essence='说明' * 3000, file_boundaries=['src/a.py'],
+                           verify_commands=['run integration'], slices=[dict(scope=['src/a.py'], verify_cmd='run block')],
+                           **control)
+            def worker(role, prompt, instruction):
+                if role.get('_execution_steward_active'):
+                    stewards.append(role['id'])
+                    return 'run integration: Ran 1 test in 0.01s OK', None
+                if role['id'] == 'lead':
+                    leads.append(instruction)
+                    if len(leads) == 1:
+                        return ('<tower-spec>' + json.dumps(payload) + '</tower-spec>'
+                                '<tower-delegate to="builder" mode="code" scope="src/a.py">第一波</tower-delegate>'), None
+                    self.assertIn('pending_waves_remaining', self.state()['last_auto_steward_gate']['blocking_reasons'])
+                    if len(leads) == 2:
+                        saved = json.loads(teams.latest_turn_spec(self.sid))
+                        self.assertEqual(saved['slices'], payload['slices'])
+                        return '<tower-delegate to="builder" mode="code" scope="src/a.py">第二波</tower-delegate>', None
+                    return '两波已完成。<tower-no-proposal/>', None
+                target = self.workspace / 'src/a.py'
+                target.parent.mkdir(exist_ok=True)
+                target.write_text(instruction)
+                return 'run block: Ran 1 test in 0.01s OK', None
+            self.run_inline(worker, prompt='完成两波', request_id='waves-' + next(iter(control)))
+            self.assertEqual(len(leads), 3)
+            self.assertFalse(stewards)
+
+    def test_corrupt_locked_spec_never_falls_back_to_auto_steward(self):
+        self.install_config(self.flat_runtime_config())
+        calls = []
+        def worker(role, prompt, instruction):
+            calls.append(role['id'])
+            if len(calls) == 1:
+                return ('<tower-spec>{"file_boundaries": [</tower-spec>'
+                        '<tower-delegate to="builder" mode="code" scope="src/a.py" verify_cmd="run block">第一波</tower-delegate>'), None
+            if role['id'] == 'lead':
+                self.assertIn('unparseable_locked_spec', self.state()['last_auto_steward_gate']['blocking_reasons'])
+                return '主控处理损坏契约。<tower-no-proposal/>', None
+            return 'run block: Ran 1 test in 0.01s OK', None
+        self.run_inline(worker, prompt='执行契约')
+        self.assertEqual(calls, ['lead', 'builder', 'lead'])
+
+    def run_ownership_case(self, *, explicit=False, delivery=False, managed=True, automatic=True,
+                           changes=True, head_change=False, missing_receipt=False):
+        from tatai.web.handlers import worktree
+        self.install_config(dict(self.flat_runtime_config(), orchestration_control_enabled=True))
+        self.managed_checkout(managed=managed)
+        self.enterContext(patch.object(worktree, '_auto_merge_enabled', return_value=automatic))
+        self.enterContext(patch.object(worktree, '_auto_deploy_enabled', return_value=automatic))
+        self.enterContext(patch.object(engine, '_maybe_schedule_async_code_review', return_value=None))
+        calls, snapshots, audited = [], [], []
+        def audit(*args, **kw):
+            audited.append((args[3]['id'], args[4]['clean_reply']))
+            self.assertNotIn('领班验绿', args[4]['clean_reply']) if not delivery and (explicit or automatic and managed and changes) else None
+            return None
+        self.enterContext(patch.object(engine, '_audit_closing_reply', side_effect=audit))
+        self.enterContext(patch.object(engine, '_closing_deterministic_issue', return_value=False))
+        def worker(role, prompt, instruction):
+            calls.append((role['id'], bool(role.get('_execution_steward_active'))))
+            if role.get('_execution_steward_active'):
+                state = self.state()['execution_steward']
+                self.assertEqual(state['gate_rejects'], 0)
+                if not missing_receipt:
+                    args = dict(status='ok', summary='领班验绿', verifications=[dict(command='run integration', exit_code=0)])
+                    if explicit: args['return_to_coordinator'] = True
+                    self.invoke('tower_submit_result', args)
+                return '领班验绿。' + ('\n<tower-deploy-after-merge>交付</tower-deploy-after-merge>' if delivery else ''), None
+            if role['id'] == 'lead':
+                if len([r for r, active in calls if r == 'lead' and not active]) == 1:
+                    self.invoke('tower_publish_spec', dict(essence='本波', invariants=['安全'], root_cause_or_exception='修复',
+                        file_boundaries=['src/a.py'], verify_commands=['run integration']))
+                    self.invoke('tower_dispatch_tasks', dict(tasks=[dict(id='build', target_role='builder', task_kind='code',
+                        side_effect_class='local_isolated_write', brief='第一波', scope_paths=['src/a.py'], verify_commands=['run block'])]))
+                    return '派单完成。', None
+                self.assertIsNone(self.state().get('execution_steward'))
+                target = self.workspace / 'src/a.py'
+                target.parent.mkdir(exist_ok=True)
+                target.write_text('value = 2\n')
+                return '主控完成第二波并交付。\n<tower-deploy-after-merge>交付</tower-deploy-after-merge>', None
+            if changes:
+                target = self.workspace / 'src/a.py'
+                target.parent.mkdir(exist_ok=True)
+                target.write_text('value = 1')
+            self.invoke('tower_submit_result', dict(status='ok', summary='块通过',
+                verifications=[dict(command='run block', exit_code=0)]))
+            return '块通过。', None
+        original = engine._execute_role_step
+        def execute(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if args[3].get('_execution_steward_active'):
+                snapshots.append(result)
+            return result
+        if head_change:
+            self.enterContext(patch.object(engine, '_git_head_sha', side_effect=lambda *a: 'after' if snapshots else 'before'))
+        with patch.object(engine, '_execute_role_step', side_effect=execute):
+            self.run_inline(worker, prompt='完成闭环')
+        return calls, snapshots, audited
+
+    def test_explicit_green_return_is_persisted_before_controller_reentry(self):
+        calls, snapshots, audited = self.run_ownership_case(explicit=True)
+        self.assertEqual([r for r, active in calls if r == 'lead'], ['lead', 'lead'])
+        result = snapshots[0]
+        self.assertTrue(result['reply_meta']['steward_return_to_coordinator'])
+        self.assertTrue(result['reply_meta']['integration_verified'])
+        self.assertTrue(result['reply_meta']['is_intermediate'])
+        entry = next(e for e in teams.list_ledger_entries(self.sid) if e['seq'] == result['seq'])
+        self.assertTrue(entry['meta']['integration_verified'])
+        self.assertTrue(entry['meta']['is_intermediate'])
+        self.assertFalse(any('领班验绿' in text for _, text in audited))
+
+    def test_silent_steward_cannot_drop_managed_delivery_ownership(self):
+        calls, snapshots, audited = self.run_ownership_case()
+        self.assertEqual(len([r for r, active in calls if r == 'lead']), 2)
+        self.assertEqual(sum(active for _, active in calls), 1)
+        self.assertEqual((self.workspace / 'src/a.py').read_text(), 'value = 2\n')
+        self.assertTrue(snapshots[0]['reply_meta']['is_intermediate'])
+        entries = teams.list_ledger_entries(self.sid)
+        self.assertTrue(any('自动交回原主控' in e['text'] for e in entries if e['entry_kind'] == 'handoff'))
+        self.assertTrue(any('第二波' in e['text'] for e in entries if e['entry_kind'] == 'role_reply'))
+        self.assertTrue(any('_worktree_deploy_control' in e['meta'] for e in entries), [(e['text'], e['meta']) for e in entries])
+
+    def test_normal_steward_delivery_closes_without_extra_controller_hop(self):
+        calls, snapshots, _ = self.run_ownership_case(delivery=True)
+        self.assertEqual(len([r for r, active in calls if r == 'lead']), 1)
+        self.assertEqual(sum(active for _, active in calls), 1)
+        self.assertFalse(snapshots[0]['reply_meta']['is_intermediate'])
+
+    def test_ownership_guard_preserves_unmanaged_disabled_and_no_change_turns(self):
+        for options in (dict(managed=False), dict(automatic=False), dict(changes=False)):
+            with self.subTest(options=options):
+                calls, snapshots, _ = self.run_ownership_case(**options)
+                self.assertEqual(len([r for r, active in calls if r == 'lead']), 1)
+                self.assertFalse(snapshots[0]['reply_meta']['is_intermediate'])
+
+    def test_baseline_and_head_change_also_preserve_delivery_ownership(self):
+        for options in (dict(changes=False, head_change=True),):
+            with self.subTest(options=options):
+                calls, snapshots, _ = self.run_ownership_case(**options)
+                self.assertEqual(len([r for r, active in calls if r == 'lead']), 2)
+                self.assertTrue(snapshots[0]['reply_meta']['is_intermediate'])
+
+    def test_recovered_baseline_writes_preserve_delivery_ownership(self):
+        from tatai.web.handlers import worktree
+        self.install_config(self.flat_runtime_config())
+        self.managed_checkout()
+        teams.update_team_state(self.sid, execution_steward=dict(active=True, role_id='builder', granted_by='lead',
+            handoff_id='restart', file_boundaries=['src/a.py'], baseline_written_files=['src/a.py'],
+            integration_verified=True, gate_rejects=0))
+        calls = []
+        def worker(role, prompt, instruction):
+            calls.append(role['id'])
+            return ('领班验绿。' if role['id'] == 'builder' else '主控已交付。<tower-merge-to-main />'), None
+        with patch.object(worktree, '_auto_merge_enabled', return_value=True), \
+                patch.object(worktree, '_auto_deploy_enabled', return_value=True), \
+                patch.object(engine, '_audit_closing_reply', return_value=None), \
+                patch.object(engine, '_closing_deterministic_issue', return_value=False):
+            self.run_inline(worker, prompt='继续闭环', record_user_entry=False)
+        self.assertEqual(calls, ['builder', 'lead'])
+        reply = next(e for e in teams.list_ledger_entries(self.sid) if e['entry_kind'] == 'role_reply' and e['role_id'] == 'builder')
+        self.assertTrue(reply['meta']['is_intermediate'])
+
+    def test_explicit_return_without_verification_still_fails_closed(self):
+        calls, snapshots, _ = self.run_ownership_case(explicit=True, missing_receipt=True)
+        self.assertEqual(len([r for r, active in calls if r == 'lead']), 2)
+        self.assertFalse(snapshots[0]['reply_meta']['integration_verified'])
+        self.assertTrue(any('缺少合龙集成验收回执' in e['text'] for e in teams.list_ledger_entries(self.sid)))
+
+    def test_historical_gate_rejects_do_not_revoke_new_steward_but_own_reject_does(self):
+        for own in (False, True):
+            self.install_config(self.flat_runtime_config())
+            teams.update_team_state(self.sid, execution_steward=dict(active=True, role_id='builder', granted_by='lead',
+                handoff_id='resume', file_boundaries=['src/a.py'], verify_commands=[], gate_rejects=0),
+                final_gate_state=dict(status='reject', round=3))
+            calls, rejects = [], []
+            def worker(role, prompt, instruction):
+                calls.append(role['id'])
+                if role['id'] == 'builder':
+                    self.assertEqual(self.state()['final_gate_state']['round'], 3)
+                    self.assertEqual(self.state()['execution_steward']['gate_rejects'], 0)
+                return '领班完成。' if role['id'] == 'builder' else '主控收口。<tower-no-proposal/>', None
+            def audit(*args, **kw):
+                if own and args[3]['id'] == 'builder' and not kw.get('deterministic_only'):
+                    rejects.append(True)
+                    return dict(gate_verdict='REJECT', summary='需返修', hard_issues=[], item_updates=[])
+                return None
+            with patch.object(engine, '_audit_closing_reply', side_effect=audit), \
+                    patch.object(engine, '_closing_deterministic_issue', return_value=own), \
+                    patch.object(engine, '_gate_rework_instruction', return_value='请返修'):
+                self.run_inline(worker, prompt='继续当前任务', record_user_entry=False)
+            self.assertEqual(calls, ['builder', 'lead'] if own else ['builder'])
+            self.assertEqual(len(rejects), int(own))
+            self.assertEqual(any(e['meta'].get('kind') == 'steward_re_escalation'
+                                 for e in teams.list_ledger_entries(self.sid)), own)
+
+
 class WiringEvidenceTests(unittest.TestCase):
     def test_physical_vs_shared_and_prior_commit_evidence(self):
         with __import__('tempfile').TemporaryDirectory() as tmp:
