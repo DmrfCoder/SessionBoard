@@ -376,6 +376,77 @@ class TeamStickyMentionTests(TeamTurnSandbox, unittest.TestCase):
         self.assertFalse(replies[-1]['meta']['is_intermediate'])
         self.check_public_default('3-1', '3-1')
 
+    def test_legacy_steward_sticky_is_hidden_and_cleared_on_manual_followup(self):
+        self.assertEqual(teams.normalize_sticky_role_source('steward_handoff'), 'steward_handoff')
+        teams.update_team_state(self.sid, sticky_role_id='2-1', sticky_role_source='steward_handoff')
+        state = self.state()
+        self.assertIsNone(teams.sticky_role_id(self.cfg, state))
+        self.assertEqual(teams.resolve_default_role_id(self.cfg, state), '2-2')
+        self.check_public_default('2-2')
+
+        proposal = dict(state, last_turn_was_proposal=True, last_design_coordinator_role_id='3-1')
+        for legacy_id in ('2-1', '2-2'):
+            self.assertEqual(teams.resolve_default_role_id(
+                self.cfg, dict(proposal, sticky_role_id=legacy_id)), '3-1')
+
+        with patch.object(orchestrator, '_run_dynamic_flow', wraps=orchestrator._run_dynamic_flow) as flow:
+            self.run_turn('请补充一个例子。', ['2-2'], initial_role='2-2')
+        self.assertFalse(flow.call_args.kwargs['direct_mention'])
+        self.assertIsNone(self.state()['sticky_role_id'])
+        self.assertIsNone(self.state()['sticky_role_source'])
+
+    def test_active_steward_does_not_override_display_or_manual_followup(self):
+        for user_lock, expected in ((None, '2-2'), ('3-1', '3-1')):
+            with self.subTest(user_lock=user_lock):
+                source = 'user_mention' if user_lock else None
+                teams.update_team_state(
+                    self.sid, sticky_role_id=user_lock, sticky_role_source=source,
+                    execution_steward={'active': True, 'role_id': '2-1'},
+                )
+                self.check_public_default(expected, user_lock)
+                self.assertEqual(teams.resolve_active_controller_state(self.cfg, self.state()), ('2-1', False))
+                self.run_turn('请补充一个例子。', [expected], initial_role=expected)
+                self.check_public_default(expected, user_lock)
+                self.assertIsNone(self.state()['execution_steward'])
+                self.assertEqual(self.state()['sticky_role_source'], source)
+
+    def test_running_checkpoint_and_escalation_take_precedence_over_steward(self):
+        state = dict(status='running', execution_steward={'active': True, 'role_id': '2-1'})
+        checkpoint = dict(state, inflight_checkpoint={'dynamic_coordinator_role_id': '3-1'})
+        self.assertEqual(teams.resolve_active_controller_state(self.cfg, checkpoint), ('3-1', True))
+        escalated = dict(state, inflight_checkpoint={'escalated_to_coordinator': True})
+        self.assertEqual(teams.resolve_active_controller_state(self.cfg, escalated), ('3-1', True))
+
+    def test_config_changes_clear_only_invalid_execution_stewards(self):
+        steward = {'active': True, 'role_id': '2-1'}
+        for configure in (teams.enable_team_session, teams.update_team_session_config):
+            for change in ('pipeline', 'disable_role', 'delete_role', 'disable_steward'):
+                with self.subTest(configure=configure.__name__, change=change):
+                    configure(self.sid, self.cfg)
+                    teams.update_team_state(self.sid, execution_steward=steward)
+                    configure(self.sid, self.cfg)
+                    saved = self.state()
+                    self.assertEqual(saved['execution_steward'], steward)
+
+                    cfg = deepcopy(self.cfg)
+                    if change == 'pipeline':
+                        cfg['mode'] = 'pipeline'
+                    elif change == 'disable_role':
+                        cfg['roles'][-1]['enabled'] = False
+                    elif change == 'delete_role':
+                        cfg['roles'].pop()
+                    else:
+                        cfg['execution_steward_enabled'] = False
+                    configure(self.sid, cfg)
+                    info = teams.get_team_session(self.sid)
+                    self.assertIsNone(teams.active_execution_steward(info['config'], saved))
+                    self.assertIsNone(info['state']['execution_steward'])
+
+    def test_disabling_team_clears_execution_steward(self):
+        teams.update_team_state(self.sid, execution_steward={'active': True, 'role_id': '2-1'})
+        self.assertTrue(teams.disable_team_session(self.sid))
+        self.assertIsNone(self.state()['execution_steward'])
+
     def test_config_edits_clear_only_invalid_or_superseded_sticky_roles(self):
         self.run_turn('@2-1 请解释接口。', ['2-1'])
         cfg = deepcopy(self.cfg)

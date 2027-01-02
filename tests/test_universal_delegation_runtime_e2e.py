@@ -191,27 +191,74 @@ class RuntimeE2ETests(RuntimeSandbox, unittest.TestCase):
             self.install_config(cfg)
             senior = teams.coordinator_role_id(cfg)
             steward = teams.resolve_execution_steward_role(cfg, senior)
-            teams.update_team_state(self.sid, sticky_role_id=senior, sticky_role_source='auto_escalation')
+            teams.update_team_state(self.sid, sticky_role_id=senior, sticky_role_source='user_mention')
             spec = '<tower-spec>\n## 文件边界\n- src/allowed.py\n## 验收命令\n- python -m unittest\n</tower-spec>'
             def execute(role, prompt, *args, **kwargs):
                 if role['id'] == senior:
                     return (spec + '\n<tower-delegate to="auto" handoff="steward">在边界内推进与收口</tower-delegate>', None)
-                self.assertTrue(self.state()['execution_steward']['active'])
+                state = self.state()
+                self.assertTrue(state['execution_steward']['active'])
+                self.assertEqual(state['sticky_role_id'], senior)
+                self.assertEqual(state['sticky_role_source'], 'user_mention')
                 self.assertIn('锁定契约', prompt)
                 return ('已按契约完成并全绿。', None)
             worker = Mock(side_effect=execute)
             self.run_inline(worker, prompt='按已定方案开工', user_meta={}, request_id='handoff-' + cfg['id'],
                 system_trigger={'kind': 'gate_rework'}, record_user_entry=False)
-            # Explicitly preserve senior default for this internal turn.
             called = [c.args[0]['id'] for c in worker.call_args_list]
             self.assertIn(steward['id'], called)
-            self.assertIsNone(self.state().get('execution_steward'))
+            state = self.state()
+            self.assertIsNone(state.get('execution_steward'))
+            self.assertEqual(state['sticky_role_id'], senior)
+            self.assertEqual(state['sticky_role_source'], 'user_mention')
 
     def test_lifecycle_preserves_async_and_deploy_but_releases_completed(self):
         state = dict(sticky_role_id='builder', sticky_role_source='steward_handoff', execution_steward={'active': True})
         self.assertEqual(engine._release_completed_sticky_role(self.cfg, state, outcome='awaiting_async'), {})
         self.assertEqual(engine._release_completed_sticky_role(self.cfg, state, outcome='completed', waiting_for_deploy=True), {})
         self.assertIsNone(engine._release_completed_sticky_role(self.cfg, state, outcome='completed')['execution_steward'])
+
+    def test_human_reply_preserves_pending_steward_until_deploy_continuation(self):
+        for pending in ('deploy', 'watch'):
+            with self.subTest(pending=pending):
+                self.install_config(self.flat_runtime_config())
+                contract = dict(text='原锁定契约', spec_seq=1, role_id='lead')
+                grant = dict(active=True, role_id='builder', granted_by='lead', granted_at=1,
+                             handoff_id='pending-delivery', spec_text=contract['text'])
+                teams.update_team_state(self.sid, execution_steward=grant, active_locked_spec=contract,
+                                        sticky_role_id='builder', sticky_role_source='steward_handoff')
+                worker = Mock(return_value=('已答复。<tower-no-proposal/>', None))
+                with patch.object(engine.runtime_bridge, 'clear_blackboard_contract') as clear, \
+                        patch.object(engine, '_run_dynamic_flow', wraps=engine._run_dynamic_flow) as flow, \
+                        patch('tatai.web.handlers.worktree.worktree_delivery_busy',
+                              return_value='deploy_active' if pending == 'deploy' else ''), \
+                        patch.object(engine.schedule_store, 'session_has_active_watch', return_value=pending == 'watch'):
+                    self.run_inline(worker, prompt='现在做到哪一步了？', record_user_entry=True)
+                self.assertEqual([c.args[0]['id'] for c in worker.call_args_list], [teams.entry_role_id(self.cfg)])
+                self.assertFalse(worker.call_args.args[0].get('_execution_steward_active', False))
+                self.assertFalse(flow.call_args.kwargs['direct_mention'])
+                self.assertEqual(self.state()['execution_steward'], grant)
+                self.assertEqual(self.state()['active_locked_spec'], contract)
+                self.assertIsNone(self.state().get('sticky_role_source'))
+                clear.assert_not_called()
+
+                worker.reset_mock()
+                self.run_inline(worker, prompt='部署验收', record_user_entry=False,
+                                user_meta=dict(internal_worktree_task='post_deploy_continue', batch_state='settled'))
+                self.assertEqual([c.args[0]['id'] for c in worker.call_args_list], ['builder'])
+                self.assertIsNone(self.state().get('execution_steward'))
+                self.assertIsNone(self.state().get('active_locked_spec'))
+
+    def test_independent_schedule_uses_user_entry_with_active_steward(self):
+        for kind in ('schedule', 'schedule_new'):
+            with self.subTest(kind=kind):
+                self.install_config(self.flat_runtime_config())
+                teams.update_team_state(self.sid,
+                    execution_steward=dict(active=True, role_id='builder', granted_by='lead', granted_at=1),
+                    sticky_role_id='builder', sticky_role_source='steward_handoff')
+                worker = Mock(return_value=('定时任务已完成。<tower-no-proposal/>', None))
+                self.run_inline(worker, prompt='运行独立定时检查', record_user_entry=False, system_trigger={'kind': kind})
+                self.assertEqual([c.args[0]['id'] for c in worker.call_args_list], [teams.entry_role_id(self.cfg)])
 
     def test_runtime_dag_precise_dependency_and_failure_cancel(self):
         for fail in (False, True):
@@ -253,12 +300,12 @@ class RuntimeE2ETests(RuntimeSandbox, unittest.TestCase):
                     roles=[role('lead', True), role('builder'), role('sensor')], final_gate={'enabled': False}, auto_chain=False)
 
     def test_steward_failure_and_boundary_revoke_to_grantor(self):
-        for variant in ('explicit', 'boundary', 'rework', 'deploy', 'legacy_deploy'):
+        for variant in ('explicit', 'boundary', 'rework', 'deploy', 'legacy_deploy', 'conflict'):
             cfg = self.flat_runtime_config()
             self.install_config(cfg)
             teams.update_team_state(self.sid, execution_steward=dict(active=True, role_id='builder', granted_by='lead',
                 handoff_id='local-grant', spec_text='locked', file_boundaries=['src/allowed.py'], verify_commands=[],
-                rework_failures=2 if variant == 'rework' else 0), sticky_role_id='builder', sticky_role_source='steward_handoff')
+                rework_failures=2 if variant == 'rework' else 0), sticky_role_id='builder', sticky_role_source='user_mention')
             def execute(role, prompt, *args, **kwargs):
                 if role['id'] == 'builder':
                     if variant == 'explicit': return ('<tower-delegate to="lead" escalate="true">需改契约</tower-delegate>', None)
@@ -271,10 +318,15 @@ class RuntimeE2ETests(RuntimeSandbox, unittest.TestCase):
             if variant in ('deploy', 'legacy_deploy'):
                 options['user_meta'] = dict(internal_worktree_task='post_deploy_continue', batch_state='blocked', handoff_role_id='builder',
                     post_verify=[dict(id='verify', to='sensor', mode='ops', brief='验收')] if variant == 'deploy' else [], post_verify_auto_close=True)
+            if variant == 'conflict':
+                options['user_meta'] = {'internal_worktree_task': 'resolve_conflict'}
             self.run_inline(worker, **options)
-            self.assertEqual([c.args[0]['id'] for c in worker.call_args_list][-1], 'lead')
-            self.assertIsNone(self.state().get('execution_steward'))
-            if (self.workspace / 'outside.py').exists(): (self.workspace / 'outside.py').unlink()
+            self.assertEqual([c.args[0]['id'] for c in worker.call_args_list][-1], 'lead', variant)
+            state = self.state()
+            self.assertIsNone(state.get('execution_steward'))
+            self.assertEqual(state['sticky_role_id'], 'builder')
+            self.assertEqual(state['sticky_role_source'], 'user_mention')
+            (self.workspace / 'outside.py').unlink(missing_ok=True)
 
     def test_missing_spec_handoff_closed_and_single_role_no_steward(self):
         cfg = self.flat_runtime_config()
@@ -323,20 +375,36 @@ class RuntimeE2ETests(RuntimeSandbox, unittest.TestCase):
         self.assertEqual(rounds, [0, 1])
         self.assertEqual([c.args[0]['id'] for c in worker.call_args_list][-1], 'lead')
 
-    def test_closeout_failure_is_not_recorded_as_auto_closed(self):
-        self.install_config(self.flat_runtime_config())
-        def execute(role, prompt, *args, **kwargs):
-            if role['id'] == 'builder': raise RuntimeError('closeout failure original evidence')
-            return ('验收回执已核对。<tower-no-proposal/>', None)
-        worker = Mock(side_effect=execute)
-        self.run_inline(worker, prompt='部署回执', record_user_entry=False, request_id='closeout-failure',
-            user_meta=dict(internal_worktree_task='post_deploy_continue', batch_state='settled', handoff_role_id='lead',
-                post_verify_auto_close=True, post_verify=[dict(id='v', to='sensor', mode='ops', brief='核验')]))
-        self.assertEqual([c.args[0]['id'] for c in worker.call_args_list], ['sensor', 'builder', 'lead'])
-        stats = [e['meta'] for e in teams.list_ledger_entries(self.sid) if e['meta'].get('kind') == 'post_deploy_verify_chain'][-1]
-        self.assertTrue(stats['all_green'])
-        self.assertFalse(stats['auto_closed'])
-        self.assertEqual(stats['escalated_reason'], 'closeout_failed')
+    def test_post_deploy_verification_and_closeout_failures_preserve_user_mention(self):
+        for failing_role in ('sensor', 'builder'):
+            with self.subTest(failing_role=failing_role):
+                self.install_config(self.flat_runtime_config())
+                teams.update_team_state(self.sid,
+                    execution_steward=dict(active=True, role_id='builder', granted_by='lead', granted_at=1),
+                    sticky_role_id='builder', sticky_role_source='user_mention')
+
+                def execute(role, prompt, *args, **kwargs):
+                    if role['id'] == failing_role:
+                        raise RuntimeError('original post-deploy failure')
+                    return ('验收回执已核对。<tower-no-proposal/>', None)
+
+                worker = Mock(side_effect=execute)
+                self.run_inline(worker, prompt='部署回执', record_user_entry=False, request_id='post-deploy-failure',
+                    user_meta=dict(internal_worktree_task='post_deploy_continue', batch_state='settled',
+                        handoff_role_id='builder', post_verify_auto_close=True,
+                        post_verify=[dict(id='v', to='sensor', mode='ops', brief='核验')]))
+                expected = ['sensor', 'builder', 'lead'] if failing_role == 'builder' else ['sensor', 'lead']
+                self.assertEqual([c.args[0]['id'] for c in worker.call_args_list], expected)
+                stats = [e['meta'] for e in teams.list_ledger_entries(self.sid)
+                         if e['meta'].get('kind') == 'post_deploy_verify_chain'][-1]
+                self.assertEqual(stats['all_green'], failing_role == 'builder')
+                self.assertFalse(stats['auto_closed'])
+                self.assertEqual(stats['escalated_reason'],
+                                 'closeout_failed' if failing_role == 'builder' else 'verification_failed_or_canceled')
+                state = self.state()
+                self.assertEqual(state['sticky_role_id'], 'builder')
+                self.assertEqual(state['sticky_role_source'], 'user_mention')
+                self.assertIsNone(state.get('execution_steward'))
 
     def test_upstream_context_is_dynamic_in_compact_and_legacy_prompts(self):
         for setting in (True, False):
@@ -510,7 +578,10 @@ class MilestoneEngineE2ETests(RuntimeSandbox, unittest.TestCase):
                         return (orders, None)
                     if role.get('_execution_steward_active'):
                         self.assertIn('端到端集成验收', prompt)
-                        self.assertTrue(self.state()['execution_steward']['integration_required'])
+                        state = self.state()
+                        self.assertTrue(state['execution_steward']['integration_required'])
+                        self.assertIsNone(state.get('sticky_role_id'))
+                        self.assertIsNone(state.get('sticky_role_source'))
                         if variant == 'delegated_integration_failure':
                             return ('<tower-delegate to="sensor" mode="code" scope="src/b.py">集成验证</tower-delegate>', None)
                         return ('集成测试失败 FAILED (failures=1)' if variant == 'integration_failure' else
@@ -528,6 +599,7 @@ class MilestoneEngineE2ETests(RuntimeSandbox, unittest.TestCase):
                 events = [e['meta'] for e in teams.list_ledger_entries(self.sid) if e['meta'].get('auto_steward_handoff')]
                 self.assertEqual(len(events), 0 if variant in ('disabled', 'blocking') else 1)
                 self.assertEqual([c.args[0]['id'] for c in calls.call_args_list].count('lead'), 1 if variant in ('green', 'repair_green', 'dag_green') else 2)
+                self.assertIsNone(self.state().get('execution_steward'))
                 if variant in ('integration_failure', 'delegated_integration_failure', 'missing_verification', 'wrong_verification'):
                     self.assertTrue(any(e['meta'].get('kind') == 'steward_re_escalation' for e in teams.list_ledger_entries(self.sid)))
 

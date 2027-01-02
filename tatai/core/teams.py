@@ -3326,6 +3326,7 @@ def _normalize_single_agent_options(raw, mode):
     for key in ('single_agent_default_entry', 'auto_steward_handoff', 'chunk_self_repair_enabled'):
         value = raw.get(key)
         options[key] = value if isinstance(value, bool) else mode == 'dynamic'
+    options['execution_steward_enabled'] = raw.get('execution_steward_enabled') is not False
     options['entry_role_pinned'] = raw.get('entry_role_pinned') is True
     options['chunk_self_repair_max_rounds'] = _normalize_stage_budget(
         raw.get('chunk_self_repair_max_rounds'), 2, 2)
@@ -3913,10 +3914,13 @@ def is_independent_single_agent_entry(config, role_id):
 
 
 def active_execution_steward(config, state):
+    cfg = config or {}
+    if cfg.get('mode') == 'pipeline' or cfg.get('execution_steward_enabled') is False:
+        return None
     steward = (state or {}).get('execution_steward')
     if not isinstance(steward, dict) or steward.get('active') is not True:
         return None
-    return next((r for r in _delegation_candidates(config) if r['id'] == steward.get('role_id')), None)
+    return next((r for r in _delegation_candidates(cfg) if r['id'] == steward.get('role_id')), None)
 
 
 def is_execution_steward_role(config, state, role_id):
@@ -3930,8 +3934,10 @@ def normalize_sticky_role_source(value):
 
 def sticky_role_id(config, state=None):
     cfg = config or {}
-    raw = (state or {}).get('sticky_role_id')
-    if cfg.get('mode', 'dynamic') == 'pipeline' or not raw:
+    current_state = state or {}
+    raw = current_state.get('sticky_role_id')
+    if (cfg.get('mode', 'dynamic') == 'pipeline' or not raw
+            or current_state.get('sticky_role_source') == 'steward_handoff'):
         return None
     role_id = _role_id_for_key(cfg, raw)
     if role_id == entry_role_id(cfg):
@@ -3943,7 +3949,8 @@ def sticky_role_id(config, state=None):
 def resolve_default_role_id(config, state=None):
     cfg = config or {}
     current_state = state or {}
-    if cfg.get('mode', 'dynamic') != 'pipeline' and current_state.get('sticky_role_id'):
+    if (cfg.get('mode', 'dynamic') != 'pipeline' and current_state.get('sticky_role_id')
+            and current_state.get('sticky_role_source') != 'steward_handoff'):
         explicit_sticky = _role_id_for_key(cfg, current_state['sticky_role_id'])
         if explicit_sticky == entry_role_id(cfg) and any(
                 r['id'] == explicit_sticky and r.get('enabled', True) and not is_manual_only_role(r)
@@ -3981,6 +3988,8 @@ def resolve_active_controller_state(config, state) -> tuple[str | None, bool]:
     if controller not in controllers:
         if escalated and coord_id in controllers:
             controller = coord_id
+        elif steward and steward['id'] in controllers:
+            controller = steward['id']
         else:
             default = resolve_default_role_id(config, state)
             controller = next(role_id for role_id in (default, entry_id, coord_id, *controllers)
@@ -5600,6 +5609,8 @@ def enable_team_session(
             if sticky_role_id(clean_cfg, state) is None:
                 state['sticky_role_id'] = None
                 state['sticky_role_source'] = None
+            if state.get('execution_steward') is not None and active_execution_steward(clean_cfg, state) is None:
+                state['execution_steward'] = None
             state['total_stages'] = len(clean_cfg['roles'])
             snapshot = _session_config_snapshot(conn, clean_cfg)
             with _session_commit(conn, data_dir, root_session_id, session=True, workers=True, ledger='import'):
@@ -5736,6 +5747,8 @@ def update_team_session_config(root_session_id, team_config, data_dir=None):
             if sticky_id is None:
                 state['sticky_role_id'] = None
                 state['sticky_role_source'] = None
+            if state.get('execution_steward') is not None and active_execution_steward(clean_cfg, state) is None:
+                state['execution_steward'] = None
             state['total_stages'] = len(clean_cfg['roles'])
             snapshot = _session_config_snapshot(conn, clean_cfg)
             with _session_commit(conn, data_dir, root_session_id, session=True):
@@ -6034,6 +6047,7 @@ def disable_team_session(root_session_id, *, baseline_count=None, data_dir=None)
                 active_role_host=None, turn_id=None, turn_read_only=False, workflow_actor_sid=None,
                 phase_label=None, active_probe=None, final_gate_state=None, hold_coordinator_draft=False, last_error=None,
                 inflight_checkpoint=None, restart_recovery_attempts=[], sticky_role_id=None, sticky_role_source=None,
+                execution_steward=None,
                 single_model_role_id=coordinator_role_id(config),
             )
             if baseline_count is not None:

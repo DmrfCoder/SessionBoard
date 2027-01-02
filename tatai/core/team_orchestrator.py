@@ -13993,16 +13993,47 @@ def _automatic_sticky_updates(state, role_id, source):
     return {'sticky_role_id': role_id, 'sticky_role_source': source}
 
 
+def _steward_revoke_sticky_updates(cfg, state, senior_id, *, preserve=False):
+    source = state.get('sticky_role_source')
+    if source == 'user_mention':
+        return {}
+    if preserve or cfg.get('mode') == 'pipeline' or not senior_id or senior_id == teams.entry_role_id(cfg):
+        if source == 'steward_handoff':
+            return {'sticky_role_id': None, 'sticky_role_source': None}
+        return {}
+    return _automatic_sticky_updates(state, senior_id, 'auto_escalation')
+
+
+def _steward_has_pending_delivery(board, session_id):
+    from tatai.web.handlers import worktree as worktree_handlers
+
+    try:
+        if worktree_handlers.worktree_delivery_busy(board, session_id):
+            return True
+    except Exception:
+        _LOG.warning('Unable to check pending Worktree delivery for %s', session_id, exc_info=True)
+    try:
+        return schedule_store.session_has_active_watch(session_id)
+    except Exception:
+        _LOG.warning('Unable to check active watches for %s', session_id, exc_info=True)
+        return False
+
+
 def _release_completed_sticky_role(cfg, state, *, outcome, waiting_for_deploy=False,
-                                   is_worktree_conflict=False, internal_repair=False):
+                                   is_worktree_conflict=False, internal_repair=False,
+                                   preserve_execution_steward=False):
+    if (cfg.get('mode') == 'pipeline' or outcome != 'completed' or waiting_for_deploy
+            or is_worktree_conflict or internal_repair or state.get('last_turn_was_proposal')):
+        return {}
+    updates = {}
     sticky_id = state.get('sticky_role_id')
     source = state.get('sticky_role_source')
-    if (cfg.get('mode') != 'pipeline' and outcome == 'completed' and not waiting_for_deploy
-            and not is_worktree_conflict and not internal_repair and not state.get('last_turn_was_proposal')
-            and sticky_id and (source in {'auto_escalation', 'proposal', 'steward_handoff'}
-                               or (source is None and sticky_id == teams.coordinator_role_id(cfg)))):
-        return {'sticky_role_id': None, 'sticky_role_source': None, 'execution_steward': None}
-    return {}
+    if sticky_id and (source in {'auto_escalation', 'proposal', 'steward_handoff'}
+                      or (source is None and sticky_id == teams.coordinator_role_id(cfg))):
+        updates.update(sticky_role_id=None, sticky_role_source=None)
+    if state.get('execution_steward') is not None and not preserve_execution_steward:
+        updates['execution_steward'] = None
+    return updates
 
 
 def _deflect_unsolicited_sync_reviews(root_sid, delegations, *, changed_files, cwd,
@@ -15306,17 +15337,20 @@ def _run_dynamic_flow(
 
     def revoke_steward(reason, detail):
         nonlocal current_role, current_prompt, escalated_to_coordinator, pending_coordinator_summary
-        saved = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('execution_steward') or {}
+        state = (teams.get_team_session(root_sid) or {}).get('state') or {}
+        saved = state.get('execution_steward') or {}
         if not saved.get('active') or current_role['id'] != saved.get('role_id'):
             return False
         senior = roles_by_id.get(saved.get('granted_by')) or roles_by_id.get(coord_id)
         if senior is None:
             raise RuntimeError('执行领班原发起主控已不可用')
         prompt = delegation_runtime.build_steward_re_escalation_prompt(reason, current_role, detail, saved.get('handoff_id', ''))
-        teams.update_team_state(root_sid, execution_steward=None, sticky_role_id=senior['id'], sticky_role_source='auto_escalation')
+        teams.update_team_state(root_sid, execution_steward=None,
+                                **_steward_revoke_sticky_updates(team_cfg, state, senior['id'],
+                                                                 preserve=preserve_sticky_role))
         teams.append_ledger_entry(root_sid, 'handoff', prompt, role_id=current_role['id'],
                                   meta={'kind': 'steward_re_escalation', 'reason': reason, 'to_role_id': senior['id'],
-                                        **({'auto_steward_gate': state['last_auto_steward_gate']} if (state := (teams.get_team_session(root_sid) or {}).get('state') or {}).get('last_auto_steward_gate') else {})})
+                                        **({'auto_steward_gate': state['last_auto_steward_gate']} if state.get('last_auto_steward_gate') else {})})
         current_role, current_prompt = senior, prompt
         escalated_to_coordinator, pending_coordinator_summary = True, False
         save_coordinator_checkpoint(current_prompt, closing=False)
@@ -15658,7 +15692,7 @@ def _run_dynamic_flow(
                 saved = dict(active=True, role_id=target['id'], granted_by=current_role['id'], handoff_id=handoff_id,
                     spec_text=locked_spec, file_boundaries=contract['file_boundaries'], verify_commands=contract['verify_commands'],
                     granted_at=time.time(), rework_failures=0, baseline_written_files=list(turn_written_files))
-                teams.update_team_state(root_sid, execution_steward=saved, sticky_role_id=target['id'], sticky_role_source='steward_handoff')
+                teams.update_team_state(root_sid, execution_steward=saved)
                 teams.append_ledger_entry(root_sid, 'handoff', brief, role_id=current_role['id'],
                     meta={'steward_handoff': True, 'handoff_id': handoff_id, 'to_role_id': target['id'], 'contract': contract, 'spec_source': spec_source})
                 if res.get('seq') is None:
@@ -18166,7 +18200,7 @@ def _run_dynamic_flow(
             saved = dict(active=True, role_id=target['id'], granted_by=current_role['id'], handoff_id=handoff_id,
                 spec_text=locked_spec, **contract, granted_at=time.time(), rework_failures=0,
                 baseline_written_files=list(turn_written_files), integration_required=True, auto_steward_handoff=True)
-            teams.update_team_state(root_sid, execution_steward=saved, sticky_role_id=target['id'], sticky_role_source='steward_handoff')
+            teams.update_team_state(root_sid, execution_steward=saved)
             teams.append_ledger_entry(root_sid, 'handoff', brief, role_id=current_role['id'],
                 meta=dict(steward_handoff=True, auto_steward_handoff=True, handoff_id=handoff_id,
                           to_role_id=target['id'], contract=contract, auto_steward_gate=gate_diag))
@@ -18269,10 +18303,11 @@ def _dynamic_turn_default_role_id(cfg, state, *, internal_repair=False, require_
 
 def _resolve_dynamic_turn_entry(cfg, state, *, cur_roles=None, system_trigger=None,
                                 internal_repair=False, require_controller=False,
-                                user_prompt='', allow_direct_architect_route=False) -> tuple[str, bool]:
+                                user_prompt='', allow_direct_architect_route=False,
+                                allow_execution_steward=False, preferred_role_id=None) -> tuple[str, bool]:
     coord_id, entry_id = teams.coordinator_role_id(cfg), teams.entry_role_id(cfg)
     roles = teams.active_roles(cfg) if cur_roles is None else cur_roles
-    steward = teams.active_execution_steward(cfg, state)
+    steward = teams.active_execution_steward(cfg, state) if allow_execution_steward else None
     controllers = [r['id'] for r in roles if r.get('enabled', True) and not teams.is_manual_only_role(r)
                    and (r['id'] in {coord_id, entry_id} or r.get('can_delegate'))]
     if steward and steward['id'] not in controllers:
@@ -18292,6 +18327,12 @@ def _resolve_dynamic_turn_entry(cfg, state, *, cur_roles=None, system_trigger=No
             return saved_id, saved_escalated or (saved_id == coord_id and coord_id != entry_id)
         if saved_escalated and coord_id in controllers:
             return coord_id, coord_id != entry_id
+    if preferred_role_id in controllers:
+        return preferred_role_id, preferred_role_id == coord_id and coord_id != entry_id
+    if steward and steward['id'] in controllers:
+        return steward['id'], False
+    if state.get('sticky_role_source') == 'steward_handoff':
+        state = dict(state, sticky_role_id=None, sticky_role_source=None)
     role_id = _dynamic_turn_default_role_id(
         cfg, state, internal_repair=internal_repair, require_controller=require_controller,
     )
@@ -18388,7 +18429,9 @@ def _run_post_deploy_verify_chain(board, root_sid, cfg, roles, instruction, payl
         record_chain()
         if saved.get('active'):
             owner = senior_owner
-            teams.update_team_state(root_sid, execution_steward=None, sticky_role_id=owner['id'], sticky_role_source='auto_escalation')
+            current_state = (teams.get_team_session(root_sid) or {}).get('state') or {}
+            teams.update_team_state(root_sid, execution_steward=None,
+                                    **_steward_revoke_sticky_updates(cfg, current_state, owner['id']))
         return False, owner, report + '\n失败原因：' + error
     if not auto_close:
         record_chain()
@@ -18408,7 +18451,9 @@ def _run_post_deploy_verify_chain(board, root_sid, cfg, roles, instruction, payl
     if (delegation_runtime._result_failed(res, allow_audit_artifacts=True) or res.get('delegations') or res.get('control_intents')
             or (res.get('reply_meta') or {}).get('step_status') == 'waiting' or res.get('async_handoff')):
         owner = senior_owner
-        teams.update_team_state(root_sid, execution_steward=None, sticky_role_id=owner['id'], sticky_role_source='auto_escalation')
+        current_state = (teams.get_team_session(root_sid) or {}).get('state') or {}
+        teams.update_team_state(root_sid, execution_steward=None,
+                                **_steward_revoke_sticky_updates(cfg, current_state, owner['id']))
         record_chain(escalation_reason='closeout_failed')
         teams.append_ledger_entry(root_sid, 'system', '全绿收口失败，回原主控', meta={'kind': 'post_deploy_closeout_failed'})
         return False, owner, report + '\n收口原始失败：' + (res.get('clean_reply') or '')
@@ -18728,20 +18773,29 @@ def start_team_turn(
                 'design_gate_reason': '',
             }
         initial_inflight = None
+        initial_cfg = current['config']
+        revoked_steward_owner = None
+        allow_execution_steward = bool(
+            worktree_task in {'post_deploy_continue', 'post_deploy_report'}
+            or (is_system_trigger and trigger_kind in {'async_watch', 'gate_rework', 'async_review_fix'})
+            or internal_repair
+            or (not record_user_entry and not is_system_trigger and not req_id.startswith('workflow_'))
+        )
         saved_steward = state.get('execution_steward') or {}
         failed_deploy = worktree_task == 'post_deploy_continue' and ({**(system_trigger or {}), **(user_meta or {})}).get('batch_state') != 'settled'
         if saved_steward.get('active') and (is_worktree_conflict or failed_deploy):
-            original = saved_steward.get('granted_by') or teams.coordinator_role_id(current['config'])
+            original = saved_steward.get('granted_by') or teams.coordinator_role_id(initial_cfg)
+            revoked_steward_owner = original
             if failed_deploy and ({**(system_trigger or {}), **(user_meta or {})}).get('handoff_role_id') == saved_steward.get('role_id'):
                 user_meta = dict(user_meta or {}, handoff_role_id=original)
-            teams.update_team_state(root_session_id, execution_steward=None, sticky_role_id=original, sticky_role_source='auto_escalation')
+            revoke_updates = _steward_revoke_sticky_updates(initial_cfg, state, original)
+            teams.update_team_state(root_session_id, execution_steward=None, **revoke_updates)
             teams.append_ledger_entry(root_session_id, 'system', '冲突或部署失败，执行领班授权撤销并回原主控',
                 meta={'kind': 'steward_re_escalation', 'to_role_id': original, 'reason': 'conflict_or_deploy_failed'})
-            state = dict(state, execution_steward=None, sticky_role_id=original, sticky_role_source='auto_escalation')
+            state = dict(state, execution_steward=None, **revoke_updates)
         elif design_reply_intent == 'cancel' or ((pre_mentioned_role or explicit_mentioned_role) and (pre_mentioned_role or explicit_mentioned_role)['id'] != saved_steward.get('role_id')):
             teams.update_team_state(root_session_id, execution_steward=None)
             state = dict(state, execution_steward=None)
-        initial_cfg = current['config']
         dynamic_entry = None
         mentioned = pre_mentioned_role or explicit_mentioned_role or intent_role
         if (initial_cfg.get('mode') != 'pipeline' and not (resume_checkpoint or is_design_cp_reply or is_post_deploy_report)
@@ -18750,6 +18804,8 @@ def start_team_turn(
                              if req_id.startswith('workflow_') else _resolve_dynamic_turn_entry(
                                  initial_cfg, state, system_trigger=system_trigger,
                                  internal_repair=internal_repair, require_controller=require_controller,
+                                 allow_execution_steward=allow_execution_steward,
+                                 preferred_role_id=revoked_steward_owner,
                                  user_prompt=editable_prompt(user_text),
                                  allow_direct_architect_route=bool(allow_user_mention and not is_internal_turn
                                                                   and not mentioned and not turn_read_only),
@@ -18798,7 +18854,7 @@ def start_team_turn(
         if (dynamic_entry is not None and dynamic_entry[1]
                 and dynamic_entry[0] == teams.coordinator_role_id(initial_cfg)
                 and not is_internal_turn and not req_id.startswith('workflow_')
-                and not mentioned and not state.get('sticky_role_id')):
+                and not mentioned and not teams.sticky_role_id(initial_cfg, state)):
             state_updates.update(_automatic_sticky_updates(state, dynamic_entry[0], 'auto_escalation'))
         if (explicit_mentioned_role is not None and not teams.is_manual_only_role(explicit_mentioned_role)
                 and team_cfg.get('mode') != 'pipeline'):
@@ -18829,12 +18885,15 @@ def start_team_turn(
                 state_updates['revision_count'] = 0
         if record_user_entry and not resume_checkpoint and not is_worktree_conflict:
             if (not is_internal_turn and explicit_mentioned_role is None and team_cfg.get('mode') != 'pipeline'
-                    and not state.get('sticky_role_id') and state.get('last_turn_was_proposal')):
+                    and not teams.sticky_role_id(team_cfg, state) and state.get('last_turn_was_proposal')):
                 proposal_role = teams.resolve_default_role_id(team_cfg, state)
                 if proposal_role != teams.entry_role_id(team_cfg):
                     state_updates.update(_automatic_sticky_updates(state, proposal_role, 'proposal'))
             state_updates['last_turn_was_proposal'] = False
             state_updates['last_design_coordinator_role_id'] = None
+        if (not is_internal_turn and state.get('sticky_role_source') == 'steward_handoff'
+                and 'sticky_role_source' not in state_updates):
+            state_updates.update(sticky_role_id=None, sticky_role_source=None)
         with board.lock:
             if stop_event.is_set():
                 raise InterruptedError('这条协同任务已在看板上停止')
@@ -19069,7 +19128,8 @@ def start_team_turn(
                 preferred_role = by_role.get(preferred)
                 dynamic = cfg.get('mode') != 'pipeline'
                 if dynamic:
-                    entry_id, _ = _resolve_dynamic_turn_entry(cfg, state, cur_roles=cur_roles, require_controller=True)
+                    entry_id, _ = _resolve_dynamic_turn_entry(
+                        cfg, st, cur_roles=cur_roles, require_controller=True, allow_execution_steward=True)
                     if preferred_role and not (preferred in {teams.coordinator_role_id(cfg), teams.entry_role_id(cfg)}
                                                or preferred_role.get('can_delegate') or teams.is_execution_steward_role(cfg, st, preferred)):
                         preferred_role = None
@@ -19508,8 +19568,10 @@ def start_team_turn(
                         entry_id, entry_escalated = dynamic_entry
                     else:
                         entry_id, entry_escalated = _resolve_dynamic_turn_entry(
-                            cfg, state, cur_roles=cur_roles, system_trigger=system_trigger,
+                            cfg, st, cur_roles=cur_roles, system_trigger=system_trigger,
                             internal_repair=internal_repair, require_controller=require_controller,
+                            allow_execution_steward=allow_execution_steward,
+                            preferred_role_id=revoked_steward_owner,
                             user_prompt=editable_prompt(user_text),
                             allow_direct_architect_route=bool(allow_user_mention and not is_internal_turn
                                                              and not mentioned and not turn_read_only),
@@ -19736,11 +19798,20 @@ def start_team_turn(
                     updates['checkpoint'] = next_checkpoint
                 updates['inflight_checkpoint'] = None
                 current_settled_state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
+                preserve_execution_steward = False
+                steward = current_settled_state.get('execution_steward') or {}
+                granted_at = steward.get('granted_at')
+                if (not is_internal_turn and record_user_entry and not waiting_for_deploy and outcome == 'completed'
+                        and steward.get('active') and isinstance(granted_at, (int, float))
+                        and granted_at < turn_started_at):
+                    preserve_execution_steward = _steward_has_pending_delivery(board, root_session_id)
                 updates.update(_release_completed_sticky_role(
                     cfg, current_settled_state, outcome=outcome, waiting_for_deploy=waiting_for_deploy,
-                    is_worktree_conflict=is_worktree_conflict, internal_repair=internal_repair))
+                    is_worktree_conflict=is_worktree_conflict, internal_repair=internal_repair,
+                    preserve_execution_steward=preserve_execution_steward))
                 if (outcome == 'completed' and not waiting_for_deploy and not is_worktree_conflict
-                        and not internal_repair and not current_settled_state.get('last_turn_was_proposal')):
+                        and not internal_repair and not current_settled_state.get('last_turn_was_proposal')
+                        and not preserve_execution_steward):
                     updates['active_locked_spec'] = None
                     updates['spec_epoch_at'] = time.time()
                     runtime_bridge.clear_blackboard_contract(root_session_id)
