@@ -2002,6 +2002,21 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual(teams.strip_acceptance_tags(mixed), '正文尾部')
         self.assertEqual(teams.clean_display_reply(mixed), '正文尾部')
 
+    def test_oversized_json_spec_retains_all_wave_contract_structure(self):
+        payload = dict(essence='说明' * 3000,
+                       slices=[dict(scope=['src/a.py'], verify_cmd='test first'),
+                               dict(scope=['src/b.py'], verify_cmd='test second')],
+                       remaining_waves=['second'], return_to_coordinator=True)
+        spec, cleaned = teams.extract_and_strip_spec('前文<tower-spec>' + json.dumps(payload) + '</tower-spec>后文')
+        result = json.loads(spec)
+        for key in ('slices', 'remaining_waves', 'return_to_coordinator'):
+            self.assertEqual(result[key], payload[key])
+        self.assertLessEqual(len(spec), teams._SPEC_LIMIT)
+        self.assertNotIn('tower-spec', cleaned)
+        text, _ = teams.extract_and_strip_spec('<tower-spec>' + 'x' * 4500 + '</tower-spec>')
+        self.assertEqual(len(text), teams._SPEC_LIMIT)
+        self.assertTrue(text.endswith('…'))
+
     def test_latest_turn_spec_scoping_and_delta_skips_spec(self):
         self.assertEqual(teams.latest_turn_spec('missing-session'), '')
         teams.enable_team_session(self.sid, self.cfg)

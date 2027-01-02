@@ -6888,7 +6888,9 @@ def extract_and_strip_spec(text):
     parts.append(raw[pos:])
     spec_text = top_level or nested
     if len(spec_text) > _SPEC_LIMIT:
-        spec_text = spec_text[:_SPEC_LIMIT - 1].rstrip() + '…'
+        from tatai.core.orchestration import steward_contract
+        spec_text = (steward_contract.compact_json_spec_text(spec_text, limit=_SPEC_LIMIT)
+                     or spec_text[:_SPEC_LIMIT - 1].rstrip() + '…')
     cleaned = ''.join(parts)
     if top_level:
         cleaned = _replace_control_matches(

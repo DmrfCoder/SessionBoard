@@ -331,7 +331,7 @@ def project_control_intents(intents, cfg):
                          **({'session_mode': smode} if smode != 'auto' else {})}
                 rmeta = {'action_mode': task['task_kind'], **({'depends_on': deps} if deps else {}),
                          **({'session_mode': smode} if smode != 'auto' else {})}
-                rmeta.update({k: task[k] for k in ('effort_reason', 'confirm_design', 'escalation_reason', 'handoff_steward') if k in task})
+                rmeta.update({k: task[k] for k in ('effort_reason', 'confirm_design', 'escalation_reason', 'handoff_steward', 'escalate') if k in task})
                 level = teams.normalize_role_level(task.get('level'))
                 if level:
                     rmeta['level'] = level
@@ -349,6 +349,7 @@ def project_control_intents(intents, cfg):
                        verdict=output.get('verdict'), verdict_reason=output['summary'],
                        structured_verifications=delegation_runtime.extract_structured_verifications(output),
                        structured_step_status=output['status'])
+            if output.get('return_to_coordinator') is True: out['steward_return_to_coordinator'] = True
         elif kind == 'publish_spec':
             out['spec_text'] = json.dumps(payload['spec'], ensure_ascii=False)
         elif kind == 'cancel_or_replan':
