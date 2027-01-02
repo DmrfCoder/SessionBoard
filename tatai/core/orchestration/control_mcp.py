@@ -30,7 +30,7 @@ TASK_SCHEMA = _object({
     'session_mode': _string('auto|fresh|continue'),
     'effort': _string('low|medium|high'), 'effort_reason': _string(),
     'level': _string(), 'fallback_cli': {'type': 'boolean'},
-    'handoff_steward': {'type': 'boolean'}, 'confirm_design': {'type': 'boolean'}, 'escalation_reason': _string(),
+    'escalate': {'type': 'boolean'}, 'handoff_steward': {'type': 'boolean'}, 'confirm_design': {'type': 'boolean'}, 'escalation_reason': _string(),
 }, 'task_kind side_effect_class brief')
 
 
@@ -51,6 +51,7 @@ ORCHESTRATION_TOOLS = [
         'verification': VERIFICATION_SCHEMA,
         'verifications': _array(VERIFICATION_SCHEMA, 1),
         'evidence_refs': _array(), 'progress': _string(),
+        'return_to_coordinator': {'type': 'boolean'},
         'verdict': dict(_string('PASS|REVISE'), description='Review tasks only; required for successful review completion.'),
     }, 'status summary')),
     _tool('tower_wait_or_confirm', 'Register a watch, probe or design confirmation without waiting.',
@@ -67,6 +68,7 @@ ORCHESTRATION_TOOLS = [
     _tool('tower_publish_spec', 'Publish the structured implementation contract.', _object({
         'essence': _string(), 'invariants': _array(), 'root_cause_or_exception': _string(),
         'file_boundaries': _array(), 'verify_commands': _array(),
+        'return_to_coordinator': {'type': 'boolean'}, 'remaining_waves': _array(),
     }, 'essence invariants root_cause_or_exception file_boundaries verify_commands')),
     _tool('tower_read_context', 'Read session-scoped blackboard, published spec, handoff pack, or node receipt on demand.',
           _object({

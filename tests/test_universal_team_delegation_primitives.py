@@ -717,8 +717,151 @@ class StructuredVerificationTests(unittest.TestCase):
         prompt = build_steward_handoff_prompt('task', dict(id='lead'), 'spec',
                                              dict(verify_commands=['a', 'b']))
         for text in ('verify_commands', 'tower_submit_result', 'verifications=[...]',
-                     'status="ok"', 'status="failed"', '"blocked"', 'command/exit_code'):
+                     'status="ok"', 'status="failed"', '"blocked"', 'command/exit_code',
+                     'return_to_coordinator=True', '禁止未交付直接结束回合'):
             self.assertIn(text, prompt)
+
+
+class StewardContractTests(unittest.TestCase):
+    handoff_args = MilestonePolicyPrimitivesTests.handoff_args
+
+    def test_compact_json_spec_preserves_structure_and_never_slices_json(self):
+        from tatai.core.orchestration import steward_contract as contract
+        structured = dict(file_boundaries=['src/a.py', 'src/b.py'], files=['src/c.py'],
+                          scope=['src'], scope_paths=['src/d.py'], verify_commands=['test a'],
+                          verify_cmd='test b', slices=[dict(files=['src/e.py'])],
+                          milestones=[dict(status='pending')], remaining_waves=['next'],
+                          next_waves=['later'], pending_waves=2, remaining_milestones=['final'],
+                          return_to_coordinator=True, auto_steward_handoff=False)
+        payload = dict(structured, essence='说明"\\' * 2200, invariants=['约束' * 3000],
+                       notes='备注' * 5000, custom_structure={'key': ['value']})
+        for text in (json.dumps(payload, ensure_ascii=False),
+                     '说明\n```json\n' + json.dumps(payload) + '\n```\n结尾'):
+            self.assertTrue(contract.spec_looks_like_json(text))
+            compact = contract.compact_json_spec_text(text)
+            self.assertLessEqual(len(compact), 4000)
+            result = json.loads(compact)
+            for key, value in structured.items():
+                self.assertEqual(result[key], value)
+            self.assertEqual(result['custom_structure'], payload['custom_structure'])
+        small = dict(file_boundaries=['src/a.py'])
+        self.assertEqual(json.loads(contract.compact_json_spec_text(json.dumps(small))), small)
+        # Structure may legitimately exceed the advisory budget: never discard it.
+        huge = dict(file_boundaries=['src/' + 'x' * 5000], remaining_waves=['next'])
+        self.assertEqual(json.loads(contract.compact_json_spec_text(json.dumps(huge))), huge)
+        self.assertEqual(json.loads(contract.compact_json_spec_text(json.dumps(small), limit=1)), small)
+        for text in ('plain text', '{broken', '[]', 'null', '```json\n{bad\n```', None):
+            self.assertEqual(contract.compact_json_spec_text(text), '')
+        self.assertTrue(contract.spec_looks_like_json('  {bad'))
+        self.assertTrue(contract.spec_looks_like_json('text ```JSON\n{}\n```'))
+        self.assertFalse(contract.spec_looks_like_json('plain text'))
+
+    def test_corrupt_locked_json_fails_closed_even_with_wave_fallback(self):
+        from tatai.core.orchestration.delegation_runtime import evaluate_auto_handoff_steward as evaluate
+        args = dict(self.handoff_args(), wave_file_boundaries=['src/feature.py'],
+                    wave_verify_commands=['test'])
+        for text in (' {"file_boundaries": [', 'prose\n```json\n{bad\n```'):
+            result = evaluate(**dict(args, locked_spec=text))
+            self.assertFalse(result['allowed'])
+            self.assertIn('unparseable_locked_spec', result['blocking_reasons'])
+        self.assertTrue(evaluate(**dict(args, locked_spec='plain contract'))['allowed'])
+        valid = '```json\n' + args['locked_spec'] + '\n```'
+        self.assertTrue(evaluate(**dict(args, locked_spec=valid))['allowed'])
+
+    def test_pending_waves_structured_values_and_all_sources(self):
+        from tatai.core.orchestration import steward_contract as contract
+        from tatai.core.orchestration.delegation_runtime import evaluate_auto_handoff_steward as evaluate
+        declarations = [dict(auto_steward_handoff=False), dict(return_to_coordinator=True)]
+        for key in ('remaining_waves', 'next_waves', 'pending_waves', 'remaining_milestones'):
+            declarations.extend({key: value} for value in (['next'], ('next',), {'next': 1}, 'next', 1))
+            for value in ([], (), {}, '', 0, -1, True, False, None, 0.5):
+                self.assertFalse(contract.spec_has_pending_waves({key: value}))
+        declarations.extend(dict(milestones=[dict(status=status)])
+                            for status in ('pending', ' PLANNED ', 'todo', 'deferred', 'next'))
+        declarations.extend([dict(milestones=[dict(completed=False)]),
+                             dict(milestones=[dict(current=False)])])
+        args = self.handoff_args()
+        for declaration in declarations:
+            self.assertTrue(contract.spec_has_pending_waves(declaration))
+            self.assertTrue(contract.spec_has_pending_waves({'spec': declaration}))
+            sources = [dict(published_spec=declaration), dict(published_spec={'spec': declaration}),
+                       dict(blackboard=declaration), dict(blackboard={'spec': declaration})]
+            if not any(isinstance(v, tuple) for v in declaration.values()):
+                sources.extend([dict(locked_spec=json.dumps(dict(json.loads(args['locked_spec']), **declaration))),
+                                dict(blackboard={'spec_text': json.dumps(declaration)}),
+                                dict(blackboard={'contract': json.dumps({'spec': declaration})}),
+                                dict(blackboard={'contract': declaration})])
+            for source in sources:
+                with self.subTest(declaration=declaration, source=source):
+                    result = evaluate(**dict(args, **source))
+                    self.assertFalse(result['allowed'])
+                    self.assertIn('pending_waves_remaining', result['blocking_reasons'])
+        for value in (None, [], 'remaining_waves: 1', {},
+                      dict(return_to_coordinator=False, auto_steward_handoff=True),
+                      dict(milestones=[None, 'pending', dict(status='done', completed=True, current=True)])):
+            self.assertFalse(contract.spec_has_pending_waves(value))
+
+    def test_steward_ownership_return_complete_boolean_truth_table(self):
+        from tatai.core.orchestration.steward_contract import should_return_steward_without_delivery as check
+        keys = ('steward_active', 'has_delivery_tag', 'turn_has_code_changes',
+                'worktree_expects_delivery', 'turn_read_only', 'is_internal_control_turn')
+        for values in itertools.product((False, True), repeat=len(keys)):
+            options = dict(zip(keys, values))
+            for current, steward in (('builder', 'builder'), ('chief', 'builder'), ('', ''), ('', 'builder')):
+                expected = bool(values[0] and not values[1] and values[2] and values[3]
+                                and not values[4] and not values[5] and current and current == steward)
+                self.assertIs(check(current_role_id=current, steward_role_id=steward, **options), expected)
+        self.assertTrue(check(steward_active=True, current_role_id='builder', steward_role_id='builder',
+                              has_delivery_tag=False, turn_has_code_changes=True, worktree_expects_delivery=True))
+
+    def test_mcp_explicit_return_remaining_waves_and_escalation_schema(self):
+        def validate(name, arguments, coordinator=True):
+            return control_mcp.validate_tool_call(name, arguments, is_team_session=True,
+                                                  is_coordinator=coordinator)[0]
+        spec = dict(essence='goal', invariants=['safe'], root_cause_or_exception='cause',
+                    file_boundaries=['src/a.py'], verify_commands=['test'])
+        self.assertTrue(validate('tower_publish_spec', dict(spec, return_to_coordinator=True, remaining_waves=['next'])))
+        self.assertTrue(validate('tower_publish_spec', dict(spec, return_to_coordinator=False, remaining_waves=[])))
+        for invalid in ('true', 1, None):
+            self.assertFalse(validate('tower_publish_spec', dict(spec, return_to_coordinator=invalid)))
+            self.assertFalse(validate('tower_submit_result', dict(status='ok', summary='green',
+                                                                  return_to_coordinator=invalid), False))
+            task = dict(task_kind='code', side_effect_class='local_isolated_write', brief='work', escalate=invalid)
+            self.assertFalse(validate('tower_dispatch_tasks', dict(tasks=[task])))
+        self.assertFalse(validate('tower_publish_spec', dict(spec, remaining_waves=1)))
+        self.assertFalse(validate('tower_publish_spec', dict(spec, remaining_waves=[1])))
+        for flag in (False, True):
+            self.assertTrue(validate('tower_submit_result', dict(status='ok', summary='green',
+                                                                 return_to_coordinator=flag), False))
+            task = dict(task_kind='code', side_effect_class='local_isolated_write', brief='work', escalate=flag)
+            self.assertTrue(validate('tower_dispatch_tasks', dict(tasks=[task])))
+
+    def test_control_projection_explicit_return_and_escalation_are_opt_in(self):
+        cfg = dict(mode='dynamic', coordinator_role='chief', roles=[role('chief'), role('builder')])
+        def intent(kind, payload):
+            return SimpleNamespace(kind=SimpleNamespace(value=kind), run_id='run', payload=payload)
+        for flag in (None, False, True, 'true', 1):
+            output = dict(status='ok', summary='green', verifications=[dict(command='test', exit_code=0)])
+            if flag is not None:
+                output['return_to_coordinator'] = flag
+            out = bridge.project_control_intents([intent('submit_result', {'receipt': {'outputs': output}})], cfg)
+            self.assertEqual(out.get('steward_return_to_coordinator', False), flag is True)
+            if flag is not True:
+                self.assertNotIn('steward_return_to_coordinator', out)
+            self.assertEqual(out['structured_verifications'], output['verifications'])
+        for flag in (None, False, True):
+            task = dict(id='x', target_role='builder', task_kind='code',
+                        side_effect_class='local_isolated_write', brief='work', escalation_reason='need decision')
+            expected = dict(action_mode='code', escalation_reason='need decision')
+            if flag is not None:
+                task['escalate'] = expected['escalate'] = flag
+            with patch.object(bridge, '_store', return_value=MagicMock()), \
+                    patch.object(bridge.state_machine, 'select_ready_nodes', return_value=[SimpleNamespace(node_id='node')]):
+                out = bridge.project_control_intents([intent('dispatch', dict(tasks=[task], task_nodes={'x': 'node'}))], cfg)
+            self.assertEqual(out['delegations'][0][-1], expected)
+        spec = dict(return_to_coordinator=True, remaining_waves=['second'])
+        out = bridge.project_control_intents([intent('publish_spec', {'spec': spec})], cfg)
+        self.assertEqual(json.loads(out['spec_text']), spec)
 
 
 if __name__ == '__main__':

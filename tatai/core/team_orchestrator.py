@@ -9647,7 +9647,10 @@ def _execute_role_attempt(
             'structured_verifications': delegation_runtime.extract_structured_verifications({
                 'verifications': [v for i in control_intents if i.kind.value == 'submit_result'
                     for v in delegation_runtime.extract_structured_verifications(i.payload['receipt']['outputs'])]}),
-            'structured_step_status': step_status}
+            'structured_step_status': step_status,
+            **({'steward_return_to_coordinator': True} if any(
+                i.payload['receipt']['outputs'].get('return_to_coordinator') is True
+                for i in control_intents if i.kind.value == 'submit_result') else {})}
            if any(i.kind.value == 'submit_result' for i in control_intents) else {}),
         **({'probe_wait': {key: probe_directive[key] for key in ('label', 'expect', 'interval', 'timeout', 'cmd_timeout')}}
            if probe_directive else {}),
@@ -15290,6 +15293,12 @@ def _run_dynamic_flow(
             board.bump_event_seq()
             result = run_attempt(prompt, repair_round, **dict(options, resume_attach=None, force_fresh=False))
 
+    def record_steward_gate_reject():
+        saved = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('execution_steward') or {}
+        if saved.get('active') and current_role['id'] == saved.get('role_id'):
+            teams.update_team_state(root_sid, execution_steward=dict(
+                saved, gate_rejects=int(saved.get('gate_rejects') or 0) + 1))
+
     def revoke_steward(reason, detail):
         nonlocal current_role, current_prompt, escalated_to_coordinator, pending_coordinator_summary
         saved = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('execution_steward') or {}
@@ -15317,7 +15326,7 @@ def _run_dynamic_flow(
                     current_turn_files=[*turn_written_files, *turn_dispatched_code_scopes], base_ref=worktree_base_ref)
             if blocking and revoke_steward('后台异构审查发现实锤 P0/P1 阻塞缺陷', json.dumps(blocking, ensure_ascii=False)):
                 continue
-            if (gate_rejects >= 1 or steward_state.get('rework_failures', 0) >= 2) and revoke_steward('返修或终验失败', current_prompt):
+            if (int(steward_state.get('gate_rejects') or 0) >= 1 or steward_state.get('rework_failures', 0) >= 2) and revoke_steward('返修或终验失败', current_prompt):
                 continue
         wave_failed = False
         integration = None
@@ -15506,11 +15515,19 @@ def _run_dynamic_flow(
                     ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('execution_steward') or steward_state,
                     verified_commands=sorted(verified), integration_required=not integration_green,
                     integration_verified=integration_green))
+                res['reply_meta'].update(integration_verified=integration_green, verified_commands=sorted(verified))
                 if not integration_green and not res.get('delegations'):
                     if res.get('seq') is None:
                         _commit_role_reply(board, root_sid, current_role, res)
                     if revoke_steward('领班缺少合龙集成验收回执', res.get('clean_reply') or ''):
                         continue
+            if (steward_state.get('active') and current_role['id'] == steward_state.get('role_id')
+                    and step_meta.get('steward_return_to_coordinator')):
+                res['reply_meta']['is_intermediate'] = True
+                if res.get('seq') is None:
+                    _commit_role_reply(board, root_sid, current_role, res)
+                revoke_steward('领班已完成本波合龙验收并交回原主控继续推进', res.get('clean_reply') or '')
+                continue
             track_step_writer(current_role, res)
             if not (res.get('delegations') or res.get('probe_directive')):
                 from tatai.web.handlers import worktree as watch_handlers
@@ -15632,7 +15649,7 @@ def _run_dynamic_flow(
                 handoff_id = pack.get('handoff_id') or handoff_id
                 saved = dict(active=True, role_id=target['id'], granted_by=current_role['id'], handoff_id=handoff_id,
                     spec_text=locked_spec, file_boundaries=contract['file_boundaries'], verify_commands=contract['verify_commands'],
-                    granted_at=time.time(), rework_failures=0, baseline_written_files=list(turn_written_files))
+                    granted_at=time.time(), rework_failures=0, gate_rejects=0, baseline_written_files=list(turn_written_files))
                 teams.update_team_state(root_sid, execution_steward=saved, sticky_role_id=target['id'], sticky_role_source='steward_handoff')
                 teams.append_ledger_entry(root_sid, 'handoff', brief, role_id=current_role['id'],
                     meta={'steward_handoff': True, 'handoff_id': handoff_id, 'to_role_id': target['id'], 'contract': contract, 'spec_source': spec_source})
@@ -15876,6 +15893,32 @@ def _run_dynamic_flow(
                     pending_coordinator_summary = True
                     step_harness_override = active_override
                     continue
+                from tatai.core.orchestration import steward_contract
+                steward_state = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('execution_steward') or {}
+                if (steward_state.get('active') and current_role['id'] == steward_state.get('role_id')
+                        and not answers_progress_query and not res.get('design_confirm_requested')
+                        and not res.get('external_callback_wait') and not res.get('async_handoff')
+                        and not res.get('probe_directive')):
+                    has_delivery_tag = bool(_DELIVERY_TAG_RE.search(res.get('clean_reply') or ''))
+                    turn_current_head = _git_head_sha(gate_cwd) if turn_start_head else ''
+                    turn_has_code_changes = bool(turn_written_files or steward_state.get('baseline_written_files')
+                        or (turn_start_head and turn_current_head and turn_current_head != turn_start_head))
+                    from tatai.web.handlers import worktree as worktree_handlers
+                    worktree_expects_delivery = bool(checkout and checkout.get('managed_by_tower') and (
+                        worktree_handlers._auto_merge_enabled(board, checkout)
+                        or worktree_handlers._auto_deploy_enabled(board, checkout)))
+                    if steward_contract.should_return_steward_without_delivery(
+                            steward_active=bool(steward_state.get('active')), current_role_id=current_role['id'],
+                            steward_role_id=steward_state.get('role_id') or '', has_delivery_tag=has_delivery_tag,
+                            turn_has_code_changes=turn_has_code_changes, worktree_expects_delivery=worktree_expects_delivery,
+                            turn_read_only=bool(initial_state.get('turn_read_only')),
+                            is_internal_control_turn=is_internal_control_turn):
+                        res['reply_meta']['is_intermediate'] = True
+                        if res.get('seq') is None:
+                            _commit_role_reply(board, root_sid, current_role, res)
+                        revoke_steward('领班已完成本波验证但未触发合回或交付，自动交回原主控继续后续波次或决策收口',
+                                       res.get('clean_reply') or '')
+                        continue
                 review, trigger = review_proposal_draft(res)
                 if review is not None:
                     if teams.is_company_only_team(team_cfg) and review['status'] == 'error':
@@ -15968,6 +16011,7 @@ def _run_dynamic_flow(
                 )) else None
                 if deterministic_audit:
                     gate_rejects += 1
+                    record_steward_gate_reject()
                     deterministic_gate_rejects += 1
                     if budget_hops < hop_budget:
                         budget_hops += 1
@@ -16089,6 +16133,7 @@ def _run_dynamic_flow(
                 if answers_progress_query:
                     publish_mid_turn_progress(current_role, res)
                 gate_rejects += 1
+                record_steward_gate_reject()
                 pre_gate_budget_baseline = _ConvergenceTracker(
                     role_cycle_limit, resume_state=tracker.checkpoint_state(),
                 )
@@ -18111,7 +18156,7 @@ def _run_dynamic_flow(
                 brief=brief, spec_text=locked_spec, raw_reply='\n'.join(feedback_blocks), changed_files=list(turn_written_files))
             handoff_id = pack.get('handoff_id') or uuid.uuid4().hex
             saved = dict(active=True, role_id=target['id'], granted_by=current_role['id'], handoff_id=handoff_id,
-                spec_text=locked_spec, **contract, granted_at=time.time(), rework_failures=0,
+                spec_text=locked_spec, **contract, granted_at=time.time(), rework_failures=0, gate_rejects=0,
                 baseline_written_files=list(turn_written_files), integration_required=True, auto_steward_handoff=True)
             teams.update_team_state(root_sid, execution_steward=saved, sticky_role_id=target['id'], sticky_role_source='steward_handoff')
             teams.append_ledger_entry(root_sid, 'handoff', brief, role_id=current_role['id'],
