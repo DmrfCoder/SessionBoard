@@ -393,3 +393,51 @@ class ClosedLoopDeliveryE2E(GitWorktreeFixture):
         handlers._reconcile_integration_jobs(self.board,self.store)
         self.assertEqual(self.store.get_latest_integration_job(self.sid)['state'],'blocked')
         self.old_wakeup(entry,event)
+
+    def test_passive_queue_blocked_during_handoff_pending_and_merges_without_deadlock(self):
+        entry,event=self.watch(old=True);self.arm('部署到生产');(self.checkout/'fix.txt').write_text('fixed\n')
+        self.queue()
+        self.assertEqual(handlers.worktree_delivery_busy(self.board,self.sid),'handoff_pending')
+        self.assertEqual(self.engine._worktree_delivery_busy(self.sid,candidate_watch_job=entry.job),'handoff_pending')
+        result=self.deliver(entry,event)
+        self.assertEqual((result['status'],result['attempt_count']),('pending',0))
+        self.assertIn(result['wait_reason'],{'session_busy','worktree_delivery_busy'})
+        self.assertTrue(handlers.worktree_followup_queue_busy(self.board,self.sid))
+        dispatch.dispatch_ready_cli_followups(self.board)
+        self.assertTrue(queued_followups_list(self.board,self.sid))
+        self.assertFalse(self.sent)
+        self.merge()
+        self.assertEqual((self.repo/'fix.txt').read_text(),'fixed\n')
+        self.assertEqual(self.batch()[1]['state'],'started')
+        self.assertIn('queued-human',self.sent)
+        self.assertFalse(queued_followups_list(self.board,self.sid))
+
+    def test_passive_queue_and_team_dispatching_blocked_during_pending_merge_without_deadlock(self):
+        self.team();self.arm();(self.checkout/'fix.txt').write_text('fixed\n')
+        teams.update_team_state(self.sid,status='idle',last_turn_outcome='completed')
+        teams.append_ledger_entry(self.sid,'role_reply',HANDOFF,role_id='lead');self.observe()
+        job=self.store.get_latest_integration_job(self.sid)
+        self.store.update_integration_job(job['job_id'],expected_state='queued',state='pending')
+        head=dict(provider='team',team_turn=True,request_id='queued-team',prompt='进度如何',clean_prompt='进度如何')
+        self.board.pending_cli_followups[self.sid]=[head]
+        self.assertEqual(handlers.worktree_delivery_busy(self.board,self.sid),'merge_active')
+        self.assertTrue(handlers.worktree_followup_queue_busy(self.board,self.sid))
+        # Post-reservation re-check in _dispatch_ready_team_followup must still block while holding dispatching.
+        self.board._dispatching_cli_followups={self.sid}
+        try:
+            self.assertIsNone(dispatch._dispatch_ready_team_followup(
+                self.board,self.sid,dict(self.board.sessions[self.sid]),dict(head),
+            ))
+        finally:
+            self.board._dispatching_cli_followups.discard(self.sid)
+        self.assertTrue(queued_followups_list(self.board,self.sid))
+        self.assertFalse(self.turns)
+        dispatch.dispatch_ready_cli_followups(self.board)
+        self.assertTrue(queued_followups_list(self.board,self.sid))
+        self.assertFalse(self.turns)
+        self.reply='普通回复'
+        self.merge()
+        self.assertEqual((self.repo/'fix.txt').read_text(),'fixed\n')
+        self.assertEqual(self.batch()[1]['state'],'started')
+        self.assertIn('queued-team',[rid for rid,_ in self.turns])
+        self.assertFalse(queued_followups_list(self.board,self.sid))
