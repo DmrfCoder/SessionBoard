@@ -3870,11 +3870,17 @@ def resolve_execution_steward_role(config, senior_role_id, *, explicit_role_id=N
     if config.get('mode') == 'pipeline' or config.get('execution_steward_enabled') is False:
         return None
     roles = _delegation_candidates(config)
+    senior = _explicit_delegation_role(roles, senior_role_id) or {}
+    coord_id = coordinator_role_id(config)
     explicit = explicit_role_id or config.get('execution_steward_role')
     if explicit:
         role = _explicit_delegation_role(roles, explicit)
-        return role if role and role['id'] != senior_role_id and role.get('review_gate') is not True else None
-    senior = _explicit_delegation_role(roles, senior_role_id) or {}
+        return role if (
+            role and role['id'] != senior_role_id
+            and role['id'] != coord_id
+            and _role_level_rank(role) <= _role_level_rank(senior)
+            and role.get('review_gate') is not True
+        ) else None
     candidates = [(idx, r) for idx, r in enumerate(roles)
                   if r['id'] != senior_role_id and r.get('review_gate') is not True
                   and not is_operator_role(r) and base_role_id(r['id']) not in {'qa', 'designer', 'ui-reviewer'}

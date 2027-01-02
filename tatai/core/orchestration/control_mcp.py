@@ -30,7 +30,15 @@ TASK_SCHEMA = _object({
     'session_mode': _string('auto|fresh|continue'),
     'effort': _string('low|medium|high'), 'effort_reason': _string(),
     'level': _string(), 'fallback_cli': {'type': 'boolean'},
-    'escalate': {'type': 'boolean'}, 'handoff_steward': {'type': 'boolean'}, 'confirm_design': {'type': 'boolean'}, 'escalation_reason': _string(),
+    'escalate': {
+        'type': 'boolean',
+        'description': 'Upward escalation to the senior coordinator to take over planning and coordination. Mutually exclusive with handoff_steward.',
+    },
+    'handoff_steward': {
+        'type': 'boolean',
+        'description': 'Downward execution steward handoff to a lower/peer writable role after locking file_boundaries via tower_publish_spec. Mutually exclusive with escalate; never use for upward escalation or plan/research/review tasks.',
+    },
+    'confirm_design': {'type': 'boolean'}, 'escalation_reason': _string(),
 }, 'task_kind side_effect_class brief')
 
 
@@ -136,10 +144,20 @@ def _dispatch_errors(tasks):
     parallel = sum(task['task_kind'] == 'code' for task in tasks) >= 2
     for index, task in enumerate(tasks):
         prefix = 'arguments.tasks[%s]' % index
-        if task.get('handoff_steward') is True and (len(tasks) != 1 or task.get('depends_on')):
-            errors.append({'path': prefix + '.handoff_steward',
-                           'message': 'Steward handoff requires a single task without dependencies'})
         tkind, seff = task['task_kind'], task['side_effect_class']
+        if task.get('escalate') is True and task.get('handoff_steward') is True:
+            errors.append({'path': prefix + '.handoff_steward',
+                           'message': 'escalate (upward) and handoff_steward (downward) are mutually exclusive'})
+        if task.get('escalate') is True and (len(tasks) != 1 or task.get('depends_on')):
+            errors.append({'path': prefix + '.escalate',
+                           'message': 'Escalation requires a single task without dependencies'})
+        if task.get('handoff_steward') is True:
+            if len(tasks) != 1 or task.get('depends_on'):
+                errors.append({'path': prefix + '.handoff_steward',
+                               'message': 'Steward handoff requires a single task without dependencies'})
+            if tkind in ('research', 'review', 'plan') or seff == 'read_only_idempotent':
+                errors.append({'path': prefix + '.handoff_steward',
+                               'message': 'Steward handoff requires a writable execution task (code/ops), not a read-only or plan task; use escalate=true for upward escalation'})
         if tkind in ('research', 'review') and seff != 'read_only_idempotent':
             errors.append({'path': prefix + '.side_effect_class',
                            'message': 'Read-only %s tasks must use read_only_idempotent' % tkind})

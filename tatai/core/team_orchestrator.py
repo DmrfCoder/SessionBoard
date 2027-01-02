@@ -9448,7 +9448,9 @@ def _execute_role_attempt(
                  or teams.is_execution_steward_role(team_cfg, state, role['id']))
         ), None) if effective_allow_escalation and (allow_delegation or (dynamic_controller and role['id'] == entry_id)) else None
         if upgrade:
-            delegations = [(*upgrade[:7], dict(upgrade[7], escalate=True))]
+            upgraded_routing = dict(upgrade[7], escalate=True)
+            upgraded_routing.pop('handoff_steward', None)
+            delegations = [(*upgrade[:7], upgraded_routing)]
         else:
             allowed = []
             for item in delegations:
@@ -9717,7 +9719,11 @@ def _execute_role_attempt(
         raise _SubtaskCanceledByCoordinator(reply_meta)
     defer_handoff = (async_handoff is not None and dynamic_controller and is_coordinator
                      and not turn_read_only and not delegations)
-    if not defer_commit and not blocked_escalation_draft and not defer_handoff and not invalid_dispatch_draft and not (
+    defer_steward_handoff = (
+        dynamic_controller and is_coordinator
+        and any((item[7] or {}).get('handoff_steward') for item in delegations)
+    )
+    if not defer_commit and not blocked_escalation_draft and not defer_handoff and not defer_steward_handoff and not invalid_dispatch_draft and not (
         defer_terminal_commit and terminal_reply
     ):
         if (frontline and dynamic_controller and defer_terminal_commit and not turn_read_only
@@ -14328,8 +14334,9 @@ def _run_dynamic_flow(
     stage_token_limit = team_cfg.get('stage_budget_uncached_tokens', STAGE_SOFT_GATE_UNCACHED_TOKENS)
     stage_window_started_at = -math.inf
     initial_state = (teams.get_team_session(root_sid) or {}).get('state') or {}
-    steward_handoffs = sum(bool((e.get('meta') or {}).get('steward_handoff') or (e.get('meta') or {}).get('kind') == 'steward_handoff_rejected')
-                           for e in teams.list_ledger_entries(root_sid, after_seq=turn_start_seq))
+    _turn_steward_entries = teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)
+    steward_handoffs = sum(bool((e.get('meta') or {}).get('steward_handoff')) for e in _turn_steward_entries)
+    steward_handoff_rejects = sum(bool((e.get('meta') or {}).get('kind') == 'steward_handoff_rejected') for e in _turn_steward_entries)
     turn_trigger_kind = str(initial_state.get('last_turn_trigger_kind') or 'human')
     worktree_task = str(initial_state.get('active_internal_worktree_task') or '')
     is_internal_control_turn = bool(internal_control_turn or worktree_task in {
@@ -15676,30 +15683,69 @@ def _run_dynamic_flow(
                 for item in (res['delegations'] or [])
             ]
             steward_contract_inputs(delegations, res.get('spec_text') or '')
-            steward_orders = [item for item in delegations if item[7].get('handoff_steward')]
+            steward_orders = [
+                item for item in delegations
+                if item[7].get('handoff_steward') and not item[7].get('escalate')
+            ]
             if steward_orders:
                 contract_inputs = steward_contract_inputs(delegations, res.get('spec_text') or '')
                 contract, spec_source = delegation_runtime.resolve_steward_contract(**contract_inputs)
                 locked_spec = contract_inputs['locked_spec'] or json.dumps(contract, ensure_ascii=False)
-                target, brief = steward_orders[0][:2]
+                raw_target, brief = steward_orders[0][:2]
                 target = teams.resolve_execution_steward_role(team_cfg, current_role['id'],
-                    explicit_role_id=None if target['id'] == '__auto_steward__' else target['id'])
+                    explicit_role_id=None if raw_target['id'] == '__auto_steward__' else raw_target['id'])
                 authorized = (current_role['id'] == coord_id or current_role.get('can_delegate')
                               or teams.is_independent_single_agent_entry(team_cfg, current_role['id'])) and current_role.get('permission_mode') != 'read_only'
-                if (len(delegations) != 1 or steward_handoffs or current_role.get('_execution_steward_active')
-                        or not authorized or initial_state.get('turn_read_only') or res.get('design_confirm_requested')
-                        or (design_confirmation_required and not design_confirmed)
-                        or not target or not locked_spec or not contract['file_boundaries']
-                        or target.get('permission_mode') not in ('write', 'standard')
-                        or not teams._company_delegation_allowed(team_cfg, target)):
-                    teams.append_ledger_entry(root_sid, 'system', '执行领班交棒已拒绝：须单独下交合法可写角色、锁定明确文件契约且每轮仅一次。',
-                                              role_id=current_role['id'], meta={'kind': 'steward_handoff_rejected'})
-                    if res.get('seq') is None:
-                        _commit_role_reply(board, root_sid, current_role, res)
-                    if steward_handoffs:
-                        raise RuntimeError('执行领班重复下交已拒绝：缺少有效契约或本轮已下交过')
-                    current_prompt = '执行领班交棒未生效，请说明契约/角色/授权缺口，保留当前主控，禁止宣称已交棒。'
-                    steward_handoffs += 1
+                reject_reasons = []
+                if len(delegations) != 1:
+                    reject_reasons.append('须单独下交（不能与其它工单同批）')
+                if steward_handoffs:
+                    reject_reasons.append('本轮已下交过执行领班')
+                if current_role.get('_execution_steward_active'):
+                    reject_reasons.append('当前角色已是执行领班，不得二次下交')
+                if not authorized or initial_state.get('turn_read_only'):
+                    reject_reasons.append('当前角色或只读回合无下交权限')
+                if res.get('design_confirm_requested') or (design_confirmation_required and not design_confirmed):
+                    reject_reasons.append('存在待确认方案，暂不可下交')
+                if not target or target.get('permission_mode') not in ('write', 'standard') or not teams._company_delegation_allowed(team_cfg, target):
+                    if raw_target.get('id') == coord_id:
+                        reject_reasons.append('目标为上级总控，升级请改用 escalate=true（不附 handoff_steward）')
+                    else:
+                        reject_reasons.append('目标非合法可写下级执行领班角色')
+                if not locked_spec or not contract['file_boundaries']:
+                    reject_reasons.append('缺少锁定契约与明确文件边界（file_boundaries）')
+                if reject_reasons:
+                    rejected_node_ids = [
+                        item[0].get('_orch_node_id') for item in delegations
+                        if item[0].get('_orch_node_id')
+                    ]
+                    if rejected_node_ids:
+                        runtime_bridge.cancel_dispatch_nodes(
+                            res.get('orchestration_run_id'), rejected_node_ids,
+                            reason='steward_handoff_rejected',
+                        )
+                    reason_text = '；'.join(reject_reasons)
+                    teams.append_ledger_entry(
+                        root_sid, 'system',
+                        f'执行领班交棒已拒绝：{reason_text}。',
+                        role_id=current_role['id'],
+                        meta={
+                            'kind': 'steward_handoff_rejected',
+                            'reasons': reject_reasons,
+                            'canceled_node_ids': rejected_node_ids,
+                        },
+                    )
+                    board.bump_event_seq()
+                    if steward_handoff_rejects or steward_handoffs:
+                        raise RuntimeError(f'执行领班重复下交已拒绝：{reason_text}')
+                    current_prompt = (
+                        f'执行领班交棒未生效（原因：{reason_text}）。'
+                        '上一条交棒草稿已拦截且不会展示给用户，对应工单已取消（并非排队中），请勿宣称已交棒或等待该工单回执。'
+                        '请保留当前主控并继续推进：若要升级给上级架构总控请改用 escalate=true（不附 handoff_steward）；'
+                        '若要下交执行领班请先发布含明确 file_boundaries 的契约后再下交，或直接派发普通工单（不勾选 handoff_steward）。'
+                    )
+                    steward_handoff_rejects += 1
+                    pending_coordinator_summary = True
                     continue
                 handoff_id = uuid.uuid4().hex
                 pack = runtime_bridge.record_handoff_pack(root_sid, from_role=current_role['id'], to_role=target['id'],
@@ -16218,6 +16264,15 @@ def _run_dynamic_flow(
                 design_confirmed = False
                 design_gate_reason = design_gate_reason or 'explicit_confirm_design'
             if auto_escalation_reason:
+                intercepted_node_ids = [
+                    item[0].get('_orch_node_id') for item in delegations
+                    if item[0].get('_orch_node_id')
+                ]
+                if intercepted_node_ids:
+                    runtime_bridge.cancel_dispatch_nodes(
+                        res.get('orchestration_run_id'), intercepted_node_ids,
+                        reason='auto_escalated',
+                    )
                 target, brief = roles_by_id[coord_id], esc_message
                 routing = {'escalate': True}
                 if auto_escalation_reason == 'frontline_design_confirm':

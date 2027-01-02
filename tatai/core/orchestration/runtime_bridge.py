@@ -111,6 +111,11 @@ def invoke_control(step_token, name, arguments, *, data_dir=None):
                 valid, result = control_mcp.validate_tool_call(name, arguments,
                     is_team_session=True, is_coordinator=context['is_coordinator'], task_kind=task_kind, allow_submit_result=bool(context.get('allow_submit_result')))
                 if not valid: return result
+                if name == 'tower_dispatch_tasks' and any(t.get('handoff_steward') is True or t.get('escalate') is True for t in arguments.get('tasks') or ()):
+                    from tatai.core import team_policy
+                    run_ref = store.get_run(context['run_id'])
+                    if run_ref and (admit_err := team_policy.validate_dispatch_handoff_admission(store, run_ref.root_session_id, context['run_id'], context['role_id'], arguments['tasks'], data_dir=data_dir)):
+                        return admit_err
                 if name in ('tower_read_context', 'tower_update_blackboard'): return _invoke_context_tool(store, name, arguments, context)
                 intent = _translate(name, arguments, context)
                 if intent.kind.value == 'submit_result' and intent.payload['status'] == 'running':
@@ -309,6 +314,8 @@ def project_control_intents(intents, cfg):
                 out['has_dependencies'] = out['has_dependencies'] or bool(deps)
                 target = next((r for r in roles if task.get('target_role') in
                                (r['id'], r.get('mention'), '@' + r.get('mention', ''), r.get('name'), '@' + r.get('name', ''))), None)
+                if task.get('escalate') is True and not str(task.get('target_role') or '').strip():
+                    target = next((r for r in roles if r['id'] == teams.coordinator_role_id(cfg)), None)
                 if task.get('handoff_steward') is True and str(task.get('target_role') or '').strip().lower() in ('', 'auto', 'steward'):
                     target = teams.resolve_execution_steward_role(cfg, teams.coordinator_role_id(cfg)) or dict(id='__auto_steward__', mention='steward', name='执行领班')
                 if teams.is_manual_only_role(target):
@@ -360,7 +367,10 @@ def project_control_intents(intents, cfg):
             wait_payloads.append(payload)
     out = delegation_runtime.prune_canceled_projection(out, canceled)
     out.update(state_machine.resolve_wait_projection(wait_payloads, has_ready_delegations=bool(out['delegations'])))
-    if out['design_confirm_requested']: out['delegations'] = []
+    if out['design_confirm_requested']:
+        paused_ids = [n['node_id'] for n in out['dag_nodes']] or [d[0].get('_orch_node_id') for d in out['delegations'] if d[0].get('_orch_node_id')]
+        if paused_ids and intents: cancel_dispatch_nodes(intents[0].run_id, paused_ids, reason='design_confirm_paused')
+        out['delegations'], out['dag_nodes'], out['has_dependencies'] = [], [], False
     return out
 def finalize_turn_run(root_sid, req_id, *, outcome, error='', data_dir=None):
     """Settle a managed turn using its authoritative outer lifecycle result."""
@@ -373,8 +383,11 @@ def finalize_turn_run(root_sid, req_id, *, outcome, error='', data_dir=None):
         if error: meta['turn_error'] = str(error)[:500]
         run = store.update_run(run_id, meta=meta)
         if outcome in ('completed', 'failed', 'stopped'):
+            sweep_reason = 'turn_failed' if outcome == 'failed' else 'turn_stopped' if outcome == 'stopped' else 'turn_settled_unexecuted'
             for node in store.list_nodes(run_id):
-                if node.status in (NodeStatus.RUNNING, NodeStatus.PENDING, NodeStatus.INTEGRATING): store.update_node(node.node_id, status=NodeStatus.FAILED if outcome == 'failed' else NodeStatus.CANCELED)
+                if node.status in (NodeStatus.RUNNING, NodeStatus.PENDING, NodeStatus.INTEGRATING):
+                    store.update_node(node.node_id, status=NodeStatus.FAILED if outcome == 'failed' else NodeStatus.CANCELED, error=node.error or sweep_reason)
+                    if outcome != 'failed': store.append_event(run_id, 'node_canceled', {'reason': sweep_reason}, node.node_id)
         if outcome == 'completed':
             if run.delivery_state == DeliveryState.PREVIEW_PENDING_REVIEW: store.update_run(run_id, status=RunStatus.COMPLETED)
             elif run.delivery_state not in (DeliveryState.BLOCKED_BY_REVIEW, DeliveryState.PREVIEW_PENDING_REVIEW, DeliveryState.PAUSED_NEEDS_HUMAN):
