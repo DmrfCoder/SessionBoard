@@ -3,6 +3,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 import logging
+import json
 import math
 import os
 from pathlib import Path
@@ -1476,6 +1477,15 @@ def bound_worktree(board, *session_ids, launch_id=None, native_id=None, include_
     return None
 
 
+def _log_worktree_guard_audit(sid, source, tool_name, tool_input, result, reason=''):
+    audit = {
+        'session_id': sid, 'guard_source': source, 'tool_name': tool_name,
+        'result': result, 'deny_reason': ' '.join(str(reason).split())[:160],
+        'command_preview': worktree_guard.sanitize_audit_command_preview(tool_input),
+    }
+    _LOG.warning('worktree_guard_audit %s', json.dumps(audit, ensure_ascii=False))
+
+
 def check_worktree_deploy_guard(board, sid, tool_name, tool_input, *, launch_id=None, native_id=None,
                                 related_session_ids=()):
     if is_operator_worktree_exempt(board, sid, *related_session_ids, launch_id=launch_id, native_id=native_id):
@@ -1483,6 +1493,8 @@ def check_worktree_deploy_guard(board, sid, tool_name, tool_input, *, launch_id=
     # The Codex hook uses this shared Worktree admission check as well.
     denial = check_main_readonly_guard(board, tool_name, tool_input, sid, native_id, launch_id, *related_session_ids)
     if denial:
+        _log_worktree_guard_audit(sid, 'main_readonly_guard', tool_name, tool_input,
+                                  'deny', denial.get('reason') or denial.get('message', ''))
         return denial
     record = bound_worktree(board, sid, launch_id=launch_id, native_id=native_id)
     if (not record or not record['managed_by_tower'] or record['worktree_path'] == record['repo_root']
@@ -1493,7 +1505,11 @@ def check_worktree_deploy_guard(board, sid, tool_name, tool_input, *, launch_id=
         branch_name=record['branch_name'], target_branch=record['meta'].get('default_target_branch') or '',
     )
     if verdict['allow']:
+        if worktree_guard.is_deploy_script_syntax_check_command(
+                tool_name, tool_input, repo_root=record['repo_root'], worktree_path=record['worktree_path']):
+            _log_worktree_guard_audit(sid, 'worktree_deploy_guard', tool_name, tool_input, 'allow_syntax_check')
         return None
+    _log_worktree_guard_audit(sid, 'worktree_deploy_guard', tool_name, tool_input, 'deny', verdict['reason'])
     source_sid = _record_sid(record)
     if sid != source_sid and teams.root_for_worker_session(sid) == source_sid:
         return verdict

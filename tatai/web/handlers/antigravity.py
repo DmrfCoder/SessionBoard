@@ -44,7 +44,9 @@ from tatai.core.prompts import (
 from tatai.core.session_refs import SessionRefError, build_referenced_sessions_context, resolve_launch_references
 from tatai.core.uploads import adopt_draft_images, antigravity_can_read_upload, draft_images
 from tatai.core.workspace import chat_folder
-from tatai.core.worktree_guard import evaluate_antigravity_tool_call, evaluate_main_readonly_guard
+from tatai.core.worktree_guard import (
+    evaluate_antigravity_tool_call, evaluate_main_readonly_guard, sanitize_audit_command_preview,
+)
 from tatai.web.handlers.sessions import extract_launch_topic_patch, set_session_topic
 from tatai.hosts.antigravity import acp as agy_acp
 from tatai.hosts.antigravity.app import (
@@ -109,11 +111,30 @@ def _prefetch_worktree_overwrite_support(event):
 def _log_worktree_overwrite_outcome(audit, output):
     if audit is None or output is None:
         return
-    if hook_bridge._blocked(output, 'PreToolUse') or output.get('continue') is False:
-        result = 'deny'
-    else:
-        result = 'overwrite' if output.get('overwrite') else 'allow'
-    logging.getLogger(__name__).warning('antigravity_worktree_guard %s', json.dumps({**audit, 'result': result}))
+    blocked = hook_bridge._blocked(output, 'PreToolUse') or output.get('continue') is False
+    result = 'deny' if blocked else ('overwrite' if output.get('overwrite') else 'allow')
+    entry = {key: value for key, value in audit.items() if not key.startswith('_')}
+    if result == 'deny':
+        reason = output.get('reason') or output.get('message') or ''
+        entry.update(tool_name=audit.get('_tool_name') or '',
+                     guard_source=audit.get('_guard_source') or output.get('guard_source') or 'hook_policy',
+                     deny_reason=' '.join(str(reason).split())[:160],
+                     command_preview=audit.get('_command_preview') or '')
+    logging.getLogger(__name__).warning('antigravity_worktree_guard %s', json.dumps({**entry, 'result': result}))
+
+
+def _set_worktree_audit_source(event, source):
+    audit = event.get('_worktree_overwrite_audit')
+    if audit is None:
+        audit = event['_worktree_overwrite_audit'] = {
+            'session_id': event.get('root_session_id') or event.get('session_id'),
+            'native_session_id': event.get('native_session_id'),
+            'hook_parent_pid': event.get('hook_parent_pid'),
+            **(event.get('_worktree_overwrite_diagnostic') or {}),
+            '_tool_name': event.get('tool_name') or '',
+            '_command_preview': sanitize_audit_command_preview(event.get('tool_input')),
+        }
+    audit['_guard_source'] = source
 
 
 SIDECAR_NEW_TIMEOUT = 12.0
@@ -1658,6 +1679,7 @@ class AntigravityHandlers:
             scope_paths=ctx.get('scope_paths'),
         )
         if not verdict.get('allow'):
+            _set_worktree_audit_source(event, 'review_guard')
             return antigravity_queue.deny_tool_output(verdict['reason'])
         return None
 
@@ -1677,6 +1699,8 @@ class AntigravityHandlers:
                 'native_session_id': event.get('native_session_id'),
                 'hook_parent_pid': event.get('hook_parent_pid'),
                 **diagnostic,
+                '_tool_name': event.get('tool_name') or '',
+                '_command_preview': sanitize_audit_command_preview(event.get('tool_input')),
             }
         verdict = check_worktree_deploy_guard(
             self.server, root, event.get('tool_name'), event.get('tool_input'),
@@ -1684,6 +1708,7 @@ class AntigravityHandlers:
             related_session_ids=(*session_ids, event.get('session_id'), event.get('root_board_sid')),
         )
         if verdict:
+            _set_worktree_audit_source(event, 'worktree_deploy_guard')
             return antigravity_queue.deny_tool_output(verdict['reason'])
         if event.get('cli_runner'):
             return None
@@ -1699,6 +1724,7 @@ class AntigravityHandlers:
                 supports_overwrite=event.get('_worktree_supports_overwrite', False),
             )
             if not verdict['allow']:
+                _set_worktree_audit_source(event, 'worktree_tool_guard')
                 return antigravity_queue.deny_tool_output(verdict['reason'])
             if overwrite := verdict.get('overwrite'):
                 event['_worktree_overwrite'] = overwrite
@@ -2450,6 +2476,7 @@ class AntigravityHandlers:
             guest_policy = fstate.get('guest_tool_policy') if board_driven else None
             tool_name = event.get('tool_name') or ''
             if guest_policy == 'readonly' and tool_name not in _ANTIGRAVITY_READONLY_TOOLS:
+                _set_worktree_audit_source(event, 'permission')
                 return (
                     antigravity_queue.deny_tool_output('当前为访客只读问答模式，禁止修改文件、执行命令或调用外部变更工具，请直接基于现有上下文回复。'),
                     None,
@@ -2457,6 +2484,7 @@ class AntigravityHandlers:
                     None,
                 )
             if guest_policy == 'owner_approval' and tool_name not in _ANTIGRAVITY_READONLY_TOOLS:
+                _set_worktree_audit_source(event, 'permission')
                 guest_name = fstate.get('guest_name') or '访客'
                 wait_ticket = waits.open(
                     root_sid,

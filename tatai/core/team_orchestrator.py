@@ -17,6 +17,7 @@ from dataclasses import asdict, is_dataclass, dataclass, field
 from datetime import datetime, timezone
 from http.server import HTTPServer
 import hashlib
+import stat
 import inspect
 import json
 import logging
@@ -1706,6 +1707,57 @@ _TOWER_STATE_FILES = frozenset({
 
 def _is_tower_state_file(name):
     return name in _TOWER_STATE_FILES or name.endswith(('.lock', '.sqlite3')) or '.sqlite3-' in name
+
+
+def _path_content_digest(cwd, rel):
+    """Exact bounded byte identity; unknown or unstable content never earns an exemption."""
+    full = os.path.join(cwd, rel.removesuffix(_DELETION_SUFFIX))
+    try:
+        if os.path.islink(full):
+            return ('LINK', os.readlink(full))
+        initial = os.lstat(full)
+        if not stat.S_ISREG(initial.st_mode) or initial.st_size > 4 * 1024 * 1024:
+            return None
+        with open(full, 'rb') as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode) or before.st_size > 4 * 1024 * 1024:
+                return None
+            content = stream.read(4 * 1024 * 1024 + 1)
+            after = os.fstat(stream.fileno())
+        if (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino):
+            return None
+        if len(content) != before.st_size:
+            return None
+        return ('FILE', before.st_size, hashlib.sha256(content).hexdigest())
+    except FileNotFoundError:
+        return ('MISSING',)
+    except OSError:
+        return None
+
+
+def _physical_step_diff(cwd, raw_diff, before_files, before_disk_files, before_dirty_digests, committed_files):
+    """Git dirty-to-clean is not a disk write, unless byte identity cannot prove it."""
+    physical = _diff_workspace_snapshots(before_disk_files, _snapshot_non_git_workspace(cwd))
+    physical_paths = {p.removesuffix(_DELETION_SUFFIX) for p in physical}
+    committed = {p.removesuffix(_DELETION_SUFFIX) for p in committed_files}
+    observed = list(physical)
+    for path in raw_diff:
+        rel = path.removesuffix(_DELETION_SUFFIX)
+        if path.endswith(_DELETION_SUFFIX) and rel in committed:
+            before = before_dirty_digests.get(rel)
+            after = _path_content_digest(cwd, rel)
+            if before is not None and after is not None and before == after and rel not in physical_paths:
+                continue
+        observed.append(path)
+    for rel in before_files:
+        before = before_dirty_digests.get(rel)
+        after = _path_content_digest(cwd, rel)
+        if before is not None and after is not None and before != after:
+            observed.append(rel)
+        elif rel in committed and (before is None or after is None):
+            observed.append(rel)
+    observed.extend(p for p in committed if p not in before_files)
+    return list(dict.fromkeys(observed))
 
 
 def _snapshot_non_git_workspace(
@@ -7833,6 +7885,15 @@ def _worker_session_start_seq(worker, wsession, entries=None):
     return None
 
 
+def _is_settled_deploy_ledger_entry(entry):
+    meta = entry.get('meta') or {}
+    trigger = meta.get('trigger') or {}
+    return (meta.get('worktree_deploy_settled') is True or (
+        entry.get('entry_kind') == 'system_trigger' and (
+            meta.get('batch_state') == 'settled' or
+            (isinstance(trigger, dict) and trigger.get('batch_state') == 'settled'))))
+
+
 def _has_settled_deploy_boundary_since(root_sid, cursor_seq, state, *, worker=None, wsession=None) -> bool:
     """Keep settled receipts visible throughout this worker's lifetime, across callbacks."""
     entries = teams.list_ledger_entries(root_sid)
@@ -7847,11 +7908,10 @@ def _has_settled_deploy_boundary_since(root_sid, cursor_seq, state, *, worker=No
         if (entry.get('entry_kind') == 'role_reply' and meta.get('is_coordinator')
                 and (meta.get('post_deploy_report') or 'deploy_report_request_id' in meta)):
             return True
-        if entry.get('entry_kind') != 'system_trigger':
-            continue
+        if _is_settled_deploy_ledger_entry(entry):
+            return True
         text = entry.get('text') or ''
-        if ('settled' in text or '发布终态回执' in text
-                or (entry.get('meta') or {}).get('worktree_deploy_settled')):
+        if entry.get('entry_kind') == 'system_trigger' and ('settled' in text or '发布终态回执' in text):
             return True
     return False
 
@@ -8841,6 +8901,7 @@ def _execute_role_attempt(
         )
         local_scopes = _local_scope_paths(cwd, norm_scope_paths)
         before_files = _snapshot_workspace_files(cwd, scope_paths=local_scopes)
+        before_dirty_digests = {p: _path_content_digest(cwd, p) for p in before_files} if norm_scope_paths else {}
         before_disk_files = _snapshot_non_git_workspace(cwd) if norm_scope_paths else None
         external_scopes = [
             scope for scope in norm_scope_paths
@@ -9327,6 +9388,7 @@ def _execute_role_attempt(
     scoped_changed_files = None
     external_changed_files = []
     commit_deltas = []
+    committed_files = []
     tracked_doc_fetch = set()
     disk_diff_files = []
     if not step_is_read_only:
@@ -9339,9 +9401,10 @@ def _execute_role_attempt(
             trajectory=trajectory, clean_reply=raw_reply, step_started_at=step_started_at,
             excluded_worktrees=excluded_worktrees,
         )
+        committed_files = list(repo_diff['committed_files'])
         if norm_scope_paths:
-            disk_diff_files = _without_ephemeral_doc_fetch_changes(list(dict.fromkeys([
-                *raw_diff, *_diff_workspace_snapshots(before_disk_files, _snapshot_non_git_workspace(cwd))])), tracked_doc_fetch)
+            disk_diff_files = _without_ephemeral_doc_fetch_changes(_physical_step_diff(
+                cwd, raw_diff, before_files, before_disk_files, before_dirty_digests, committed_files), tracked_doc_fetch)
         raw_diff = [
             *step_state_sensor.merge_raw_diff_with_commits(raw_diff, repo_diff['committed_files']),
             *(path for path in raw_diff if final_gate._changed_path(path) in tracked_doc_fetch),
@@ -9384,6 +9447,7 @@ def _execute_role_attempt(
             'external_changed_files': external_changed_files,
             'tracked_doc_fetch_paths': sorted(tracked_doc_fetch),
             **({'commit_deltas': commit_deltas} if commit_deltas else {}),
+            **({'committed_files': committed_files} if committed_files else {}),
         })
     control_intents = runtime_bridge.finish_current_step()
     dag_nodes = []
@@ -9642,6 +9706,7 @@ def _execute_role_attempt(
         **({'scoped_changed_files': scoped_changed_files} if scoped_changed_files is not None else {}),
         **({'external_changed_files': external_changed_files} if external_changed_files else {}),
         **({'commit_deltas': commit_deltas} if commit_deltas else {}),
+        **({'committed_files': committed_files} if committed_files else {}),
         **({'tracked_doc_fetch_paths': sorted(tracked_doc_fetch)} if tracked_doc_fetch else {}),
         'verdict': verdict,
         **({'step_status': step_status} if step_status else {}),
@@ -9675,6 +9740,7 @@ def _execute_role_attempt(
         'changed_files': changed_files,
         **({'external_changed_files': external_changed_files} if external_changed_files else {}),
         **({'commit_deltas': commit_deltas} if commit_deltas else {}),
+        **({'committed_files': committed_files} if committed_files else {}),
         'verdict': verdict,
         'verdict_reason': verdict_reason,
         'delegations': delegations,
@@ -11821,7 +11887,7 @@ def _gate_receipt(entry, role=None, *, phase='current_turn', cwd=None):
     meta = entry.get('meta') or {}
     receipt_meta = {key: meta[key] for key in (
         'action_mode', 'permission_mode', 'review_gate', 'worker_error', 'verdict', 'step_status',
-        'slice_label', 'scope_paths', 'commit_deltas', 'tree_sha', 'verified_tree_sha', 'code_version',
+        'slice_label', 'scope_paths', 'commit_deltas', 'committed_files', 'tree_sha', 'verified_tree_sha', 'code_version',
     ) if key in meta}
     for key in ('permission_mode', 'review_gate'):
         if key not in receipt_meta and key in (role or {}):
@@ -14097,8 +14163,9 @@ def _chunk_boundary_evidence(result, *, repair_cwd, gate_cwd, isolated_slice, si
     def normalize(paths):
         return [delegation_runtime._path(p, workspace_roots=roots, allow_external=True) or p for p in paths]
     direct = normalize(meta.get('boundary_observed_files') or ())
-    local = normalize(uncommitted) if isolated_slice else []
-    shared, commits = ([] if isolated_slice else normalize(uncommitted)), []
+    physical = normalize(meta.get('disk_diff_files') or ())
+    local = [*normalize(uncommitted), *physical] if isolated_slice else []
+    shared, commits = ([] if isolated_slice else [*normalize(uncommitted), *physical]), []
     for source in (result, meta):
         for key in ('changed_files', 'scoped_changed_files', 'external_changed_files'):
             for path in source.get(key) or ():
@@ -14107,6 +14174,7 @@ def _chunk_boundary_evidence(result, *, repair_cwd, gate_cwd, isolated_slice, si
                     os.path.commonpath((os.path.realpath(full), os.path.realpath(gate_cwd))) == os.path.realpath(gate_cwd))
                 target = shared if is_shared or not isolated_slice else local
                 target.extend(normalize([path]))
+        commits.extend(normalize(source.get('committed_files') or ()))
         for delta in source.get('commit_deltas') or ():
             if isinstance(delta, dict):
                 commits.extend(normalize([os.path.join(delta.get('worktree') or repair_cwd, p)
@@ -14117,7 +14185,8 @@ def _chunk_boundary_evidence(result, *, repair_cwd, gate_cwd, isolated_slice, si
     historical = {p.removesuffix(_DELETION_SUFFIX) for p in commits if (
         p.removesuffix(_DELETION_SUFFIX) in prior and p.removesuffix(_DELETION_SUFFIX) not in direct_set
         and p.removesuffix(_DELETION_SUFFIX) not in working_set
-        and _path_covered_by_scopes(p, contract_boundaries))}
+        and delegation_runtime.steward_contract.path_covered_by_boundaries(
+            p, contract_boundaries, workspace_roots=roots, allow_external=True, realpath_fn=os.path.realpath))}
     commits = [p for p in commits if p.removesuffix(_DELETION_SUFFIX) not in historical]
     local = [p for p in local if p.removesuffix(_DELETION_SUFFIX) not in historical]
     shared = [p for p in shared if p.removesuffix(_DELETION_SUFFIX) not in historical]
@@ -14210,10 +14279,12 @@ def _worktree_integration_base_ref(board, root_sid):
 
 def _blocking_async_review(root_sid, *, cwd=None, turn_start_seq=0, current_turn_files=(), base_ref=None):
     """Read causal alert scope without mutating the ledger; unknown evidence blocks."""
-    state = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('async_review_state') or {}
+    session_state = (teams.get_team_session(root_sid) or {}).get('state') or {}
+    state = session_state.get('async_review_state') or {}
     entries = teams.list_ledger_entries(root_sid)
-    latest_settled_seq = max((int(e.get('seq') or 0) for e in entries
-                             if (e.get('meta') or {}).get('worktree_deploy_settled')), default=0)
+    latest_settled_seq = max(_safe_nonneg_int(session_state.get('last_settled_deploy_seq')),
+                            max((_safe_nonneg_int(e.get('seq')) for e in entries
+                                 if _is_settled_deploy_ledger_entry(e)), default=0))
     candidates = [dict(e.get('meta') or {}, seq=e.get('seq') or 0) for e in entries
                   if (e.get('meta') or {}).get('kind') == 'async_review_alert']
     if state.get('blocking_alert') and not any(
@@ -18256,9 +18327,11 @@ def _run_dynamic_flow(
         blocking = _blocking_async_review(root_sid, cwd=gate_cwd, turn_start_seq=turn_start_seq,
                     current_turn_files=[*turn_written_files, *turn_dispatched_code_scopes], base_ref=worktree_base_ref)
         wave_entries = _turn_receipt_entries(root_sid, max(turn_start_seq, wave_receipt_start_seq), current_role['id'])
-        critical_chunks = [e for e in wave_entries if any((e.get('meta') or {}).get(k) for k in
+        code_chunk_critical = [e for e in wave_entries if any((e.get('meta') or {}).get(k) for k in
                            ('chunk_boundary_violation', 'chunk_repair_exhausted', 'chunk_contract_conflict', 'contract_conflict', 'chunk_blocked'))
-                           or (e.get('meta') or {}).get('step_status') == 'blocked']
+                           or ((e.get('meta') or {}).get('step_status') == 'blocked'
+                               and (e.get('meta') or {}).get('action_mode') == 'code')]
+        any_wave_blocked = any((e.get('meta') or {}).get('step_status') == 'blocked' for e in wave_entries)
         contract_inputs = steward_contract_inputs(delegations)
         contract, spec_source = delegation_runtime.resolve_steward_contract(**contract_inputs)
         locked_spec = contract_inputs['locked_spec'] or json.dumps(contract, ensure_ascii=False)
@@ -18300,12 +18373,12 @@ def _run_dynamic_flow(
                 integration_required=bool(saved.get('integration_required') and not integrated),
                 integration_verified=bool(saved.get('integration_verified') or integrated), verified_commands=sorted(verified)))
             reason = ('后台异构审查发现实锤 P0/P1 阻塞缺陷' if blocking else '越界生产文件' if violations else
-                      '领班集成验收失败' if integration_failed else '功能块越界或自修耗尽' if critical_chunks else
-                      '连续返修失败' if failures >= 2 else '')
+                      '领班集成验收失败' if integration_failed else '功能块越界或自修耗尽' if code_chunk_critical else
+                      '子任务显式声明阻塞' if any_wave_blocked else '连续返修失败' if failures >= 2 else '')
             if reason and revoke_steward(reason, json.dumps(blocking, ensure_ascii=False) + '\n' + '\n'.join(feedback_blocks)):
                 continue
-        elif critical_chunks and current_role['id'] != coord_id and coord_id in roles_by_id:
-            prompt = delegation_runtime.build_steward_re_escalation_prompt('功能块越界或自修耗尽', current_role, '\n'.join(feedback_blocks))
+        elif code_chunk_critical and current_role['id'] != coord_id and coord_id in roles_by_id:
+            prompt = delegation_runtime.build_chunk_escalation_prompt('功能块越界或自修耗尽', current_role, '\n'.join(feedback_blocks))
             teams.append_ledger_entry(root_sid, 'handoff', prompt, role_id=current_role['id'],
                 meta=dict(kind='chunk_repair_escalation', to_role_id=coord_id, auto_steward_gate=gate_diag))
             teams.update_team_state(root_sid, **_automatic_sticky_updates(

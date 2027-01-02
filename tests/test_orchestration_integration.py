@@ -58,6 +58,56 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         self.run_id = self.env['TOWER_TEAM_RUN_ID']
         self.token = self.env['TOWER_TEAM_STEP_TOKEN']
 
+    def test_physical_commit_identity_large_history_and_fail_closed(self):
+        root = str(self.workspace)
+        historical = ['old%02d.py' % n for n in range(25)]
+        current = ['current1.py', 'current2.py']
+        for path in historical:
+            (self.workspace / path).write_text('previous')
+        before = {p: ('M', 1, 8) for p in historical}
+        digests = {p: team_orchestrator._path_content_digest(root, p) for p in historical}
+        raw = [p + team_orchestrator._DELETION_SUFFIX for p in historical]
+        committed = historical + current
+        with patch.object(team_orchestrator, '_snapshot_non_git_workspace', return_value={}):
+            observed = team_orchestrator._physical_step_diff(root, raw, before, {}, digests, committed)
+            self.assertEqual(set(observed), set(current))
+            evidence = team_orchestrator._chunk_boundary_evidence(
+                dict(committed_files=committed, commit_deltas=[dict(files=committed[:20])],
+                     reply_meta=dict(disk_diff_files=observed)), repair_cwd=root, gate_cwd=root,
+                isolated_slice=True, sibling_scopes=[], uncommitted=[], prior_written_files=historical,
+                contract_boundaries=committed)
+            self.assertEqual(set(evidence), set(current))
+            (self.workspace / historical[-1]).write_text('Previous')
+            observed = team_orchestrator._physical_step_diff(root, raw, before, {}, digests, committed)
+            self.assertIn(historical[-1], observed)
+            evidence = team_orchestrator._chunk_boundary_evidence(
+                dict(committed_files=committed, reply_meta=dict(disk_diff_files=observed)),
+                repair_cwd=root, gate_cwd=root, isolated_slice=True, sibling_scopes=[], uncommitted=[],
+                prior_written_files=historical, contract_boundaries=committed)
+            self.assertIn(historical[-1], evidence)
+            (self.workspace / historical[-2]).unlink()
+            self.assertIn(historical[-2], team_orchestrator._physical_step_diff(
+                root, [], before, {}, digests, []))
+            self.assertIn(raw[0], team_orchestrator._physical_step_diff(root, raw, before, {}, {}, committed))
+        link = self.workspace / 'link'; link.symlink_to('old00.py')
+        self.assertEqual(team_orchestrator._path_content_digest(root, 'link'), ('LINK', 'old00.py'))
+        self.assertEqual(team_orchestrator._path_content_digest(root, 'missing'), ('MISSING',))
+        self.assertIsNone(team_orchestrator._path_content_digest(root, '.'))
+        large = self.workspace / 'large'; large.write_bytes(b'x' * (4 * 1024 * 1024 + 1))
+        self.assertIsNone(team_orchestrator._path_content_digest(root, 'large'))
+
+    def test_historical_committed_external_paths_use_explicit_namespace(self):
+        outside = str((Path(self.temp.name) / 'external' / 'prior.py').resolve())
+        kwargs = dict(repair_cwd=str(self.workspace), gate_cwd=str(self.workspace), isolated_slice=True,
+                      sibling_scopes=[], uncommitted=[], prior_written_files=[outside], contract_boundaries=[outside])
+        result = dict(committed_files=[outside], changed_files=[outside])
+        with patch.object(team_orchestrator.team_policy, 'is_ephemeral_temp_path', return_value=False):
+            self.assertEqual(team_orchestrator._chunk_boundary_evidence(result, **kwargs), [])
+            self.assertEqual(team_orchestrator._chunk_boundary_evidence(result,
+                **dict(kwargs, contract_boundaries=['prior.py'])), [outside])
+            self.assertEqual(team_orchestrator._chunk_boundary_evidence(
+                dict(result, reply_meta=dict(disk_diff_files=[outside])), **kwargs), [outside])
+
     def store(self):
         return OrchestrationStore(self.data / 'orchestration.sqlite3')
 
