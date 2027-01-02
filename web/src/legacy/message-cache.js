@@ -219,7 +219,7 @@ function prefixSigV2(list){
     const text=typeof m.text==='string'?m.text:'';
     const pc=record(m.post_deploy_commit),trigger=record(m.trigger),team=record(m.team_meta)||{};
     total+=text.length;
-    return [
+    let row=[
       str(m.role),str(m.reply_source),str(m.phase),str(m.kind),str(m.request_id),
       count(m.images),count(m.tool_steps),bool(m.asks_question),bool(m.worktree_conflict_child),
       str(m.worktree_conflict_state),bool(m.worktree_conflict_manual),
@@ -229,7 +229,12 @@ function prefixSigV2(list){
       str(team.kind),str(team.role_id),bool(team.is_intermediate,''),str(team.status),
       bool(team.resolved,''),str(team.gate_verdict),str(team.checkpoint_kind),str(team.alert_id),
       str(team.alert_state||team.resolution),text,
-    ].join('\x1f')
+    ].join('\x1f');
+    if(Array.isArray(m.inline_images)&&m.inline_images.length){
+      const inlinePart=m.inline_images.filter(ref=>record(ref)).map(ref=>str(ref.source)+'\x1d'+str(ref.url)).join(',');
+      if(inlinePart)row+='\x1f'+'ii:'+inlinePart
+    }
+    return row
   });
   const bytes=new TextEncoder().encode(rows.join('\x1e'));
   let forward=0xffffffff,reverse=0xffffffff;

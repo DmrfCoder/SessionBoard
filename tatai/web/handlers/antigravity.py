@@ -38,7 +38,8 @@ from tatai.core.permissions import _scheduled_launch
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.runner_identity import validate_hook_runner_claims
 from tatai.core.prompts import (
-    append_referenced_sessions_prompt, editable_prompt, image_prompt, with_reply_language, with_reply_style, with_visual_guidance,
+    append_referenced_sessions_prompt, editable_prompt, image_prompt, normalize_output_carrier,
+    should_append_board_guidance, with_reply_language, with_reply_style, with_visual_guidance,
 )
 from tatai.core.session_refs import SessionRefError, build_referenced_sessions_context, resolve_launch_references
 from tatai.core.uploads import adopt_draft_images, antigravity_can_read_upload, draft_images
@@ -577,10 +578,13 @@ class AntigravityHandlers:
         team_root_sid = _teams.root_for_worker_session(session_id) or (
             session_id if _teams.is_team_session(session_id) else None
         )
+        output_carrier = normalize_output_carrier(payload.get('output_carrier'))
         raw_prompt = with_reply_language(clean_reply)
-        if not (team_root_sid or task.get('is_team_worker')):
-            raw_prompt = with_visual_guidance(raw_prompt, host='antigravity', model=task.get('model'))
-            raw_prompt = with_reply_style(raw_prompt)
+        if not (team_root_sid or task.get('is_team_worker')) and should_append_board_guidance(output_carrier):
+            raw_prompt = with_visual_guidance(
+                raw_prompt, host='antigravity', model=task.get('model'), output_carrier=output_carrier,
+            )
+            raw_prompt = with_reply_style(raw_prompt, output_carrier=output_carrier)
         envelope = antigravity_queue.delivery_text(raw_prompt, request_id)
         pre_baseline_count = 0
         if team_root_sid:
@@ -999,13 +1003,14 @@ class AntigravityHandlers:
             if needs_project and not project_id:
                 raise WorktreeRequestError('Antigravity 桌面端未找到主仓的已注册项目', 409)
             try:
+                output_carrier = normalize_output_carrier(payload.get('output_carrier'))
                 paths = adopt_draft_images(images, launch_id)
                 prefix = f'请在工作目录 {root} 下处理以下任务：\n\n' if root and root != chat_folder() else ''
                 context_block, _ = build_referenced_sessions_context(self.server, resolved_refs)
                 question = append_referenced_sessions_prompt(image_prompt(prompt, paths, tool='read_file'), context_block)
-                if question:
-                    question = with_visual_guidance(question, host='antigravity', model=model)
-                    question = with_reply_style(question)
+                if question and should_append_board_guidance(output_carrier):
+                    question = with_visual_guidance(question, host='antigravity', model=model, output_carrier=output_carrier)
+                    question = with_reply_style(question, output_carrier=output_carrier)
                 raw_prompt = prefix + question
                 raw_prompt = antigravity_worktree_prompt(raw_prompt, record, board=self.server)
                 if readonly:
@@ -1137,13 +1142,14 @@ class AntigravityHandlers:
             return
 
         try:
+            output_carrier = normalize_output_carrier(payload.get('output_carrier'))
             paths = adopt_draft_images(images, launch_id)
             extra_dirs = [tatai.paths.UPLOADS_DIR / launch_id] if paths else []
             context_block, _ = build_referenced_sessions_context(self.server, resolved_refs)
             question = append_referenced_sessions_prompt(image_prompt(prompt, paths, tool='read_file'), context_block)
-            if question:
-                question = with_visual_guidance(question, host='antigravity', model=model)
-                question = with_reply_style(question)
+            if question and should_append_board_guidance(output_carrier):
+                question = with_visual_guidance(question, host='antigravity', model=model, output_carrier=output_carrier)
+                question = with_reply_style(question, output_carrier=output_carrier)
             full_prompt = worktree_deploy_prompt(question, record, board=self.server)
             if readonly:
                 full_prompt = main_readonly_prompt(full_prompt)

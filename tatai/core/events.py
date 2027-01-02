@@ -27,6 +27,8 @@ from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_waits
 from tatai.hosts.claude.state import backfill_claude_effort, claude_waits
 from tatai.storage import db, db_path, wal_keeper
 
+_TRANSCRIPT_CONTRACT_VERSION = 2
+
 
 def _raw_host_sources(board, task, *, discover_children=False, continuations=None):
     session_id = task.get('session_id')
@@ -89,8 +91,9 @@ def _stamp_digest(value):
 def _raw_host_stamp(board, task, *, continuations=None):
     root, segments = _raw_host_sources(board, task, discover_children=True, continuations=continuations)
     if root is not None or segments:
-        return _stamp_digest((root, segments))
-    return 't%s' % task.get('last_activity_at', task.get('updated_at', 0))
+        return _stamp_digest((_TRANSCRIPT_CONTRACT_VERSION, root, segments))
+    return 't' + _stamp_digest((_TRANSCRIPT_CONTRACT_VERSION,
+                              task.get('last_activity_at', task.get('updated_at', 0))))
 
 
 def raw_transcript_cache_stamp(board, task):
@@ -103,7 +106,8 @@ def raw_transcript_cache_stamp(board, task):
     task_fields = tuple(task.get(field) for field in (
         'provider', 'status', 'native_session_id', 'cwd', 'created_by_board', 'desktop_local_id', 'endpoint',
     ))
-    return _stamp_digest((root, segments, task_fields, transcript_metrics_version(task)))
+    return _stamp_digest((_TRANSCRIPT_CONTRACT_VERSION, root, segments, task_fields,
+                          transcript_metrics_version(task)))
 
 
 def _outbox_stamp(session_id, outbox_stamps, include_outbox):
@@ -155,7 +159,7 @@ def _session_content_stamp(board, task, *, include_outbox, continuations, outbox
             if isinstance(wtask, dict):
                 wpart += ':' + host_stamp(wtask)
         outbox_part = _outbox_stamp(session_id, outbox_stamps, include_outbox)
-        format_stamp = _stamp_digest(format_fields)
+        format_stamp = _stamp_digest((_TRANSCRIPT_CONTRACT_VERSION, format_fields))
         return f"{ledger}:{format_stamp}:{task.get('status', '')}{wpart}" + (f':o{outbox_part}' if outbox_part else '')
     if target and target != session_id:
         with lock:
@@ -165,7 +169,7 @@ def _session_content_stamp(board, task, *, include_outbox, continuations, outbox
         native_task = task
     marker = host_stamp(native_task) if native_task else ''
     if has_history:
-        marker = f'{ledger}:{marker}'
+        marker = f'v{_TRANSCRIPT_CONTRACT_VERSION}:{ledger}:{marker}'
         if target and target != session_id:
             with lock:
                 raw_root = sessions.get(session_id)
@@ -206,7 +210,7 @@ def content_stamp(board, task, *, include_outbox=True, continuations=None, outbo
         lease = info.get('repo_lease') or {}
         holder = lease['holder_id'] if lease and lease['expires_at'] > time.time() else None
         state = {key: value for key, value in info.items() if key not in ('repo_lease', 'batches', 'events')}
-        return 'i' + _stamp_digest((history, state, holder, child_stamps))
+        return 'i' + _stamp_digest((_TRANSCRIPT_CONTRACT_VERSION, history, state, holder, child_stamps))
 
     stamp = _session_content_stamp(
         board, task, include_outbox=include_outbox, continuations=continuations,
@@ -261,7 +265,7 @@ def content_stamp(board, task, *, include_outbox=True, continuations=None, outbo
                   meta.get('last_human_turn_at'), meta.get('deploy_terminal_notice'),
                   meta.get('deploy_handoff_warning'),
                   state, children, child_stamps)
-    return f'{stamp}:d{_stamp_digest(deployment)}'
+    return f'{stamp}:d{_stamp_digest((_TRANSCRIPT_CONTRACT_VERSION, deployment))}'
 
 
 def _worktree_snapshot(board, store):

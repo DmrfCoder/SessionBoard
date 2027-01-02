@@ -42,6 +42,7 @@ CONTROLLED_FOLLOWUP_KEYS = frozenset({
     'mode',
     'confirm_before',
     'input_origin',
+    'output_carrier',
 })
 ALLOWED_MESSAGE_QUERY_KEYS = frozenset({
     'ws', 'max_delta', 'tail_fallback', 'before', 'limit',

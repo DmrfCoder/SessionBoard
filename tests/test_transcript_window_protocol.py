@@ -1,9 +1,11 @@
 """Bounded latest-message windows, replay and backwards paging regressions."""
+import ast
 import sys
 from pathlib import Path
 import threading
 from types import SimpleNamespace
 import unittest
+import zlib
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
@@ -24,6 +26,60 @@ def team(kind, **meta):
 
 
 class WindowProtocolTests(unittest.TestCase):
+    def test_prefix_v2_preserves_legacy_vector_without_inline_images(self):
+        message = {
+            'role': 'assistant', 'reply_source': 'cli', 'phase': 'final_answer',
+            'kind': 'worktree_deploy_event', 'request_id': 'req-1', 'images': [{}],
+            'tool_steps': [{}, {}], 'asks_question': True, 'worktree_conflict_child': True,
+            'worktree_conflict_state': 'running', 'worktree_conflict_manual': True,
+            'worktree_conflict_attempt': 0, 'worktree_deploy_child': True,
+            'event_state': 'queued', 'event_kind': 'deploy', 'dismissed': True,
+            'post_deploy_commit': {'status': 'saved', 'commit': 'abc'},
+            'trigger': {'kind': 'workflow'},
+            'team_meta': {'kind': 'role_reply', 'role_id': 'lead', 'is_intermediate': False,
+                          'status': 'done', 'resolved': True, 'gate_verdict': 'pass',
+                          'checkpoint_kind': 'stage_confirm', 'alert_id': 'alert-1',
+                          'resolution': 'fixed'},
+            'text': '发🚀',
+        }
+        expected = 'v2:2:3:739c8cc1:57f5a307'
+        self.assertEqual(transcripts.transcript_prefix_sig_v2([message, None]), expected)
+        for value in ([], None, {}, 'invalid', [None, 'invalid']):
+            with self.subTest(inline_images=value):
+                self.assertEqual(transcripts.transcript_prefix_sig_v2(
+                    [dict(message, inline_images=value), None]), expected)
+
+    def test_prefix_v2_fingerprints_inline_sources_and_urls(self):
+        message = {'role': 'assistant', 'text': '截图🚀'}
+        ref = {'source': './截图.png', 'url': '/api/sessions/visible/images/0'}
+        mapped = dict(message, inline_images=[ref])
+        original = transcripts.transcript_prefix_sig_v2([message])
+        signature = transcripts.transcript_prefix_sig_v2([mapped])
+        self.assertNotEqual(signature, original)
+        self.assertEqual(signature.split(':')[:3], original.split(':')[:3])
+        for key, value in (('source', './other.png'), ('url', '/api/sessions/visible/images/1')):
+            with self.subTest(field=key):
+                changed = dict(message, inline_images=[dict(ref, **{key: value})])
+                self.assertNotEqual(transcripts.transcript_prefix_sig_v2([changed]), signature)
+        self.assertEqual(transcripts.transcript_prefix_sig_v2(
+            [dict(message, inline_images=[None, ref, 'invalid'])]), signature)
+        self.assertEqual(transcripts.transcript_prefix_sig_v2(
+            [dict(message, inline_images=[dict(ref, unused='ignored')])]), signature)
+        self.assertNotEqual(transcripts.transcript_prefix_sig_v2(
+            [dict(message, inline_images=[ref, ref])]), signature)
+
+    def test_prefix_v2_inline_mapping_works_in_ast_only_sandbox(self):
+        source = Path(transcripts.__file__)
+        tree = ast.parse(source.read_text(encoding='utf-8'))
+        tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {'_signature_bool', 'transcript_prefix_sig_v2'}]
+        scope = {'zlib': zlib}
+        exec(compile(tree, str(source), 'exec'), scope)
+        messages = [{'role': 'assistant', 'text': '截图🚀', 'inline_images': [
+            {'source': './截图.png', 'url': '/api/sessions/visible/images/0'}, None]}]
+        self.assertEqual(scope['transcript_prefix_sig_v2'](messages),
+                         transcripts.transcript_prefix_sig_v2(messages))
+
     def test_folded_process_classification_respects_visible_boundaries(self):
         folded = [team(kind) for kind in ('handoff', 'plan', 'system', 'probe_wait_rejected', 'role_live')]
         folded += [team('gate', gate_verdict='PASS'), team('gate', gate_verdict='REJECT'),

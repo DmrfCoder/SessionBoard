@@ -45,9 +45,7 @@ function changePrefix(field, value) {
   return changed
 }
 
-test('the JavaScript v2 signature matches Python and rejects every changed historical field', () => {
-  const variants = changes.map(([field, value]) => changePrefix(field, value));
-  const inputs = [[], prefix, [{text: '自动触发🧪', kind: 'system_trigger', trigger: {kind: 'async_watch'}}], ...variants];
+function pythonSignatures(inputs) {
   // Load the real signer without importing the host and SQLite adapters.
   const python = spawnSync(process.env.PYTHON || 'python3', ['-B', '-c', [
     'import ast, json, sys, zlib',
@@ -61,8 +59,14 @@ test('the JavaScript v2 signature matches Python and rejects every changed histo
     'print(json.dumps([scope["transcript_prefix_sig_v2"](items) for items in json.load(sys.stdin)]))',
   ].join('\n')], {cwd: path.resolve(__dirname, '..'), encoding: 'utf8', input: JSON.stringify(inputs)});
   assert.equal(python.status, 0, python.error || python.stderr);
+  return JSON.parse(python.stdout);
+}
+
+test('the JavaScript v2 signature matches Python and rejects every changed historical field', () => {
+  const variants = changes.map(([field, value]) => changePrefix(field, value));
+  const inputs = [[], prefix, [{text: '自动触发🧪', kind: 'system_trigger', trigger: {kind: 'async_watch'}}], ...variants];
   const signatures = inputs.map(scope.prefixSigV2);
-  assert.deepEqual(signatures, JSON.parse(python.stdout));
+  assert.deepEqual(signatures, pythonSignatures(inputs));
   assert.equal(signatures[0], 'v2:0:0:00000000:00000000');
   assert.equal(signatures[1], 'v2:2:3:739c8cc1:57f5a307');
 
@@ -122,4 +126,35 @@ test('disk writes keep only 80 messages with an adjusted window while memory rem
   cache.save('small',messages.slice(0,2),1);
   assert.equal(writes.at(-1)[1].windowStart,0);
   assert.equal(writes.at(-1)[1].total,2);
+});
+
+
+test('inline image mapping variants match Python and keep unmapped golden signatures', () => {
+  const single=changePrefix('inline_images',[{source:'shots/图(1).png',url:'/api/sessions/test/images/2/0'}]);
+  const multi=structuredClone(single);
+  multi[0].inline_images.push({source:'clock:12&13.png',url:'/api/sessions/test/images/2/1'});
+  const sourceChanged=structuredClone(multi),urlChanged=structuredClone(multi);
+  sourceChanged[0].inline_images[0].source='other.png';
+  urlChanged[0].inline_images[0].url='/api/sessions/test/images/3/0';
+  const mixed=structuredClone(multi);mixed[0].inline_images.splice(1,0,null,[],false,42,'ignored');
+  const inputs=[prefix,changePrefix('inline_images',[]),changePrefix('inline_images',[null,[],false,42,'ignored']),
+    single,multi,sourceChanged,urlChanged,mixed,changePrefix('inline_images',[{}])];
+  const signatures=inputs.map(scope.prefixSigV2);
+  assert.deepEqual(signatures,pythonSignatures(inputs));
+  for(const index of [0,1,2])assert.equal(signatures[index],'v2:2:3:739c8cc1:57f5a307');
+  assert.notEqual(signatures[3],signatures[0]);
+  for(const index of [3,5,6])assert.notEqual(signatures[index],signatures[4]);
+  assert.equal(signatures[7],signatures[4]);
+  assert.notEqual(signatures[8],signatures[0]);
+});
+
+test('old disk windows without mappings reject server image signatures and accept full healing', () => {
+  const cached=[{role:'assistant',text:'![图](shots/shot.png)'}];
+  const mapped=[{...cached[0],inline_images:[{source:'shots/shot.png',url:'/api/sessions/test/images/0/0'}]}];
+  const latest=[{text:'latest'}];
+  const delta={start:101,window_start:100,messages:latest,window_sig:scope.prefixSigV2(mapped)};
+  assert.equal(scope.mergeMessages(cached,delta,100),null);
+  assert.deepEqual(scope.mergeMessages(mapped,delta,100),[...mapped,...latest]);
+  assert.equal(scope.mergeMessages(cached,{start:1,messages:latest,prefix_sig_v2:scope.prefixSigV2(mapped)}),null);
+  assert.deepEqual(scope.mergeMessages(cached,{window_reset:true,start:100,messages:mapped},100),mapped);
 });

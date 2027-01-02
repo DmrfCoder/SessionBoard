@@ -804,6 +804,13 @@ class ScheduleEngine:
                 and not restore_cleaned_worktree_cwd(self.board, sid, record=record)):
             raise _TurnFailed('目标会话的托管 Worktree 已回收，恢复工作目录失败')
 
+    def _worktree_delivery_busy(self, sid, *, candidate_watch_job=None):
+        from tatai.web.handlers import worktree as worktree_handlers
+        fn = getattr(worktree_handlers, 'worktree_delivery_busy', None)
+        if callable(fn):
+            return fn(self.board, sid, candidate_watch_job=candidate_watch_job)
+        return None
+
     def _followup(self, entry, config, prompt, deadline, system_trigger, clean_display):
         board = self.board
         root = config['session_id']
@@ -827,20 +834,26 @@ class ScheduleEngine:
                 busy = session_busy(board, sid)
             if entry.run.get('target_session_id') != sid:
                 self._metadata(entry, target_session_id=sid)
-            if not busy:
+            candidate_watch_job = entry.job if entry.job['job_kind'] == 'async_watch' else None
+            delivery_busy = bool(self._worktree_delivery_busy(sid, candidate_watch_job=candidate_watch_job))
+            if not busy and not delivery_busy:
                 with worktree_gc_admission(board, sid):
-                    if entry.job['job_kind'] == 'async_watch' and not self._watch_wakeup_still_live(entry):
-                        return {'status': 'skipped', 'summary': '异步守望已暂停或注销，已作废排队唤醒',
-                                'notify_status': 'suppressed_canceled', 'target_session_id': sid}
-                    self._restore_worktree(sid, task)
-                    self._check_deadline(entry, deadline)
-                    if team:
-                        if self._start_team(entry, sid, prompt, request_id, system_trigger, clean_display):
+                    delivery_busy = bool(self._worktree_delivery_busy(sid, candidate_watch_job=candidate_watch_job))
+                    if not delivery_busy:
+                        if entry.job['job_kind'] == 'async_watch' and not self._watch_wakeup_still_live(entry):
+                            return {'status': 'skipped', 'summary': '异步守望已暂停或注销，已作废排队唤醒',
+                                    'notify_status': 'suppressed_canceled', 'target_session_id': sid}
+                        self._restore_worktree(sid, task)
+                        self._check_deadline(entry, deadline)
+                        if team:
+                            if self._start_team(entry, sid, prompt, request_id, system_trigger, clean_display):
+                                return None
+                        elif self._start_host(entry, sid, provider, config, prompt, request_id, system_trigger, clean_display):
                             return None
-                    elif self._start_host(entry, sid, provider, config, prompt, request_id, system_trigger, clean_display):
-                        return None
             if entry.job['overlap_policy'] != 'queue' and entry.job['job_kind'] != 'async_watch':
-                return {'status': 'skipped', 'summary': '目标会话正忙，按重叠策略跳过', 'target_session_id': sid}
+                return {'status': 'skipped', 'summary': ('目标会话正在执行或等待 Worktree 合回部署，按重叠策略跳过'
+                                                         if delivery_busy else '目标会话正忙，按重叠策略跳过'),
+                        'target_session_id': sid}
             self._pause(entry)
 
     def _watch_wakeup_still_live(self, entry):
@@ -1890,7 +1903,18 @@ class ScheduleEngine:
                         next_attempt_at=self.clock() + 15, increment_attempt=False, now=self.clock())
                     self._bump()
                     return
+                delivery_busy = self._worktree_delivery_busy(sid, candidate_watch_job=entry.job)
+                if delivery_busy:
+                    schedule_store.defer_watch_callback(event['event_id'], wait_reason='worktree_delivery_busy',
+                        next_attempt_at=self.clock() + 15, increment_attempt=False, now=self.clock())
+                    self._bump()
+                    return
                 with worktree_gc_admission(self.board, sid):
+                    if self._worktree_delivery_busy(sid, candidate_watch_job=entry.job):
+                        schedule_store.defer_watch_callback(event['event_id'], wait_reason='worktree_delivery_busy',
+                            next_attempt_at=self.clock() + 15, increment_attempt=False, now=self.clock())
+                        self._bump()
+                        return
                     latest = schedule_store.get_callback_event(event['event_id'])
                     if not latest or latest['status'] != 'delivering':
                         return

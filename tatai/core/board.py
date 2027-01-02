@@ -2057,13 +2057,16 @@ class Board(ThreadingHTTPServer):
         if ignored_removed:
             return
         if event in {'task_complete', 'turn_aborted'}:
-            self.notify_scheduler_session_idle(session_id)
             if not is_deploy_report:
                 wake_worktree_waiters(self)
             if not (waiting_for_deploy or waiting_for_watch or repeated_completion) and not team_orchestrator.is_team_run_active(session_id):
                 _notify_feishu(self)
         if completed_root:
             threading.Thread(target=dispatch_ready_cli_followups, args=(self,), daemon=True).start()
+        if event in {'task_complete', 'turn_aborted'} and not waiting_for_deploy:
+            delivery_busy_fn = getattr(worktree, 'worktree_delivery_busy', None)
+            if not (callable(delivery_busy_fn) and delivery_busy_fn(self, session_id)):
+                self.notify_scheduler_session_idle(session_id)
 
     def update_followup(self, session_id, **values):
         from tatai.core import team_orchestrator
@@ -2253,10 +2256,6 @@ class Board(ThreadingHTTPServer):
                 )
             except (sqlite3.Error, OSError):
                 pass
-        if status in {'completed', 'failed', 'canceled'}:
-            self.notify_scheduler_session_idle(session_id)
-        if dispatch_queued_next:
-            threading.Thread(target=dispatch_ready_cli_followups, args=(self,), daemon=True).start()
         if stats_path:
             stats_mod = claude_sessions if stats_provider == 'claude' else antigravity_sessions
             stats = dict(stats_mod.turn_stats(stats_path))
@@ -2312,6 +2311,12 @@ class Board(ThreadingHTTPServer):
                 wake_worktree_waiters(self)
             if not (waiting_for_deploy or waiting_for_watch or repeated_completion) and not team_orchestrator.is_team_run_active(session_id):
                 _notify_feishu(self)
+        if dispatch_queued_next:
+            threading.Thread(target=dispatch_ready_cli_followups, args=(self,), daemon=True).start()
+        if status in {'completed', 'failed', 'canceled'} and not waiting_for_deploy:
+            delivery_busy_fn = getattr(worktree, 'worktree_delivery_busy', None)
+            if not (callable(delivery_busy_fn) and delivery_busy_fn(self, session_id)):
+                self.notify_scheduler_session_idle(session_id)
 
     def available_models(self):
         with self.lock:

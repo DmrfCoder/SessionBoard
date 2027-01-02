@@ -39,6 +39,7 @@ from tatai.hosts.codex.transcript import _read_codex_transcript
 from tatai.storage import db, wal_keeper
 
 WORKTREE_CONFLICT_PROMPT = '【Tower 内部任务】解冲突并复测'
+_TAIL_CONTRACT_VERSION = 2
 _POST_DEPLOY_REPORT_TRIGGER = re.compile(rf'(?m)^<{POST_DEPLOY_REPORT_TAG}(?=[\s>])')
 
 
@@ -276,7 +277,7 @@ def transcript_prefix_sig_v2(messages):
         commit, trigger, team = m.get('post_deploy_commit'), m.get('trigger'), m.get('team_meta')
         team = team if isinstance(team, dict) else {}
         attempt = m.get('worktree_conflict_attempt')
-        rows.append('\x1f'.join((
+        row = '\x1f'.join((
             str(m.get('role') or ''),
             str(m.get('reply_source') or ''),
             str(m.get('phase') or ''),
@@ -305,7 +306,15 @@ def transcript_prefix_sig_v2(messages):
             str(team.get('alert_id') or ''),
             str(team.get('alert_state') or team.get('resolution') or ''),
             text,
-        )))
+        ))
+        if isinstance(m.get('inline_images'), list) and m['inline_images']:
+            inline_part = ','.join(
+                f"{str(ref.get('source') or '')}\x1d{str(ref.get('url') or '')}"
+                for ref in m['inline_images'] if isinstance(ref, dict)
+            )
+            if inline_part:
+                row += '\x1f' + 'ii:' + inline_part
+        rows.append(row)
     payload = '\x1e'.join(rows).encode('utf-8')
     forward = zlib.crc32(payload) & 0xFFFFFFFF
     reverse = zlib.crc32(payload[::-1]) & 0xFFFFFFFF
@@ -658,7 +667,28 @@ def _timeline_messages(rows, session_id, image_sources):
                     image_sources[index, image_index] = (source, int(match[2]), int(match[3]))
                 image = dict(image, url=f'/api/sessions/{session_id}/images/{index}/{image_index}')
             images.append(image)
-        messages.append(dict(message, images=images) if images else message)
+        inline_images = []
+        inline_offset = len(images)
+        for inline_index, ref in enumerate(message.get('inline_images') or []):
+            if not isinstance(ref, dict):
+                inline_images.append(ref)
+                continue
+            slot_index = inline_offset + inline_index
+            match = re.fullmatch(r'/api/sessions/([0-9a-f-]{36})/images/(\d+)/(\d+)', ref.get('url', ''))
+            if match and match[1] == source:
+                if image_sources is not None:
+                    image_sources[index, slot_index] = (source, int(match[2]), int(match[3]))
+                ref = dict(ref, url=f'/api/sessions/{session_id}/images/{index}/{slot_index}')
+            inline_images.append(ref)
+        if images or inline_images:
+            updated = dict(message)
+            if images:
+                updated['images'] = images
+            if inline_images:
+                updated['inline_images'] = inline_images
+            messages.append(updated)
+        else:
+            messages.append(message)
     return messages
 
 
@@ -1115,7 +1145,8 @@ def _tail_context_stamp(board, context):
     data_dir = vars(board).get('data_dir')
     triggers = {sid: turn_triggers.load_session_triggers(sid, data_dir=data_dir)
                 for sid in sorted(context[1]) if sid}
-    signature = repr(context[0][:-1]) + json.dumps(triggers, sort_keys=True, ensure_ascii=False)
+    signature = (f'v{_TAIL_CONTRACT_VERSION}:' + repr(context[0][:-1])
+                 + json.dumps(triggers, sort_keys=True, ensure_ascii=False))
     return hashlib.sha256(signature.encode()).hexdigest()
 
 
@@ -1306,6 +1337,8 @@ def read_transcript_image(board, session_id, message_index, image_index, *, incl
         entry = native_images.get((message_index, image_index))
         if entry is None:
             return None
+        if isinstance(entry, dict) and entry.get('kind') == 'file':
+            return read_saved_image(entry)
         session_id, message_index, image_index = entry
     with _session_transcript_lock(board, session_id):
         read_raw_host_transcript(board, session_id)

@@ -25,7 +25,7 @@ from tatai.core.followup_state import enqueue_cli_followup
 from tatai.hosts.antigravity import app as agy_app, state as agy_state
 from tatai.hosts.codex import turns
 from tatai.web import handler, routes
-from tatai.web.handlers import followups
+from tatai.web.handlers import codex as codex_handler, followups
 
 
 class MidTurnHttpApiTests(unittest.TestCase):
@@ -549,6 +549,126 @@ class MidTurnHttpApiTests(unittest.TestCase):
                     start.assert_called_once()
                 self.assert_queue(sid, f'keep_{status}')
                 self.assertEqual(self.board.followups[sid]['client_request_id'], req_id)
+
+    def test_api_created_codex_thread_first_turn_send_now_triggers_mid_turn(self):
+        workspace = paths.DATA_DIR / 'codex_workspace'
+        workspace.mkdir()
+        project_id = str(uuid.uuid4())
+        created_sid = str(uuid.uuid4())
+        created_bridges = []
+
+        def fake_start(bridge):
+            bridge.task_id = created_sid
+            bridge.process = Mock()
+            bridge.process.poll.return_value = None
+            bridge.active_turn_id = 'turn_first'
+            created_bridges.append(bridge)
+
+        with (
+            patch.object(codex_handler, 'query_app_server',
+                         return_value=[{'name': 'codex_workspace', 'roots': [{'path': str(workspace)}]}]),
+            patch.object(codex_handler.AppServerBridge, 'start', autospec=True, side_effect=fake_start),
+            patch.object(codex_handler, 'wait_for_bridge_thread_ready', return_value=True),
+        ):
+            status, body = self.call('/api/threads', {
+                'host': 'codex', 'projectId': project_id, 'prompt': '首轮任务',
+            })
+        self.assertEqual(status, 201, body)
+        self.assertEqual(body['threadId'], created_sid)
+        self.assertEqual(len(created_bridges), 1)
+        bridge = created_bridges[0]
+        raw_session = self.board.sessions[created_sid]
+        self.assertEqual(raw_session.get('provider'), 'codex')
+        self.assertEqual(raw_session.get('endpoint'), 'codex_cli')
+
+        self.board.update_followup(created_sid, status='running')
+        status, queued = self.call(f'/api/sessions/{created_sid}/followup', {
+            'prompt': '首轮运行中直接追问', 'client_request_id': 'first_turn_direct',
+        })
+        self.assertEqual(status, 202, queued)
+        self.assertTrue(queued['queued'])
+
+        def ack(message):
+            self.assertEqual(message['method'], 'turn/steer')
+            self.assertEqual(message['params']['threadId'], created_sid)
+            self.assertEqual(message['params']['expectedTurnId'], 'turn_first')
+            bridge.handle_message({'id': message['id'], 'result': {'turnId': 'turn_first'}})
+
+        with patch.object(bridge, 'send', side_effect=ack) as send:
+            self.assert_sent(self.send_now(created_sid, 'first_turn_direct'), 'first_turn_direct', mid_turn=True)
+            send.assert_called_once()
+        self.assert_queue(created_sid)
+        self.assertEqual(followup_outbox.request_status(created_sid, 'first_turn_direct')['status'], 'delivered')
+
+    def test_legacy_codex_cli_session_missing_provider_supports_send_now_and_keeps_blocks(self):
+        for label, extra in (('absent', {}), ('none', {'provider': None}), ('empty', {'provider': ''})):
+            with self.subTest(missing_provider=label):
+                sid = str(uuid.uuid4())
+                self.board.sessions[sid] = {
+                    'session_id': sid, 'observed_by_board': True, 'created_by_board': True,
+                    'status': 'running', 'title': 'legacy codex', 'origin': 'board',
+                    'endpoint': 'codex_cli', 'updated_at': 10, 'turn_started_at': 10, **extra,
+                }
+                bridge = self.codex_bridge(sid)
+                req_id = f'legacy_direct_{label}'
+                self.queue_followup(sid, req_id, provider='codex')
+
+                def ack(message, target_bridge=bridge):
+                    self.assertEqual(message['method'], 'turn/steer')
+                    target_bridge.handle_message({'id': message['id'], 'result': {'turnId': 'turn_live'}})
+
+                with patch.object(bridge, 'send', side_effect=ack) as send:
+                    self.assert_sent(self.send_now(sid, req_id), req_id, mid_turn=True)
+                    send.assert_called_once()
+
+        # Legacy codex_cli row missing provider must still preserve approval/question rejections.
+        blocked_sid = str(uuid.uuid4())
+        self.board.sessions[blocked_sid] = {
+            'session_id': blocked_sid, 'observed_by_board': True, 'created_by_board': True,
+            'status': 'running', 'title': 'legacy blocked', 'origin': 'board',
+            'endpoint': 'codex_cli', 'updated_at': 10, 'turn_started_at': 10,
+        }
+        blocked_bridge = self.codex_bridge(blocked_sid)
+        self.queue_followup(blocked_sid, 'legacy_block_req', provider='codex')
+        with patch.object(blocked_bridge, 'steer') as steer:
+            for desc, target, patch_fields, hint in (
+                ('waiting_on_approval', self.board.followups[blocked_sid], {'waiting_on_approval': True}, '等待批准'),
+                ('confirmation_pending', self.board.followups[blocked_sid], {'confirmation_pending': True}, '批准或确认'),
+                ('needs_approval', self.board.sessions[blocked_sid], {'needs_approval': True}, '等待批准'),
+                ('needs_input', self.board.sessions[blocked_sid], {'needs_input': True}, '等待回答'),
+                ('desktop_awaiting_question', self.board.sessions[blocked_sid], {'desktop_awaiting_question': True}, '等待回答'),
+            ):
+                with self.subTest(block=desc), patch.dict(target, patch_fields):
+                    status, body = self.send_now(blocked_sid, 'legacy_block_req')
+                    self.assertEqual(status, 409, body)
+                    self.assertIn(hint, body['error'])
+            with self.subTest(block='bridge_blocking_question'), \
+                    patch.object(blocked_bridge, '_pending_question', {'id': 'q1', 'kind': 'blocking'}):
+                status, body = self.send_now(blocked_sid, 'legacy_block_req')
+                self.assertEqual(status, 409, body)
+                self.assertIn('等待回答', body['error'])
+            steer.assert_not_called()
+        self.assert_queue(blocked_sid, 'legacy_block_req')
+
+        # Missing provider without endpoint='codex_cli' must NOT fall back to codex.
+        for endpoint in (None, 'codex_app'):
+            with self.subTest(non_cli_endpoint=endpoint):
+                other_sid = str(uuid.uuid4())
+                row = {
+                    'session_id': other_sid, 'observed_by_board': True,
+                    'status': 'running', 'title': 'missing provider', 'updated_at': 10,
+                }
+                if endpoint is not None:
+                    row['endpoint'] = endpoint
+                self.board.sessions[other_sid] = row
+                other_bridge = self.codex_bridge(other_sid)
+                self.queue_followup(other_sid, 'non_cli_req', provider='codex')
+                with patch.object(other_bridge, 'steer') as steer:
+                    status, body = self.send_now(other_sid, 'non_cli_req')
+                    self.assertEqual(status, 409, body)
+                    self.assertIn('不支持运行中直接追问', body['error'])
+                    steer.assert_not_called()
+                self.assert_queue(other_sid, 'non_cli_req')
 
 
 if __name__ == '__main__':

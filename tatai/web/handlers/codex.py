@@ -31,7 +31,15 @@ from tatai.core import hook_protocol
 from tatai.core.permissions import _scheduled_launch
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.runner_identity import validate_hook_runner_claims
-from tatai.core.prompts import with_reply_style, with_visual_guidance, append_referenced_sessions_prompt, clean_automatic_title, image_prompt
+from tatai.core.prompts import (
+    append_referenced_sessions_prompt,
+    clean_automatic_title,
+    image_prompt,
+    normalize_output_carrier,
+    should_append_board_guidance,
+    with_reply_style,
+    with_visual_guidance,
+)
 from tatai.core.session_refs import SessionRefError, build_referenced_sessions_context, resolve_launch_references
 from tatai.core.uploads import adopt_draft_images, draft_images
 from tatai.core.workspace import chat_folder
@@ -257,11 +265,12 @@ class CodexHandlers:
             if launch:
                 launch.bind(session_id, prompt=prompt)
             now = time.time()
+            output_carrier = normalize_output_carrier(payload.get('output_carrier'))
             paths = adopt_draft_images(images, session_id)
             question = append_referenced_sessions_prompt(image_prompt(prompt, paths), context_block)
-            if question:
-                question = with_visual_guidance(question, host='codex', model=model)
-                question = with_reply_style(question)
+            if question and should_append_board_guidance(output_carrier):
+                question = with_visual_guidance(question, host='codex', model=model, output_carrier=output_carrier)
+                question = with_reply_style(question, output_carrier=output_carrier)
             if question and launch:
                 question = worktree_deploy_prompt(question, launch.record, board=self.server)
             if readonly and question:
@@ -277,6 +286,7 @@ class CodexHandlers:
                                       dedupe_key=f'thread:{session_id}')
             session_row = {
                 'session_id': session_id,
+                'provider': 'codex',
                 'title': prompt[:120] or ('查看图片' if paths else '未命名任务'),
                 'created_at': now,
                 'updated_at': now,
@@ -495,7 +505,7 @@ class CodexHandlers:
                 if current is None:
                     prompt_title = clean_automatic_title(payload.get('prompt'))
                     title = prompt_title.splitlines()[0][:120] if prompt_title else 'Untitled task'
-                    current = {'session_id': sid, 'title': title, 'created_at': now}
+                    current = {'session_id': sid, 'provider': 'codex', 'title': title, 'created_at': now}
                     self.server.sessions[sid] = current
                 if payload.get('provider') != 'trae':
                     cwd_val = payload.get('cwd')
@@ -561,7 +571,7 @@ class CodexHandlers:
                 if event == 'UserPromptSubmit':
                     title = clean_automatic_title(payload.get('title')) or 'Untitled task'
                     if current is None:
-                        current = {'session_id': session_id, 'title': title[:120], 'created_at': now}
+                        current = {'session_id': session_id, 'provider': 'codex', 'title': title[:120], 'created_at': now}
                         self.server.sessions[session_id] = current
                     current.update(observed_by_board=True, status_pending=False, status='running', turn_id=turn_id, updated_at=now, last_activity_at=now, last_event=event, prompt_at=now)
                     _clear_settled_followup(self.server, session_id)

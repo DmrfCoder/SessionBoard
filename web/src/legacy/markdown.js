@@ -177,9 +177,13 @@ function renderMarkdown(element,source,inlineImages=[],options={}){
           }
         }
       }
-    }else if(inPreview&&node.tagName==='IMG'){
+    }else if(node.tagName==='IMG'){
       const rawSrc=node.getAttribute('src')||'';
-      if(rawSrc&&!/^(?:https?:|data:|blob:)/i.test(rawSrc))node.setAttribute('data-local-src',rawSrc);
+      if(inPreview){
+        if(rawSrc&&!/^(?:https?:|data:|blob:)/i.test(rawSrc))node.setAttribute('data-local-src',rawSrc);
+      }else if(rawSrc&&!/^(?:https?:|data:|blob:|javascript:|vbscript:)/i.test(rawSrc)){
+        node.setAttribute('data-local-src',rawSrc);
+      }
     }
   });
   // Images get their address from the transport below; parking src here keeps the browser from requesting
@@ -395,8 +399,11 @@ function renderMarkdown(element,source,inlineImages=[],options={}){
       })
     }else{
       image.decoding='async';
+      const localSrc=image.getAttribute('data-local-src')||'';
+      image.removeAttribute('data-local-src');
+      const lookupSrc=parkedSrc||localSrc;
       const decode=value=>{try{return decodeURIComponent(value)}catch{return value}};
-      const mapped=inlineImages.find(ref=>decode(ref.source)===decode(parkedSrc));
+      const mapped=lookupSrc?inlineImages.find(ref=>ref&&typeof ref.source==='string'&&(ref.source===lookupSrc||decode(ref.source)===decode(lookupSrc))):null;
       const target=mapped?.url||parkedSrc;
       if(target){
         if(typeof attachManagedImage==='function')attachManagedImage(image,null,target,{useAttr:true,ensureContainer:()=>wrapMdImgSlot(image)});

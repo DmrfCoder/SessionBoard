@@ -44,6 +44,7 @@ from app_server_bridge import AppServerBridge, BridgeError, query_app_server, re
 import claude_launch
 import cli_turn_runner
 import followup_outbox
+from inline_images import capture_images, has_inline_image_syntax
 import project_groups
 import session_hosts
 
@@ -79,8 +80,8 @@ from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.uploads import readable_upload_paths, attachment_descriptor, is_video_id
 from tatai.core.prompts import (
-    editable_prompt, extract_referenced_sessions, image_prompt, public_referenced_sessions,
-    strip_prompt_prefixes, with_reply_language,
+    editable_prompt, extract_referenced_sessions, image_prompt, normalize_output_carrier,
+    public_referenced_sessions, should_append_board_guidance, strip_prompt_prefixes, with_reply_language,
 )
 from tatai.core.transcript_cache import (
     FORMATTED_CACHE_MAX_BYTES, _session_transcript_lock, estimate_item_bytes,
@@ -349,6 +350,7 @@ class _TeamRunContext:
     subtasks: list = field(default_factory=list)
     delivered: dict = field(default_factory=dict)
     canceled_worker_sids: set = field(default_factory=set)
+    output_carrier: str | None = None
 
 
 _MID_TURN_UNSUPPORTED = '当前对话不支持运行中直接追问，请等待本轮结束或先手动停止当前任务'
@@ -544,7 +546,10 @@ def _record_mid_turn_followup(board, root_sid, spec, cfg, *, cwd):
         board, root_sid, spec.get('intent_text') or spec.get('clean_prompt') or spec.get('prompt'),
         request_id, cfg, turn_entry_seq=turn_entry_seq, cwd=cwd,
     )
-    followup_outbox.upsert(request_id, root_sid, 'team', text, image_ids=image_ids, quote=quote, state='delivered')
+    followup_outbox.upsert(
+        request_id, root_sid, 'team', text, image_ids=image_ids, quote=quote,
+        output_carrier=spec.get('output_carrier'), state='delivered',
+    )
     followup_outbox.reconcile(root_sid, [{'role': 'user', 'request_id': request_id}])
     board.record_followup_request(root_sid, request_id)
 
@@ -805,6 +810,9 @@ def _save_inflight_checkpoint(root_sid, checkpoint_data, *, state_lock=None, pre
     cp['updated_at'] = time.time()
     lock = state_lock or _parallel_state_lock
     with lock:
+        active_ctx = _active_run(root_sid)
+        if active_ctx is not None and active_ctx.output_carrier is not None:
+            cp.setdefault('output_carrier', active_ctx.output_carrier)
         if preserve_attaches:
             cur = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('inflight_checkpoint')
             if isinstance(cur, dict) and isinstance(cur.get('worker_attaches'), dict):
@@ -1552,12 +1560,14 @@ def reconcile_interrupted_team_sessions(board):
                 and last_meta.get('kind') == 'service_restart'
                 and last_meta.get('restart_attempt') == attempt_no
             ):
+                capture_cwd, capture_roots = _team_capture_context(board, root_sid, step_cwd=resume_role.get('_orch_cwd'))
                 teams.append_ledger_entry(
                     root_sid,
                     'checkpoint',
                     cp['reason'],
                     role_id=resume_role['id'] if resume_role else None,
                     meta=cp,
+                    capture_cwd=capture_cwd, capture_roots=capture_roots,
                 )
             teams.update_team_state(
                 root_sid,
@@ -8712,6 +8722,14 @@ def _execute_role_attempt(
         review_prompt_kw['latest_user_instruction'] = latest_user_instruction
     if state.get('post_stop_turn') and (is_coordinator or direct_user_target or step_index == 1):
         review_prompt_kw['manual_stop_notice'] = _MANUAL_STOP_NOTICE
+    active_ctx = _active_run(root_sid)
+    effective_output_carrier = (
+        normalize_output_carrier(human_dispatch.get('output_carrier'))
+        if isinstance(human_dispatch, dict) and 'output_carrier' in human_dispatch
+        else normalize_output_carrier(active_ctx.output_carrier if active_ctx is not None else None)
+    )
+    if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'output_carrier'):
+        review_prompt_kw['output_carrier'] = effective_output_carrier
     is_entry = bool(initial_user_step or (step_index == 1 and original and instruction_text in {original, mentioned_prompt}))
     dispatch_intent = _step_dispatch_intent(board, root_sid, role, instruction_text, root_req_id, is_entry=is_entry)
     if human_dispatch is not None:
@@ -9779,7 +9797,13 @@ def _commit_role_reply(board, root_sid, role, result, gate_meta=None, *, clear_a
         )
         teams.update_team_state(root_sid, execution_steward=None,
                                 active_locked_spec=dict(text=result['spec_text'], spec_seq=spec_turn_seq, role_id=role['id']))
-    seq = teams.append_ledger_entry(root_sid, 'role_reply', reply, role_id=role['id'], meta=meta)
+    capture_cwd, capture_roots = _team_capture_context(
+        board, root_sid, step_cwd=role.get('_orch_cwd'),
+    )
+    seq = teams.append_ledger_entry(
+        root_sid, 'role_reply', reply, role_id=role['id'], meta=meta,
+        capture_cwd=capture_cwd, capture_roots=capture_roots,
+    )
     if meta.get('is_coordinator') and (meta.get('post_deploy_report') or 'deploy_report_request_id' in meta):
         state = (teams.get_team_session(root_sid) or {}).get('state') or {}
         teams.update_team_state(root_sid, last_settled_deploy_seq=max(
@@ -9822,12 +9846,12 @@ def _apply_coordinator_deploy_callback_cancel(board, root_sid, cfg, turn_start_s
     return False
 
 
-def _mermaid_allowed_for_turn(user_goal, turn_user_text):
+def _mermaid_allowed_for_turn(user_goal, *turn_texts):
     # A short follow-up can recover an earlier goal without granting a new format request.
     current_goal = goal_anchor.strip_continue_goal_prefix(user_goal)
     if current_goal != (user_goal or '').strip():
         current_goal = ''
-    return teams.user_explicitly_requested_mermaid(current_goal, turn_user_text)
+    return teams.user_explicitly_requested_mermaid(current_goal, *turn_texts)
 
 
 def _mermaid_guard_bounce_count(root_sid, turn_start_seq):
@@ -9936,6 +9960,7 @@ def _record_harness_pause_checkpoint(
     paused_at = time.time()
     company_pause = pause.pause_kind == 'company_channel'
     p_meta = _normalize_parallel_meta(parallel_meta)
+    active_ctx = _active_run(root_sid)
     checkpoint = {
         'checkpoint_id': uuid.uuid4().hex[:12],
         'kind': pause.pause_kind,
@@ -10017,6 +10042,8 @@ def _record_harness_pause_checkpoint(
         **({'turn_accumulated_metrics': dict(turn_accumulated_metrics)} if turn_accumulated_metrics else {}),
         **({'preserve_in_turn_session': True} if preserve_in_turn_session else {}),
     }
+    if active_ctx is not None and active_ctx.output_carrier is not None:
+        checkpoint.setdefault('output_carrier', active_ctx.output_carrier)
     hint = (
         checkpoint['resume_hint'] if company_pause
         else '请打开对应桌面端后点击「重试桌面原生继续」，或点击「本轮改用命令行通道继续」降级执行。'
@@ -10038,12 +10065,14 @@ def _record_harness_pause_checkpoint(
         paused_at = _timestamp_epoch(last_meta.get('paused_at') or last_entry.get('created_at')) or paused_at
         checkpoint.update(paused_at=paused_at, auto_resume_until=paused_at + NATIVE_AUTO_RESUME_WINDOW)
     else:
+        capture_cwd, capture_roots = _team_capture_context(board, root_sid, step_cwd=pause.role.get('_orch_cwd'))
         teams.append_ledger_entry(
             root_sid,
             'checkpoint',
             f"{pause.reason}\n{hint}",
             role_id=pause.role['id'],
             meta=checkpoint,
+            capture_cwd=capture_cwd, capture_roots=capture_roots,
         )
     teams.update_team_state(
         root_sid,
@@ -10202,17 +10231,19 @@ def _build_dynamic_guard_checkpoint(
     return _redact_guard_values(checkpoint) if kind == 'convergence_guard' else checkpoint
 
 
-def _record_dynamic_pause_checkpoint(board, root_sid, checkpoint, *, role_id, ledger_text):
+def _record_dynamic_pause_checkpoint(board, root_sid, checkpoint, *, role_id, ledger_text, capture_cwd=None):
     """Persist a dynamic guard checkpoint (`hop_limit_guard` / `convergence_guard`) and pause turn."""
     if checkpoint.get('kind') == 'convergence_guard':
         ledger_text = checkpoint['reason'] + ('\n想按原计划再试这一步可点击下方按钮；'
             '想换方案、跳过或直接拍板，请在下方输入框直接回复。')
+    capture_cwd, capture_roots = _team_capture_context(board, root_sid, step_cwd=capture_cwd)
     teams.append_ledger_entry(
         root_sid,
         'checkpoint',
         ledger_text,
         role_id=role_id,
         meta=checkpoint,
+        capture_cwd=capture_cwd, capture_roots=capture_roots,
     )
     teams.update_team_state(
         root_sid,
@@ -10388,7 +10419,9 @@ def _run_pipeline_flow(
 
     teams.update_team_state(root_sid, total_stages=len(plan), revision_count=revisions_used)
     pipeline_attaches = dict(resume_worker_attaches or {})
-    allow_mermaid = _mermaid_allowed_for_turn(
+    active_ctx = _active_run(root_sid)
+    turn_carrier = active_ctx.output_carrier if active_ctx is not None else None
+    allow_mermaid = not should_append_board_guidance(turn_carrier) or _mermaid_allowed_for_turn(
         user_goal, user_instruction if turn_user_text is None else turn_user_text,
     )
     mermaid_guard_bounces = _mermaid_guard_bounce_count(root_sid, turn_start_seq)
@@ -10532,12 +10565,14 @@ def _run_pipeline_flow(
                     'role_harness_overrides': overrides,
                     'revisions_used': revisions_used,
                 }
+                capture_cwd, capture_roots = _team_capture_context(board, root_sid, step_cwd=role.get('_orch_cwd'))
                 teams.append_ledger_entry(
                     root_sid,
                     'checkpoint',
                     f"阶段「{role['name']}」已完成，暂停等待你确认后再交由 @{next_role['mention']}（{next_role['name']}）继续。",
                     role_id=role['id'],
                     meta=checkpoint,
+                    capture_cwd=capture_cwd, capture_roots=capture_roots,
                 )
                 teams.update_team_state(
                     root_sid,
@@ -14556,6 +14591,7 @@ def _run_dynamic_flow(
 
     def checkpoint_progress():
         return {
+            **({'output_carrier': ctx.output_carrier} if ctx.output_carrier is not None else {}),
             'turn_accumulated_metrics': dict(turn_accumulated_metrics),
             'preserve_in_turn_session': preserve_in_turn_session,
             'dynamic_hops': total_hops,
@@ -14647,7 +14683,10 @@ def _run_dynamic_flow(
     async_review_launched_sig = None
     gate_cfg = teams.normalize_final_gate(team_cfg.get('final_gate'))
     gate_enabled = gate_cfg['enabled'] and not initial_state.get('turn_read_only')
-    allow_mermaid = _mermaid_allowed_for_turn(user_goal, turn_user_text)
+    allow_mermaid = (
+        not should_append_board_guidance(ctx.output_carrier)
+        or _mermaid_allowed_for_turn(user_goal, turn_user_text)
+    )
     mermaid_guard_bounces = _mermaid_guard_bounce_count(root_sid, turn_start_seq)
     initial_workspace = _snapshot_workspace_files(gate_cwd) if gate_enabled else {}
     unanswered_followups = []
@@ -14902,6 +14941,11 @@ def _run_dynamic_flow(
 
     def respond_mid_turn(spec, delegations, feedback_blocks):
         coordinator = current_role if current_role['id'] in {coord_id, entry_id} else roles_by_id[coord_id]
+        followup_carrier = spec.get('output_carrier', ctx.output_carrier)
+        allow_terminal_mermaid = (
+            not should_append_board_guidance(followup_carrier)
+            or _mermaid_allowed_for_turn(user_goal, turn_user_text, spec.get('clean_prompt') or spec.get('prompt'))
+        )
         with ctx.lock:
             active = [
                 f"- {handle.task_id}（槽位 {handle.slot_id}） @{handle.role['mention']} "
@@ -14924,7 +14968,8 @@ def _run_dynamic_flow(
                 image_paths=spec.get('image_paths'), allow_delegation=True, dynamic_controller=True,
                 allow_escalation=False, expect_verdict=False, step_index=total_hops + 1, user_goal=user_goal,
                 role_mandates=role_mandates, root_req_id=root_req_id, stop_event=stop_event,
-                worker_executor=worker_executor, defer_terminal_commit=False, allow_terminal_mermaid=allow_mermaid,
+                worker_executor=worker_executor, defer_terminal_commit=False,
+                allow_terminal_mermaid=allow_terminal_mermaid,
                 turn_start_seq=turn_start_seq, state_lock=state_lock, preserve_active_roles=True,
                 slot_id=f"mid-turn:{coordinator['id']}", human_dispatch=spec,
             )
@@ -17015,6 +17060,7 @@ def _run_dynamic_flow(
                     checkpoint,
                     role_id=current_role['id'],
                     ledger_text=pause_reason,
+                    capture_cwd=current_role.get('_orch_cwd') or gate_cwd,
                 )
             if (
                 routed_role.get('review_gate') and routed_role['id'] in write_role_ids
@@ -18183,7 +18229,11 @@ def _run_dynamic_flow(
                 "\n\n请检查上述结果：若还需要继续修改、补测或委派其他角色请按协议继续；"
                 "若全部任务已达成，请直接输出给用户的最终总结。"
             )
-        closing_hint += '\n\n交付给用户时请转译内部回执。' + teams._COORDINATOR_USER_REPLY_RULE
+        active_ctx = _active_run(root_sid)
+        if should_append_board_guidance(active_ctx.output_carrier if active_ctx is not None else None):
+            closing_hint += '\n\n交付给用户时请转译内部回执。' + teams._COORDINATOR_USER_REPLY_RULE
+        else:
+            closing_hint += '\n\n交付给用户时请转译内部回执。'
         if architect_active:
             nudge = teams.architect_first_principles_nudge('feedback', **architect_feedback)
             if nudge:
@@ -18408,6 +18458,7 @@ def start_team_turn(
     require_idle=False,
     workflow_actor_sid=None,
     override_checkpoint=None,
+    output_carrier=None,
 ):
     """Start an asynchronous Multi-Agent orchestration turn on `root_session_id`."""
     info = teams.get_team_session(root_session_id)
@@ -18427,6 +18478,10 @@ def start_team_turn(
             raise TeamBusyError('上一轮已手动停止，请直接发送新消息继续')
         paused = state.get('status') == 'paused_checkpoint'
         checkpoint = dict(override_checkpoint) if isinstance(override_checkpoint, dict) else (state.get('checkpoint') if paused else None)
+        if output_carrier is None and resume_checkpoint and isinstance(checkpoint, dict):
+            turn_output_carrier = normalize_output_carrier(checkpoint.get('output_carrier'))
+        else:
+            turn_output_carrier = normalize_output_carrier(output_carrier)
         if expected_checkpoint_id is not None and (checkpoint or {}).get('checkpoint_id') != expected_checkpoint_id:
             raise TeamBusyError('该暂停检查点已变化，请刷新会话状态')
         if auto_resume_until is not None and (
@@ -18449,7 +18504,9 @@ def start_team_turn(
                 raise TeamBusyError('当前协同编队正在执行中，请等待本轮完成或先点击停止')
             stop_event = threading.Event()
             _active_stop_events[root_session_id] = stop_event
-            _active_runs[root_session_id] = _TeamRunContext(stop_event, team_cfg.get('mode') or 'dynamic')
+            _active_runs[root_session_id] = _TeamRunContext(
+                stop_event, team_cfg.get('mode') or 'dynamic', output_carrier=turn_output_carrier,
+            )
 
     checkpoint = checkpoint or {}
     service_restart = resume_checkpoint and checkpoint.get('kind') == 'service_restart'
@@ -18722,6 +18779,11 @@ def start_team_turn(
             }
             if entry_escalated:
                 initial_inflight.update(escalated_to_coordinator=True, pending_escalation_takeover=False)
+        if initial_inflight is not None:
+            if turn_output_carrier is None:
+                initial_inflight.pop('output_carrier', None)
+            else:
+                initial_inflight['output_carrier'] = turn_output_carrier
         state_updates = {'status': 'running', 'last_error': None, 'last_turn_outcome': None, 'turn_read_only': turn_read_only,
                          'last_turn_trigger_kind': trigger_kind, 'turn_internal_input': not allow_user_mention,
                          'turn_id': req_id, 'turn_start_seq': turn_start_seq,
@@ -18891,6 +18953,7 @@ def start_team_turn(
                 user_text,
                 image_ids=image_ids or [],
                 quote=quote,
+                output_carrier=turn_output_carrier,
                 state='delivered',
                 baseline_count=0,
                 baseline_matches=0,
@@ -19783,7 +19846,6 @@ def start_team_turn(
                 if _active_stop_events.get(root_session_id) is stop_event:
                     _active_stop_events.pop(root_session_id, None)
                     _active_runs.pop(root_session_id, None)
-        _notify_scheduler_idle(board, root_session_id)
         board.bump_event_seq()
         notify = getattr(board, '_feishu_service', None)
         if notify is not None and not waiting_for_deploy and not waiting_for_watch and not is_worktree_conflict:
@@ -19810,6 +19872,11 @@ def start_team_turn(
             except Exception:
                 _LOG.exception('Unable to flush pending post-deploy continuations for %s', root_session_id)
             _dispatch_next_team_followup(board, root_session_id)
+        delivery_busy_fn = getattr(worktree_handlers, 'worktree_delivery_busy', None)
+        if (not waiting_for_deploy
+                and not (callable(delivery_busy_fn) and delivery_busy_fn(board, root_session_id))
+                and not is_team_run_active(root_session_id)):
+            _notify_scheduler_idle(board, root_session_id)
 
     try:
         if is_service_shutting_down():
@@ -20351,11 +20418,62 @@ def _ledger_turn_boundary(entry):
             or (kind == 'user' and teams.sanitize_team_user_message(entry['text']) is not None))
 
 
-def _format_team_ledger(root_session_id, entries, team_cfg, include_question_cards, *, last_boundary=None):
+def _attach_ledger_inline_images(msg, *, root_session_id, timestamp, msg_index, cwd, inline_locations=None, extra_texts=(), extra_roots=()):
+    parts = [text for text in (msg.get('text'), *extra_texts) if has_inline_image_syntax(text)]
+    if not parts:
+        return msg
+    existing = [ref for ref in (msg.get('inline_images') or []) if isinstance(ref, dict)]
+    existing_sources = {ref.get('source') for ref in existing if ref.get('source')}
+    first_index = len(msg.get('images') or []) + len(existing)
+    combined = parts[0] if len(parts) == 1 else '\n\n'.join(parts)
+    refs, locations = capture_images(
+        combined, root_session_id, timestamp, msg_index, first_index, paths.DATA_DIR, cwd=cwd, extra_roots=extra_roots,
+    )
+    if not refs:
+        return msg
+    new_refs = []
+    saved_map = {}
+    next_slot = first_index
+    for idx_offset, ref in enumerate(refs):
+        source = ref.get('source')
+        if not source or source in existing_sources:
+            continue
+        existing_sources.add(source)
+        loc = locations.get((msg_index, first_index + idx_offset))
+        if loc is None:
+            continue
+        new_refs.append({'source': source, 'url': f'/api/sessions/{root_session_id}/images/{msg_index}/{next_slot}'})
+        saved_map[source] = loc
+        next_slot += 1
+    if not new_refs:
+        return msg
+    updated = dict(msg, inline_images=existing + new_refs)
+    if inline_locations is not None:
+        inline_locations.setdefault(msg_index, {}).update(saved_map)
+    return updated
+
+
+def _format_team_ledger(root_session_id, entries, team_cfg, include_question_cards, *,
+                        last_boundary=None, cwd=None, extra_roots=(), inline_locations=None, message_offset=0):
     messages = []
     image_sources = {}
+    local_inline = {} if inline_locations is not None else None
     boundary = next((idx for idx in range(len(entries) - 1, -1, -1)
                      if _ledger_turn_boundary(entries[idx])), None) if last_boundary is not None else None
+
+    def _append_msg(msg, ts, *, extra_texts=()):
+        local_idx = len(messages)
+        abs_idx = message_offset + local_idx
+        captured = {} if local_inline is not None else None
+        msg = _attach_ledger_inline_images(
+            msg, root_session_id=root_session_id, timestamp=ts, msg_index=abs_idx,
+            cwd=cwd, extra_roots=extra_roots, inline_locations=captured, extra_texts=extra_texts,
+        )
+        if local_inline is not None and abs_idx in captured:
+            local_inline[local_idx] = captured[abs_idx]
+        messages.append(msg)
+        return local_idx
+
     for entry_idx, e in enumerate(entries):
         kind = e['entry_kind']
         if entry_idx == boundary:
@@ -20379,8 +20497,9 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                     imported['referenced_sessions'] = refs
             if 'timestamp' in imported:
                 imported = dict(imported, timestamp=_iso_utc_timestamp(imported['timestamp']))
-            messages.append(imported)
-            image_sources[len(messages) - 1] = meta.get('native_session_id')
+            msg_ts = imported.get('timestamp') or timestamp
+            local_idx = _append_msg(imported, msg_ts)
+            image_sources[local_idx] = meta.get('native_session_id')
         elif kind == 'user':
             cleaned_user = teams.sanitize_team_user_message(e['text'])
             if cleaned_user is None:
@@ -20417,7 +20536,7 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                     for i, iid in enumerate(img_ids)
                     if isinstance(iid, str) and iid
                 ]
-            messages.append(msg)
+            _append_msg(msg, timestamp)
         elif kind == 'system_trigger':
             trigger = meta.get('trigger')
             if isinstance(trigger, dict) and trigger.get('kind'):
@@ -20425,7 +20544,7 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                     trigger, timestamp=timestamp, request_id=meta.get('request_id'), text=e['text'],
                 ))
         elif kind in {'plan', 'gate'}:
-            messages.append({
+            _append_msg({
                 'role': 'assistant',
                 'phase': 'final_answer',
                 'text': e['text'],
@@ -20434,9 +20553,9 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                     **meta,
                     'kind': kind,
                 },
-            })
+            }, timestamp)
         elif kind == 'handoff':
-            messages.append({
+            _append_msg({
                 'role': 'assistant',
                 'phase': 'final_answer',
                 'text': e['text'],
@@ -20445,13 +20564,13 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                     **meta,
                     'kind': 'handoff',
                 },
-            })
+            }, timestamp)
         elif kind == 'checkpoint':
             meta = dict(meta)
             for field in ('design_proposal', 'summary', 'feishu_summary'):
                 if isinstance(meta.get(field), str):
                     meta[field] = teams.clean_display_reply(meta[field])
-            messages.append({
+            _append_msg({
                 'role': 'assistant',
                 'phase': 'final_answer',
                 'text': teams.clean_display_reply(e['text']),
@@ -20461,7 +20580,7 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                     'kind': 'checkpoint',
                     'checkpoint_kind': meta.get('checkpoint_kind') or meta.get('kind') or 'stage_confirm',
                 },
-            })
+            }, timestamp, extra_texts=(meta.get('design_proposal'), meta.get('summary')))
         elif kind == 'role_reply':
             is_intermediate, delegated_to = _resolve_reply_intermediate(entries, entry_idx, e, team_cfg)
             reply_msg = {
@@ -20480,16 +20599,16 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
             }
             if isinstance(meta.get('turn_metrics'), dict):
                 reply_msg['turn_metrics'] = dict(meta['turn_metrics'])
-            messages.append(reply_msg)
+            _append_msg(reply_msg, timestamp)
         elif kind == 'user_confirmation' and include_question_cards:
-            messages.append({
+            _append_msg({
                 'role': 'user',
                 'text': e['text'],
                 'timestamp': timestamp,
                 'team_meta': {**meta, 'kind': kind, 'role_id': e['role_id']},
-            })
+            }, timestamp)
         elif kind == 'system':
-            messages.append({
+            _append_msg({
                 'role': 'assistant',
                 'phase': 'final_answer',
                 'text': e['text'],
@@ -20499,8 +20618,10 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                     'kind': meta.get('kind') or 'system',
                     'role_id': e['role_id'],
                 },
-            })
+            }, timestamp)
 
+    if inline_locations is not None and local_inline:
+        inline_locations.update(local_inline)
     return messages, image_sources
 
 
@@ -20530,13 +20651,14 @@ def _measure_ledger_messages(messages, image_sources, immutable_digest, immutabl
 
 
 def _team_ledger_prefix(root_session_id, config, include_question_cards, prefix_key, previous):
-    stamp, _, formatting, async_review_rev, basis = prefix_key
+    stamp, _, formatting, async_review_rev, basis, cwd, extra_roots = prefix_key
     parts = stamp.split(':')
     last_seq, count = map(int, parts[1:]) if len(parts) == 3 else (0, 0)
     added = None
     if (previous is not None and basis is not None and basis[1] is not None
             and previous['basis'] == basis and previous['formatting'] == formatting
             and previous['async_review_rev'] == async_review_rev
+            and previous.get('cwd') == cwd and previous.get('extra_roots', ()) == extra_roots
             and last_seq > previous['last_seq'] and count > previous['entry_count']):
         added = teams.list_ledger_entries(root_session_id, after_seq=previous['last_seq'])
         if (len(added) != count - previous['entry_count'] or added[-1]['seq'] != last_seq
@@ -20560,8 +20682,11 @@ def _team_ledger_prefix(root_session_id, config, include_question_cards, prefix_
         max_created_at = previous['max_created_at'] if previous['entry_count'] else None
         new_entries = added
     boundary = [0, 0]
+    inline_locations = {}
     formatted, image_sources = _format_team_ledger(
-        root_session_id, tail_entries, config, include_question_cards, last_boundary=boundary,
+        root_session_id, tail_entries, config, include_question_cards,
+        last_boundary=boundary, cwd=cwd or None, extra_roots=extra_roots,
+        inline_locations=inline_locations, message_offset=message_offset,
     )
     immutable_digest, immutable_bytes, digest, messages_bytes = _measure_ledger_messages(
         formatted, image_sources, immutable_digest, immutable_bytes, boundary[1],
@@ -20570,6 +20695,9 @@ def _team_ledger_prefix(root_session_id, config, include_question_cards, prefix_
         formatted = previous['messages'][:message_offset] + formatted
         image_sources = {**{idx: sid for idx, sid in previous['image_sources'].items() if idx < message_offset},
                          **{idx + message_offset: sid for idx, sid in image_sources.items()}}
+        prev_inline = previous.get('inline_locations') or {}
+        inline_locations = {**{idx: locs for idx, locs in prev_inline.items() if idx < message_offset},
+                            **{idx + message_offset: locs for idx, locs in inline_locations.items()}}
     baseline_at = max(baseline_at, max(
         (_timestamp_epoch(entry['created_at']) for entry in new_entries if (entry.get('meta') or {}).get('imported_baseline')),
         default=0,
@@ -20581,18 +20709,19 @@ def _team_ledger_prefix(root_session_id, config, include_question_cards, prefix_
         'snapshots': {}, 'tail_entries': tail_entries[boundary[0]:], 'baseline_at': baseline_at,
         'max_created_at': max_created_at if max_created_at is not None else 0.0,
         'last_seq': last_seq, 'entry_count': count,
-        'formatting': formatting, 'async_review_rev': async_review_rev, 'basis': basis,
+        'formatting': formatting, 'async_review_rev': async_review_rev, 'basis': basis, 'cwd': cwd, 'extra_roots': extra_roots,
         'last_user_entry_idx': entry_offset + boundary[0], 'last_user_msg_idx': message_offset + boundary[1],
         'immutable_digest': immutable_digest, 'immutable_bytes': immutable_bytes,
         'prefix_digest': f"{last_seq}:{count}:{digest}", 'messages_bytes': messages_bytes,
     }
     overhead = estimate_item_bytes(
         (('team_ledger', root_session_id, include_question_cards),
-         dict(prefix, key=prefix_key, messages=None, image_sources=None, prefix_bytes=0)),
+         dict(prefix, key=prefix_key, messages=None, image_sources=None, inline_locations=None, prefix_bytes=0)),
         FORMATTED_CACHE_MAX_BYTES,
     )
-    return dict(prefix, messages=formatted, image_sources=image_sources,
-                prefix_bytes=256 + overhead + messages_bytes + sys.getsizeof(formatted) + sys.getsizeof(image_sources))
+    return dict(prefix, messages=formatted, image_sources=image_sources, inline_locations=inline_locations,
+                prefix_bytes=256 + overhead + messages_bytes + sys.getsizeof(formatted)
+                + sys.getsizeof(image_sources) + sys.getsizeof(inline_locations))
 
 
 def _team_raw_cache_stamp(board, task):
@@ -20633,6 +20762,34 @@ def _refresh_team_durations(result):
     return dict(result, current_turn_metrics=updated)
 
 
+def _team_capture_context(board, root_session_id, *, root_task=None, target_task=None, step_cwd=None):
+    """Read existing checkout snapshots only; never create a worktree store."""
+    if root_task is None:
+        with board.lock:
+            root_task = dict(vars(board).get('sessions', {}).get(root_session_id) or {})
+    target_task = target_task or {}
+    checkout = {}
+    store = vars(board).get('worktree_store')
+    if store is not None:
+        try:
+            records = store.list_worktrees()
+            identities = {root_session_id, root_task.get('session_id'), target_task.get('session_id')}
+            identities.discard(None)
+            checkout = next((record for record in records
+                             if record.get('session_id') in identities
+                             or (record.get('meta') or {}).get('bound_session_id') in identities
+                             or record.get('worktree_path') == root_task.get('cwd')), {})
+        except Exception:
+            pass
+    roots = tuple(dict.fromkeys(
+        str(root) for root in (
+            step_cwd, checkout.get('worktree_path'), root_task.get('cwd'),
+            checkout.get('repo_root'), target_task.get('cwd'),
+        ) if isinstance(root, (str, Path)) and str(root).strip()
+    ))
+    return (roots[0], roots[1:]) if roots else ('', ())
+
+
 def _team_transcript_context(board, root_session_id, ledger_only, include_question_cards, *,
                              allow_migration=False, include_live=False):
     ledger_stamp, basis = teams.ledger_replay_basis(root_session_id)
@@ -20651,9 +20808,12 @@ def _team_transcript_context(board, root_session_id, ledger_only, include_questi
     virtual = root_task.get('is_team_root') or state.get('virtual_root')
     project_root = not ledger_only and root_task.get('provider') == 'antigravity' and not virtual
     has_delta = not (ledger_only or enabled or (target == root_session_id and virtual))
+    effective_cwd, extra_roots = _team_capture_context(
+        board, root_session_id, root_task=root_task, target_task=target_task,
+    )
     prefix_key = (
         _team_ledger_content_stamp(ledger_stamp), include_question_cards, config,
-        int(state.get('async_review_rev') or 0), basis,
+        int(state.get('async_review_rev') or 0), basis, effective_cwd, extra_roots,
     )
     projection_stamp = _team_raw_cache_stamp(board, root_task) if project_root else None
     delta_stamp = _team_raw_cache_stamp(board, target_task) if has_delta else None
@@ -20756,6 +20916,7 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
         prefix = _team_ledger_prefix(root_session_id, team_cfg, include_question_cards, prefix_key, prefix)
     messages = list(prefix['messages'])
     image_sources = {id(messages[index]): sid for index, sid in prefix['image_sources'].items()}
+    inline_locations_by_id = {id(messages[index]): locs for index, locs in (prefix.get('inline_locations') or {}).items()}
     extra_tail = []
 
     # External system messages bypass orchestration. Project these turns from
@@ -20848,7 +21009,7 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
                     else:
                         if not lm.get('tool_steps'):
                             continue
-                        copied.update(text='', phase='commentary', images=[])
+                        copied.update(text='', phase='commentary', images=[], inline_images=[])
                 if copied.get('text'):
                     copied['text'] = teams.clean_display_reply(_CANCEL_TASK_RE.sub('', copied['text']))
                 if asks_question and (copied.get('text') or copied.get('images')):
@@ -20896,22 +21057,57 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
     resolved_images = {}
     image_copy_bytes = 0
     for index, message in enumerate(messages):
-        if not message.get('images'):
+        raw_images = message.get('images') or []
+        raw_inline = message.get('inline_images') or []
+        if not raw_images and not raw_inline:
             continue
+        msg_source_sid = image_sources.get(id(message))
         images = None
-        for image_index, image in enumerate(message['images']):
+        for image_index, image in enumerate(raw_images):
             url = image.get('url', '')
             match = re.fullmatch(r'/api/sessions/([0-9a-f-]{36})/images/(\d+)/(\d+)', url)
-            if match and match[1] == image_sources.get(id(message)):
+            if match and match[1] == msg_source_sid:
                 resolved_images[index, image_index] = (match[1], int(match[2]), int(match[3]))
                 image = dict(image, url=f'/api/sessions/{root_session_id}/images/{index}/{image_index}')
                 if images is None:
-                    images = list(message['images'])
+                    images = list(raw_images)
                 images[image_index] = image
                 image_copy_bytes += sys.getsizeof(image) + sys.getsizeof(image['url'])
-        if images is not None:
-            mapped = dict(message, images=images)
-            image_copy_bytes += sys.getsizeof(images) + sys.getsizeof(mapped)
+        inline_images = None
+        inline_offset = len(raw_images)
+        saved_inline = inline_locations_by_id.get(id(message)) or {}
+        for inline_index, ref in enumerate(raw_inline):
+            if not isinstance(ref, dict):
+                continue
+            slot_index = inline_offset + inline_index
+            url = ref.get('url', '')
+            source_ref = ref.get('source', '')
+            expected_url = f'/api/sessions/{root_session_id}/images/{index}/{slot_index}'
+            remapped_ref = None
+            if source_ref in saved_inline:
+                resolved_images[index, slot_index] = saved_inline[source_ref]
+                if url != expected_url:
+                    remapped_ref = dict(ref, url=expected_url)
+            else:
+                match = re.fullmatch(r'/api/sessions/([0-9a-f-]{36})/images/(\d+)/(\d+)', url)
+                if match and match[1] == msg_source_sid:
+                    resolved_images[index, slot_index] = (match[1], int(match[2]), int(match[3]))
+                    if url != expected_url:
+                        remapped_ref = dict(ref, url=expected_url)
+            if remapped_ref is not None:
+                if inline_images is None:
+                    inline_images = list(raw_inline)
+                inline_images[inline_index] = remapped_ref
+                image_copy_bytes += sys.getsizeof(remapped_ref) + sys.getsizeof(remapped_ref['url'])
+        if images is not None or inline_images is not None:
+            mapped = dict(message)
+            if images is not None:
+                mapped['images'] = images
+                image_copy_bytes += sys.getsizeof(images)
+            if inline_images is not None:
+                mapped['inline_images'] = inline_images
+                image_copy_bytes += sys.getsizeof(inline_images)
+            image_copy_bytes += sys.getsizeof(mapped)
             messages[index] = mapped
     if native_images is not None:
         native_images.update(resolved_images)

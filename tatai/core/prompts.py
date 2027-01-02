@@ -261,15 +261,41 @@ def visual_guidance_text(host=None, model=None):
     )
 
 
-def with_visual_guidance(text, *, host=None, model=None):
-    """Append the shared visual guidance once."""
+BOARD_GUIDANCE_SKIP_CARRIERS = frozenset({'feishu_group_reply', 'feishu_dm_card'})
+_MAX_OUTPUT_CARRIER_LEN = 64
+
+
+def normalize_output_carrier(output_carrier):
+    """Normalize an optional per-turn output_carrier value; unknown/blank values stay safe."""
+    if not isinstance(output_carrier, str):
+        return None
+    cleaned = output_carrier.strip()
+    if not cleaned:
+        return None
+    return cleaned[:_MAX_OUTPUT_CARRIER_LEN]
+
+
+def should_append_board_guidance(output_carrier=None):
+    """Single source of truth: skip board visual/reply-style tails only for Feishu carriers."""
+    carrier = normalize_output_carrier(output_carrier)
+    if carrier is None:
+        return True
+    return carrier.lower() not in BOARD_GUIDANCE_SKIP_CARRIERS
+
+
+def with_visual_guidance(text, *, host=None, model=None, output_carrier=None):
+    """Append the shared visual guidance once unless the turn's carrier suppresses board tails."""
+    if not should_append_board_guidance(output_carrier):
+        return text
     if _VISUAL_GUIDANCE_RE.search(text):
         return text
     return text + '\n\n' + VISUAL_GUIDANCE_START + visual_guidance_text(host, model) + VISUAL_GUIDANCE_END
 
 
-def with_reply_style(text):
-    """Append the user-facing reply instructions once."""
+def with_reply_style(text, *, output_carrier=None):
+    """Append the user-facing reply instructions once unless the turn's carrier suppresses board tails."""
+    if not should_append_board_guidance(output_carrier):
+        return text
     if _REPLY_STYLE_RE.search(text):
         return text
     return text + '\n\n' + REPLY_STYLE_START + USER_REPLY_STYLE_RULE + REPLY_STYLE_END

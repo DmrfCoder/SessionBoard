@@ -2123,7 +2123,7 @@ function renderDesignConfirmPlain(item, tm, activeCp, isCurrentPause, sessionId,
     const bodyEl = document.createElement('div');
     bodyEl.className = 'team-design-body markdown';
     if (typeof renderMarkdown === 'function') {
-      renderMarkdown(bodyEl, proposalText, [], {sessionId});
+      renderMarkdown(bodyEl, proposalText, item?.inline_images || [], {sessionId});
     } else {
       bodyEl.textContent = proposalText;
     }
@@ -2133,7 +2133,7 @@ function renderDesignConfirmPlain(item, tm, activeCp, isCurrentPause, sessionId,
     summaryEl.className = 'team-design-summary';
     if (typeof renderMarkdown === 'function') {
       summaryEl.classList.add('markdown');
-      renderMarkdown(summaryEl, fallbackSummary, [], {sessionId});
+      renderMarkdown(summaryEl, fallbackSummary, item?.inline_images || [], {sessionId});
     } else {
       summaryEl.textContent = fallbackSummary;
     }
