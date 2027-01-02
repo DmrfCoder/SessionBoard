@@ -6,7 +6,7 @@ from .contracts import (AdvanceOutcome, ControlIntent, ControlIntentKind, Delive
                         RunStatus, SideEffectClass, StepReceipt, TaskKind, TaskNode)
 
 
-_TERMINAL = {NodeStatus.COMPLETED, NodeStatus.FAILED, NodeStatus.CANCELED}
+_TERMINAL = {NodeStatus.COMPLETED, NodeStatus.FAILED, NodeStatus.BLOCKED, NodeStatus.CANCELED}
 _SETTLED_OUTCOME_STATUS = {"failed": RunStatus.FAILED, "stopped": RunStatus.CANCELED,
                            "awaiting_async": RunStatus.AWAITING_ASYNC,
                            "paused_checkpoint": RunStatus.PAUSED}
@@ -191,7 +191,7 @@ def _unresolved_failures(nodes):
     by_id = {n.node_id: n for n in nodes}
     unresolved = []
     for i, node in enumerate(nodes):
-        if node.status != NodeStatus.FAILED:
+        if node.status not in {NodeStatus.FAILED, NodeStatus.BLOCKED}:
             continue
         later = nodes[i + 1:]
         if node.parent_node_id:
@@ -223,12 +223,13 @@ def propagate_upstream_failures(store, run_id) -> list[str]:
                     continue
                 failed_dep = next(
                     (dep for dep in node.deps
-                     if dep in by_id and by_id[dep].status in {NodeStatus.FAILED, NodeStatus.CANCELED}),
+                     if dep in by_id and by_id[dep].status in {NodeStatus.FAILED, NodeStatus.BLOCKED, NodeStatus.CANCELED}),
                     None,
                 )
                 if failed_dep is None:
                     continue
-                reason = "upstream_failed:" + failed_dep
+                reason = ("upstream_blocked:" if by_id[failed_dep].status == NodeStatus.BLOCKED
+                          else "upstream_failed:") + failed_dep
                 receipt = StepReceipt(node_id=node.node_id, status=NodeStatus.CANCELED, summary=reason)
                 store.update_node(node.node_id, status=NodeStatus.CANCELED, receipt=receipt, error=reason)
                 store.append_event(run_id, "node_canceled",

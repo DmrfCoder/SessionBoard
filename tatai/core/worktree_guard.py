@@ -1527,10 +1527,78 @@ def _production_cli_deployment(program, args):
     return action in _PRODUCTION_CLI_ACTIONS[program]
 
 
-def _is_deployment(program, args, cwd):
+def _is_shell_syntax_check(program, args, cwd, *, raw_words=(), writes=(),
+                           expansions=(), repo_root='', worktree_path=''):
+    """Recognize only a safe, explicit noexec invocation of one script."""
+    if program not in _SHELLS or writes or expansions:
+        return False
+    if raw_words:
+        offset = len(raw_words) - len(args) - 1
+        if offset < 0 or os.path.basename(raw_words[offset]) != program:
+            return False
+        for word in raw_words[:offset]:
+            assignment = _SHELL_ASSIGNMENT.match(word)
+            if not assignment:
+                return False
+            name = assignment[1]
+            if name in _UNSAFE_SHELL_ENVIRONMENT or name.startswith(('GIT_CONFIG', 'LD_', 'DYLD_')):
+                return False
+    noexec = False
+    index = 0
+    while index < len(args):
+        option = args[index]
+        index += 1
+        if option.startswith('+'):
+            return False
+        if option == '--':
+            break
+        if option.startswith('--'):
+            if option not in {'--noprofile', '--norc', '--posix'}:
+                return False
+            continue
+        if not option.startswith('-') or option == '-':
+            index -= 1
+            break
+        flags = option[1:]
+        for position, flag in enumerate(flags):
+            if flag == 'o':
+                if position != len(flags) - 1 or index >= len(args):
+                    return False
+                name = args[index]
+                index += 1
+                if name not in {'noexec', 'pipefail', 'errexit', 'nounset', 'verbose', 'xtrace', 'posix'}:
+                    return False
+                noexec |= name == 'noexec'
+            elif flag in {'n', 'v', 'x', 'u', 'e'}:
+                noexec |= flag == 'n'
+            else:
+                return False
+    operands = args[index:]
+    if not noexec or len(operands) != 1 or not operands[0] or operands[0] == '-':
+        return False
+    path = os.path.join(cwd, operands[0])
+    if os.path.realpath(path) in {'/dev/stdin', '/dev/fd/0'}:
+        return False
+    if repo_root and worktree_path and _absolute_path_violation(
+            path, os.path.realpath(repo_root), os.path.realpath(worktree_path)):
+        return False
+    return True
+
+
+def _is_deployment(program, args, cwd, *, raw_words=(), writes=(), expansions=(),
+                   repo_root='', worktree_path=''):
     if _deployment_script(program, args, cwd):
         return True
     if program in _SHELLS or program in {'.', 'source'}:
+        if _is_shell_syntax_check(program, args, cwd, raw_words=raw_words, writes=writes,
+                                  expansions=expansions, repo_root=repo_root,
+                                  worktree_path=worktree_path):
+            return False
+        # A noexec-looking invocation must not evade deployment detection via -s.
+        if program in _SHELLS and any(
+                arg == 'noexec' or (arg.startswith('-') and not arg.startswith('--') and 'n' in arg[1:])
+                for arg in args) and any(_deployment_script(arg, [], cwd) for arg in args):
+            return True
         if program in _SHELLS:
             _, operands = _shell_payload(args)
         else:
@@ -1562,18 +1630,21 @@ def _is_deployment(program, args, cwd):
             and any(os.path.basename(arg.rstrip('/')).lower() == 'tower.app' for arg in sources))
 
 
-def _blocked_deployment(command, cwd, *, depth=0):
+def _blocked_deployment(command, cwd, *, depth=0, repo_root='', worktree_path=''):
     if depth > 8:
         return ''
     subshells = []
     for words, writes, expansions, original, following in _deploy_segments(command):
         program, args = _shell_program(words)
-        if _is_deployment(program, args, cwd) or any(_tower_app_path(path, cwd) for path in writes):
+        if _is_deployment(program, args, cwd, raw_words=words, writes=writes,
+                          expansions=expansions, repo_root=repo_root,
+                          worktree_path=worktree_path) or any(_tower_app_path(path, cwd) for path in writes):
             return original
         if program in _SHELLS and (script := _shell_script(args)):
             expansions.append(script)
         for expansion in expansions:
-            if blocked := _blocked_deployment(expansion, cwd, depth=depth + 1):
+            if blocked := _blocked_deployment(expansion, cwd, depth=depth + 1,
+                                             repo_root=repo_root, worktree_path=worktree_path):
                 return blocked
         if program == 'cd' and len(args) == 1 and not args[0].startswith(('-', '~')):
             if following not in {'|', '&', '||'}:
@@ -1597,7 +1668,7 @@ def evaluate_worktree_deploy_command(tool_name, tool_input, *, repo_root, worktr
     directories = list(_arguments(decoded, _DIRECTORY_KEYS))
     cwd = os.path.join(worktree_path, directories[0]) if len(directories) == 1 else worktree_path
     for command in commands:
-        if blocked := _blocked_deployment(command, cwd):
+        if blocked := _blocked_deployment(command, cwd, repo_root=repo_root, worktree_path=worktree_path):
             return {
                 'allow': False, 'blocked_command': blocked, 'category': 'deploy',
                 'reason': '当前处于 Git Worktree 隔离副本。'

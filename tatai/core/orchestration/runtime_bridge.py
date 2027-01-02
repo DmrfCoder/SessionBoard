@@ -76,7 +76,7 @@ def _translate(name, arguments, context):
         payload['task_nodes'] = ids
         payload['task_keys'] = keys
     elif kind == 'submit_result':
-        status = {'ok': 'completed', 'failed': 'failed', 'blocked': 'failed',
+        status = {'ok': 'completed', 'failed': 'failed', 'blocked': 'blocked',
                   'waiting': 'running'}[arguments['status']]
         payload = {'status': status, 'receipt': StepReceipt(
             node_id=context['node_id'] or '', status=status, summary=arguments['summary'],
@@ -247,10 +247,11 @@ def controlled_step(function):
                 if node.status == NodeStatus.RUNNING:
                     meta = result.get('reply_meta') or {}
                     raw_st = meta.get('step_status') or ('failed' if meta.get('worker_error') or not result.get('clean_reply') else 'ok')
-                    status = {'failed': NodeStatus.FAILED, 'blocked': NodeStatus.FAILED, 'waiting': NodeStatus.RUNNING}.get(raw_st, NodeStatus.COMPLETED)
+                    status = {'failed': NodeStatus.FAILED, 'blocked': NodeStatus.BLOCKED, 'waiting': NodeStatus.RUNNING}.get(raw_st, NodeStatus.COMPLETED)
                     if coordinator and raw_st == 'waiting': status = NodeStatus.COMPLETED
                     if node.receipt is not None and (node.receipt.verdict or node.receipt.outputs):
-                        store.update_node(node_id, status=status, **telemetry)
+                        node.receipt.status = status
+                        store.update_node(node_id, status=status, receipt=node.receipt, **telemetry)
                     else:
                         raw_v = result.get('verdict')
                         verdict = {'PASS': 'CLEAN', 'REVISE': 'ALERT'}.get(raw_v, raw_v if raw_v in ('CLEAN', 'ALERT') else '')
@@ -278,6 +279,7 @@ def controlled_step(function):
                 state_machine.advance_run(store, run_id, review_tier=tier)
                 delivery_state = store.get_run(run_id).delivery_state.value
             result['orchestration_run_id'] = run_id
+            result['orchestration_node_id'] = node_id
             result['reply_meta']['delivery_state'] = delivery_state
             result['control_intents'] = [i.to_dict() for i in intents]
             return result
@@ -384,6 +386,19 @@ def finalize_turn_run(root_sid, req_id, *, outcome, error='', data_dir=None):
                       'stopped': RunStatus.CANCELED, 'failed': RunStatus.FAILED}.get(outcome)
             if status: store.update_run(run_id, status=status, delivery_state=run.delivery_state if run.delivery_state in (DeliveryState.PAUSED_NEEDS_HUMAN, DeliveryState.BLOCKED_BY_REVIEW) else DeliveryState.IN_PROGRESS)
         return store.get_run(run_id)
+def mark_node_boundary_violation(run_id, node_id, violations, *, data_dir=None):
+    if not run_id or not node_id or not _db_path(data_dir).exists(): return None
+    with _lock, closing(_store(data_dir)) as store, store.transaction():
+        node = store.get_node(node_id)
+        if node is None or node.run_id != run_id: return None
+        violations = list(violations)
+        error = 'chunk_boundary_violation: ' + ', '.join(map(str, violations))[:300]
+        receipt = node.receipt or StepReceipt(node_id=node_id)
+        receipt.status = NodeStatus.FAILED
+        node = store.update_node(node_id, status=NodeStatus.FAILED, receipt=receipt, error=error)
+        store.append_event(run_id, 'node_boundary_violation', {'violations': violations, 'error': error}, node_id)
+        state_machine.advance_run(store, run_id)
+        return store.get_node(node_id)
 def completed_node_ids(run_id, *, data_dir=None):
     return OrchestrationStore.completed_node_ids_readonly(_db_path(data_dir), run_id)
 def settle_parent_chunk_node(run_id, parent_node_id, *, status, summary='', verdict='', error='', data_dir=None):
@@ -428,9 +443,9 @@ def execute_structured_dag(run_id, nodes_spec, executor_fn, *, workspace_cwd='',
         res = dag_executor.execute_dag(store, run_id, executor_fn, workspace_cwd=workspace_cwd,
             enable_cow_parallel_write=enable_cow_parallel_write, max_workers=max_workers, cancel_event=cancel_event,
             target_node_ids=[spec.node_id if isinstance(spec, TaskNode) else spec['node_id'] for spec in nodes_spec])
-        return {'ok': not res.failed_node_ids and (res.integration is None or res.integration.ok), 'run_id': run_id,
+        return {'ok': not res.failed_node_ids and not res.blocked_node_ids and (res.integration is None or res.integration.ok), 'run_id': run_id,
                 'completed_node_ids': list(res.completed_node_ids), 'failed_node_ids': list(res.failed_node_ids),
-                'canceled_node_ids': list(res.canceled_node_ids), 'results': dict(res.results), 'integration': res.integration, 'slice_changed_files': dict(res.slice_changed_files)}
+                'blocked_node_ids': list(res.blocked_node_ids), 'canceled_node_ids': list(res.canceled_node_ids), 'results': dict(res.results), 'integration': res.integration, 'slice_changed_files': dict(res.slice_changed_files)}
 def prepare_parallel_write_slices(cwd, batch, *, root_session_id='', slices_root=None):
     plan = cow_worktree.plan_write_execution(cwd, len(batch))
     plan.update(slices=[], baseline=None, cwds=[cwd] * len(batch))
@@ -533,7 +548,6 @@ def sync_async_review_result(root_sid, state, *, data_dir=None, run_id=None):
             return
         return state_machine.sync_async_review_state(store, run.run_id,
             status=state.get('status'), verdict=state.get('verdict'), findings=state.get('findings') or [])
-
 def settle_review_schedule(root_sid, result):
     from tatai.core import teams
     run_id = result.get('orchestration_run_id')

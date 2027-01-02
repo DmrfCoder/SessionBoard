@@ -135,26 +135,10 @@ def build_post_deploy_verify_report_prompt(base_instruction, node_receipts, *, a
     return '\n\n'.join(blocks)
 
 
-def _path(value, *, workspace_roots=()):
-    value = str(value).strip().strip('`"\'').removesuffix(' (已删除/还原)').strip().strip('`"\'')
-    if not value or '\0' in value or '\\' in value or ':' in value:
-        return ''
-    # Reject lexical escape before realpath can hide it, including test exemptions.
-    if '..' in value.split('/'):
-        return ''
-    if os.path.isabs(value):
-        target = os.path.realpath(value)
-        for root in workspace_roots:
-            if not root:
-                continue
-            base = os.path.realpath(root)
-            if os.path.commonpath((base, target)) == base and target != base:
-                value = os.path.relpath(target, base).replace(os.sep, '/')
-                break
-        else:
-            return ''
-    normalized = posixpath.normpath(value)
-    return '' if normalized in ('.', '..') or normalized.startswith('../') else normalized
+def _path(value, *, workspace_roots=(), allow_external=False):
+    return steward_contract.canonical_boundary_path(
+        value, workspace_roots=workspace_roots, allow_external=allow_external,
+        realpath_fn=os.path.realpath)[1]
 
 
 def _is_ephemeral_boundary_path(raw, workspace_roots=()):
@@ -210,7 +194,7 @@ def _normalize_contract(payload, *, workspace_roots=()):
                 for value in values:
                     if not isinstance(value, str):
                         continue
-                    cleaned = (_path(value, workspace_roots=workspace_roots) if key == 'file_boundaries'
+                    cleaned = (_path(value, workspace_roots=workspace_roots, allow_external=True) if key == 'file_boundaries'
                                else value.strip().strip('`').strip())
                     if cleaned and cleaned not in contract[key]:
                         contract[key].append(cleaned)
@@ -331,7 +315,7 @@ def extract_spec_contract(spec_text, *, workspace_roots=()):
             for part in text.replace('，', ',').replace('、', ',').split(','):
                 candidate = _quoted_contract_value(part)
                 if not any(ch.isspace() for ch in candidate) and ('/' in candidate or '.' in candidate or (candidate.isascii() and candidate.replace('-', '_').isidentifier())):
-                    path = _path(candidate, workspace_roots=workspace_roots)
+                    path = _path(candidate, workspace_roots=workspace_roots, allow_external=True)
                     if path:
                         contract[section].append(path)
     return {key: list(dict.fromkeys(values)) for key, values in contract.items()}
@@ -364,26 +348,28 @@ def resolve_steward_contract(*, locked_spec='', published_spec=None, blackboard=
     return contract, '+'.join(sources) if sources else 'none'
 
 
-def _is_test_boundary(path):
-    name = posixpath.basename(path)
-    return (path in ('tests', 'test') or path.endswith('/tests')
-            or path.startswith(('tests/', 'test/')) or '/tests/' in path or name.startswith('test_')
-            or '_test.' in name or '.test.' in name or '.spec.' in name)
-
+_is_test_boundary = steward_contract.is_test_boundary
 
 def detect_steward_boundary_violation(changed_files, file_boundaries, *, cwd=None, workspace_roots=()):
     if not file_boundaries:
         return []
     roots = tuple(dict.fromkeys(r for r in (cwd, *workspace_roots) if r))
-    boundaries = [_path(p, workspace_roots=roots) for p in file_boundaries if _path(p, workspace_roots=roots)]
+    canonical = lambda p: steward_contract.canonical_boundary_path(
+        p, workspace_roots=roots, allow_external=True, realpath_fn=os.path.realpath)
+    boundaries = [canonical(p) for p in file_boundaries]
     violations = []
     for raw in changed_files:
-        if _is_ephemeral_boundary_path(raw, workspace_roots=roots):
+        kind, path = canonical(raw)
+        # Resolve workspace-relative observations too: a symlink must not gain
+        # a test/cache exemption merely because its spelling is relative.
+        if kind == 'rel' and roots:
+            kind, path = canonical(os.path.join(roots[0], path))
+        relative_escape = kind == 'ext' and not os.path.isabs(str(raw))
+        if kind and not relative_escape and _is_ephemeral_boundary_path(raw, workspace_roots=roots):
             continue
-        path = _path(raw, workspace_roots=roots)
-        if _is_test_boundary(path):
+        if kind == 'rel' and _is_test_boundary(path):
             continue
-        if not path or not any(path == b or path.startswith(b + '/') for b in boundaries):
+        if not any(steward_contract.boundary_path_matches(kind, path, *b) for b in boundaries):
             violations.append(raw)
     return violations
 
@@ -418,11 +404,15 @@ def evaluate_auto_handoff_steward(*, team_cfg, current_role_id, coord_id, stewar
     roots = tuple(dict.fromkeys(r for r in (cwd, *workspace_roots) if r))
     uncovered = []
     if covered_paths is not None:
-        covered = [_path(p, workspace_roots=roots) for p in covered_paths]
         for boundary in contract['file_boundaries']:
-            if not _is_test_boundary(boundary) and not any(
-                    p and (p == boundary or p.startswith(boundary + '/') or boundary.startswith(p + '/'))
-                    for p in covered):
+            kind, path = steward_contract.canonical_boundary_path(
+                boundary, workspace_roots=roots, allow_external=True, realpath_fn=os.path.realpath)
+            if kind == 'rel' and _is_test_boundary(path):
+                continue
+            options = dict(workspace_roots=roots, allow_external=True, realpath_fn=os.path.realpath)
+            if not (steward_contract.path_covered_by_boundaries(boundary, covered_paths, **options)
+                    or any(steward_contract.path_covered_by_boundaries(
+                        p, [boundary], **options) for p in covered_paths)):
                 uncovered.append(boundary)
     gates = (
         (team_cfg.get('mode') != 'dynamic', 'not_dynamic'),

@@ -1,12 +1,18 @@
 import json
 from pathlib import Path
 import shlex
+import sys
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
+scripts_path = str(Path(__file__).resolve().parents[1] / 'scripts')
+if scripts_path not in sys.path:
+    sys.path.insert(0, scripts_path)
+
 from tatai.core.worktree_guard import (
+    _is_shell_syntax_check,
     CANCEL_DEPLOY_CALLBACK_TAG,
     DEPLOY_HANDOFF_TAG,
     MERGE_HANDOFF_TAG,
@@ -380,6 +386,8 @@ class WorktreeGuardTests(unittest.TestCase):
                 result = parse_worktree_deploy_handoff(reply)
                 self.assertEqual(result, {
                     'summary': summary, 'continue_after_deploy': value != '"false"',
+                    'post_verify': [], 'post_verify_auto_close': False,
+                    'post_verify_declared': False, 'explicit_disabled': False,
                     'rejected_reason': '', 'warning': '',
                 })
                 self.assertEqual(extract_worktree_deploy_handoff(reply), summary)
@@ -417,6 +425,8 @@ class WorktreeGuardTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(parse_worktree_deploy_handoff(text), {
                     'summary': '', 'continue_after_deploy': False, 'rejected_reason': '', 'warning': '',
+                    'post_verify': [], 'post_verify_auto_close': False,
+                    'post_verify_declared': False, 'explicit_disabled': False,
                 })
         handoff = f'<{DEPLOY_HANDOFF_TAG}>部署 \x60Tower.app\x60</{DEPLOY_HANDOFF_TAG}>'
         reply = f'示例：\n> {malformed}\n\n已完成修改。\n{handoff}'
@@ -577,6 +587,108 @@ class WorktreeGuardTests(unittest.TestCase):
                 self.assertTrue(result['blocked_command'])
                 self.assertIn('`main`', result['reason'])
                 self.assertIn(str(self.repo), result['reason'])
+
+    def test_shell_syntax_checks_are_allowed_in_isolation(self):
+        commands = (
+            'bash -n ./macos/scripts/install-app.sh',
+            'sh -n ./scripts/deploy-cloud.sh',
+            'zsh -n ./scripts/publish-site.sh',
+            'bash -o noexec ./scripts/deploy-cloud.sh',
+            'bash -vn -- ./macos/scripts/install-app.sh',
+            'bash --noprofile --norc -n ./scripts/deploy-cloud.sh',
+            'bash -n ./scripts/deploy-cloud.sh 2>&1',
+            f'cd {self.worktree_q} && bash -n ./macos/scripts/install-app.sh',
+            'bash -n ./scripts/deploy-cloud.sh && bash -n ./scripts/publish-site.sh',
+            'bash -n ./scripts/deploy-cloud.sh && make test',
+            'LC_ALL=C bash -n ./scripts/deploy-cloud.sh',
+            'dash -n ./scripts/deploy-cloud.sh',
+            'ksh -n ./scripts/deploy-cloud.sh',
+            'bash -n -o pipefail ./scripts/deploy-cloud.sh',
+        )
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertTrue(self.deploy(command)['allow'])
+                self.assertTrue(self.evaluate('Bash', {
+                    'command': command, 'cwd': str(self.worktree),
+                })['allow'])
+
+    def test_shell_syntax_check_does_not_exempt_unsafe_invocations(self):
+        commands = (
+            'bash -n +n ./scripts/deploy-cloud.sh',
+            'bash -n +o noexec ./scripts/deploy-cloud.sh',
+            'bash -o noexec +o noexec ./scripts/deploy-cloud.sh',
+            'bash -nc ./scripts/deploy-cloud.sh',
+            'bash -n -c "./scripts/deploy-cloud.sh"',
+            'bash -n -s ./scripts/deploy-cloud.sh',
+            'bash -ni ./scripts/deploy-cloud.sh',
+            'bash -nl ./scripts/deploy-cloud.sh',
+            'bash --login -n ./scripts/deploy-cloud.sh',
+            'bash --rcfile init.sh -n ./scripts/deploy-cloud.sh',
+            'bash --init-file init.sh -n ./scripts/deploy-cloud.sh',
+            'bash --emulate sh -n ./scripts/deploy-cloud.sh',
+            'BASH_ENV=init.sh bash -n ./scripts/deploy-cloud.sh',
+            'ENV=init.sh sh -n ./scripts/deploy-cloud.sh',
+            'ZDOTDIR=/tmp/z zsh -n ./scripts/deploy-cloud.sh',
+            'SHELLOPTS=xtrace bash -n ./scripts/deploy-cloud.sh',
+            'BASHOPTS=extdebug bash -n ./scripts/deploy-cloud.sh',
+            'GIT_CONFIG_COUNT=1 bash -n ./scripts/deploy-cloud.sh',
+            'LD_PRELOAD=x bash -n ./scripts/deploy-cloud.sh',
+            'DYLD_INSERT_LIBRARIES=x bash -n ./scripts/deploy-cloud.sh',
+            'env bash -n ./scripts/deploy-cloud.sh',
+            'sudo bash -n ./scripts/deploy-cloud.sh',
+            'exec bash -n ./scripts/deploy-cloud.sh',
+            'nohup bash -n ./scripts/deploy-cloud.sh',
+            'command bash -n ./scripts/deploy-cloud.sh',
+            'builtin bash -n ./scripts/deploy-cloud.sh',
+            'bash -n ./scripts/deploy-cloud.sh > out.log',
+            'bash -n ./scripts/deploy-cloud.sh > /Applications/Tower.app/x',
+            'bash -n ./scripts/deploy-cloud.sh "$(make deploy)"',
+            'bash -n "$(make deploy)"',
+            'bash -n ./scripts/deploy-cloud.sh extra',
+            'bash -n ./scripts/deploy-cloud.sh && ./scripts/deploy-cloud.sh',
+            'bash -n ./macos/scripts/build-release-dmg.sh --output-dir /Applications',
+            'source ./scripts/deploy-cloud.sh',
+            '. ./scripts/deploy-cloud.sh',
+            'bash -nf ./scripts/deploy-cloud.sh',
+            'bash --unknown -n ./scripts/deploy-cloud.sh',
+            'bash -no xtrace ./scripts/deploy-cloud.sh extra',
+            'bash -on noexec ./scripts/deploy-cloud.sh',
+        )
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertFalse(self.deploy(command)['allow'])
+                self.assertFalse(evaluate_antigravity_tool_call('Bash', {
+                    'command': command, 'cwd': str(self.worktree),
+                }, repo_root=self.repo, worktree_path=self.worktree)['allow'])
+        command = 'bash -n ' + shlex.quote(str(self.repo / 'scripts/deploy-cloud.sh'))
+        self.assertFalse(self.deploy(command)['allow'])
+        self.assertFalse(evaluate_antigravity_tool_call('Bash', {
+            'command': command, 'cwd': str(self.worktree),
+        }, repo_root=self.repo, worktree_path=self.worktree)['allow'])
+
+    def test_shell_syntax_parser_requires_one_safe_script(self):
+        for args in (
+            [], ['-n'], ['-n', ''], ['-n', '-'], ['-n', '/dev/stdin'],
+            ['-n', '/dev/fd/0'], ['-n', 'script.sh', 'extra'],
+            ['-n', '-o'], ['-n', '-o', 'unknown', 'script.sh'],
+            ['-nr', 'script.sh'], ['-nO', 'script.sh'],
+        ):
+            with self.subTest(args=args):
+                self.assertFalse(_is_shell_syntax_check('bash', args, str(self.worktree)))
+        for program in ('source', '.', 'python'):
+            self.assertFalse(_is_shell_syntax_check(program, ['-n', 'script.sh'], str(self.worktree)))
+        alias = self.worktree / 'stdin-alias'
+        alias.symlink_to('/dev/stdin')
+        self.assertFalse(_is_shell_syntax_check('bash', ['-n', str(alias)], str(self.worktree)))
+        main_alias = self.worktree / 'main-alias'
+        main_alias.symlink_to(self.repo, target_is_directory=True)
+        self.assertFalse(_is_shell_syntax_check(
+            'bash', ['-n', str(main_alias / 'scripts/deploy.sh')], str(self.worktree),
+            repo_root=self.repo, worktree_path=self.worktree,
+        ))
+        for args in (['-n', 'script.sh'], ['-o', 'noexec', 'script.sh'],
+                     ['-n', '-o', 'xtrace', 'script.sh'], ['--posix', '-n', 'script.sh']):
+            self.assertTrue(_is_shell_syntax_check('bash', args, str(self.worktree)))
 
     def test_development_and_read_only_commands_remain_allowed(self):
         for command in (

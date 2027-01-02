@@ -1,5 +1,7 @@
 """Pure structured-contract preservation and delivery ownership predicates."""
 import json
+import os
+import posixpath
 
 _STRUCTURED_KEYS = frozenset({
     'file_boundaries', 'files', 'scope', 'scope_paths', 'verify_commands', 'verify_cmd',
@@ -97,3 +99,50 @@ def should_return_steward_without_delivery(*, steward_active: bool, current_role
     return bool(steward_active and current_role_id and current_role_id == steward_role_id
                 and worktree_expects_delivery and turn_has_code_changes and not has_delivery_tag
                 and not turn_read_only and not is_internal_control_turn)
+
+
+def canonical_boundary_path(value, *, workspace_roots=(), allow_external=False,
+                            realpath_fn=os.path.realpath) -> tuple[str, str]:
+    """Keep workspace-relative and explicitly external identities separate."""
+    value = str(value).strip().strip('`"\'').removesuffix(' (已删除/还原)').strip().strip('`"\'')
+    if not value or any(ch in value for ch in ('\0', '\\', ':')) or '..' in value.split('/'):
+        return '', ''
+    if value.startswith('~/'):
+        value = os.path.expanduser(value)
+        if value.startswith('~'):
+            return '', ''
+    if os.path.isabs(value):
+        try:
+            target = realpath_fn(value)
+            for root in workspace_roots:
+                if not root:
+                    continue
+                base = realpath_fn(root)
+                if os.path.commonpath((base, target)) == base and target != base:
+                    return 'rel', os.path.relpath(target, base).replace(os.sep, '/')
+        except (OSError, ValueError, TypeError):
+            return '', ''
+        return ('ext', target.rstrip('/')) if allow_external and target not in ('', '/') else ('', '')
+    normalized = posixpath.normpath(value)
+    return ('', '') if normalized in ('.', '..') or normalized.startswith('../') else ('rel', normalized)
+
+
+def boundary_path_matches(observed_kind, observed_path, bound_kind, bound_path) -> bool:
+    return (observed_kind == bound_kind and observed_kind in ('rel', 'ext')
+            and (observed_path == bound_path or observed_path.startswith(bound_path + '/')))
+
+
+def path_covered_by_boundaries(path, boundaries, *, workspace_roots=(), allow_external=True,
+                               realpath_fn=os.path.realpath) -> bool:
+    observed = canonical_boundary_path(path, workspace_roots=workspace_roots,
+                                      allow_external=allow_external, realpath_fn=realpath_fn)
+    return any(boundary_path_matches(*observed, *canonical_boundary_path(
+        bound, workspace_roots=workspace_roots, allow_external=allow_external,
+        realpath_fn=realpath_fn)) for bound in boundaries)
+
+
+def is_test_boundary(path):
+    name = posixpath.basename(path)
+    return (path in ('tests', 'test') or path.endswith('/tests')
+            or path.startswith(('tests/', 'test/')) or '/tests/' in path or name.startswith('test_')
+            or '_test.' in name or '.test.' in name or '.spec.' in name)

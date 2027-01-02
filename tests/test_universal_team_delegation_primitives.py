@@ -864,5 +864,86 @@ class StewardContractTests(unittest.TestCase):
         self.assertEqual(json.loads(out['spec_text']), spec)
 
 
+class DualNamespaceBoundaryTests(unittest.TestCase):
+    def test_external_files_directories_and_mixed_workspace_boundaries(self):
+        from tatai.core.orchestration.delegation_runtime import detect_steward_boundary_violation as check
+        external = '/tmp-ext/doc-writing-guard'
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = ['src/owned.py', str(Path(tmp) / 'src/owned.py'),
+                     external + '/hooks.json', external + '/plugin.json', '/tmp-ext/skill.md']
+            bounds = ['src/owned.py', external, '/tmp-ext/skill.md']
+            self.assertEqual(check(paths, bounds, cwd=tmp), [])
+            denied = [external + '-other/hooks.json', '/tmp-ext/skill.md.other',
+                      '/tmp-ext/tests/test_outside.py', '/tmp-ext/.cache/app.py', '/',
+                      '/tmp-ext/../skill.md', '/tmp-ext/skill.md\0', 'src/../owned.py', '.cache/a:b', '.cache/a\\b']
+            self.assertEqual(check(denied, bounds, cwd=tmp), denied)
+
+    def test_home_expansion_and_cleaning_keep_external_identity(self):
+        from tatai.core.orchestration import steward_contract as paths
+        from tatai.core.orchestration.delegation_runtime import detect_steward_boundary_violation as check
+        with patch('os.path.expanduser', side_effect=lambda p: p.replace('~', '/tmp-ext/home', 1)):
+            self.assertEqual(check(['/tmp-ext/home/skill.md'], ['~/skill.md']), [])
+            self.assertEqual(check(['~/skill.md'], ['/tmp-ext/home/skill.md']), [])
+            self.assertEqual(check(['~/.cache/log'], ['src']), ['~/.cache/log'])
+            self.assertEqual(paths.canonical_boundary_path(' `"~/skill.md" (已删除/还原)` ',
+                                                           allow_external=True),
+                             ('ext', '/tmp-ext/home/skill.md'))
+        with patch('os.path.expanduser', side_effect=lambda p: p):
+            self.assertEqual(paths.canonical_boundary_path('~/skill.md', allow_external=True), ('', ''))
+        for value in ('', '.', '/', '../x', '/a/../x', 'a:b', 'a\\b', 'a\0b'):
+            self.assertEqual(paths.canonical_boundary_path(value, allow_external=True), ('', ''))
+        self.assertFalse(paths.boundary_path_matches('ext', '/x', 'rel', '/x'))
+        self.assertFalse(paths.boundary_path_matches('ext', '/x-other/a', 'ext', '/x'))
+        self.assertEqual(paths.canonical_boundary_path('/tmp-ext/a'), ('', ''))
+
+    def test_symlinks_cannot_acquire_test_cache_or_directory_authority(self):
+        from tatai.core.orchestration.delegation_runtime import detect_steward_boundary_violation as check
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'workspace'
+            root.mkdir()
+            (root / 'linked').symlink_to('/tmp-ext/outside', target_is_directory=True)
+            for suffix in ('tests/test_outside.py', '.cache/log'):
+                for path in (str(root / 'linked' / suffix), 'linked/' + suffix):
+                    self.assertEqual(check([path], ['src', 'linked'], cwd=str(root)), [path])
+        mapping = {'/tmp-ext/guard/link.py': '/tmp-ext/outside/file.py'}
+        with patch('tatai.core.orchestration.delegation_runtime.os.path.realpath',
+                   side_effect=lambda p: mapping.get(p, p)):
+            self.assertEqual(check(['/tmp-ext/guard/link.py'], ['/tmp-ext/guard']),
+                             ['/tmp-ext/guard/link.py'])
+
+    def test_contract_sources_and_handoff_preserve_external_coverage(self):
+        from tatai.core.orchestration.delegation_runtime import (
+            extract_spec_contract, resolve_steward_contract, evaluate_auto_handoff_steward as evaluate)
+        external = '/tmp-ext/doc-writing-guard'
+        spec = dict(file_boundaries=['src/a.py', external, '/tmp-ext/tests/test_outside.py'],
+                    verify_commands=['run'])
+        encoded = json.dumps(spec)
+        self.assertEqual(extract_spec_contract(encoded), spec)
+        self.assertEqual(extract_spec_contract('文件边界：' + external + '\n验收命令：run'),
+                         dict(file_boundaries=[external], verify_commands=['run']))
+        for source in (dict(locked_spec=encoded), dict(published_spec={'spec': spec}),
+                       dict(wave_file_boundaries=spec['file_boundaries'], wave_verify_commands=['run']),
+                       dict(blackboard={'contract': encoded})):
+            self.assertEqual(resolve_steward_contract(**source)[0], spec)
+        args = dict(MilestonePolicyPrimitivesTests().handoff_args(), locked_spec=encoded)
+        result = evaluate(**args, covered_paths=['src', external + '/hooks.json'])
+        self.assertEqual(result['uncovered_boundaries'], ['/tmp-ext/tests/test_outside.py'])
+        self.assertTrue(evaluate(**args, covered_paths=['src', external + '/plugin.json',
+                                                     '/tmp-ext/tests/test_outside.py'])['allowed'])
+        self.assertFalse(evaluate(**args, covered_paths=['src', external + '-other/hooks.json'])['allowed'])
+
+    def test_namespace_coverage_and_workspace_aliases(self):
+        from tatai.core.orchestration import steward_contract as paths
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'repo'
+            root.mkdir()
+            alias = Path(tmp) / 'alias'
+            alias.symlink_to(root, target_is_directory=True)
+            self.assertTrue(paths.path_covered_by_boundaries(str(alias / 'src/a.py'), ['src'],
+                                                            workspace_roots=[str(root)]))
+            self.assertFalse(paths.path_covered_by_boundaries('/tmp-ext/tests/a.py', ['tests']))
+            self.assertTrue(paths.path_covered_by_boundaries('/tmp-ext/tests/a.py', ['/tmp-ext/tests']))
+
+
 if __name__ == '__main__':
     unittest.main()

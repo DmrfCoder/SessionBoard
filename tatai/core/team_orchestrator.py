@@ -9635,7 +9635,7 @@ def _execute_role_attempt(
         **_role_routing_metadata(role, phase_label),
         'changed_files': changed_files,
         **({'boundary_observed_files': teams.canonicalize_workspace_paths(
-            list(trajectory.get('edited_paths') or ()), cwd=cwd)}
+            [*(trajectory.get('edited_paths') or ()), *(trajectory.get('external_edited_paths') or ())], cwd=cwd)}
            if not step_is_read_only and norm_scope_paths else {}),
         **({'scoped_changed_files': scoped_changed_files} if scoped_changed_files is not None else {}),
         **({'external_changed_files': external_changed_files} if external_changed_files else {}),
@@ -14089,7 +14089,7 @@ def _chunk_boundary_evidence(result, *, repair_cwd, gate_cwd, isolated_slice, si
     meta = result.get('reply_meta') or {}
     roots = (repair_cwd, gate_cwd)
     def normalize(paths):
-        return [delegation_runtime._path(p, workspace_roots=roots) or p for p in paths]
+        return [delegation_runtime._path(p, workspace_roots=roots, allow_external=True) or p for p in paths]
     direct = normalize(meta.get('boundary_observed_files') or ())
     local = normalize(uncommitted) if isolated_slice else []
     shared, commits = ([] if isolated_slice else normalize(uncommitted)), []
@@ -15298,7 +15298,11 @@ def _run_dynamic_flow(
             violations = delegation_runtime.detect_steward_boundary_violation(
                 observed, boundaries, cwd=repair_cwd, workspace_roots=(repair_cwd, gate_cwd))
             if violations:
-                result.setdefault('reply_meta', {}).update(step_status='failed', chunk_boundary_violation=list(dict.fromkeys(violations)))
+                unique_violations = list(dict.fromkeys(violations))
+                result.setdefault('reply_meta', {}).update(step_status='failed', chunk_boundary_violation=unique_violations)
+                runtime_bridge.mark_node_boundary_violation(
+                    result.get('orchestration_run_id') or role.get('_orch_run_id'),
+                    result.get('orchestration_node_id'), unique_violations)
             outcome = _objective_verification_outcome(result)
             excluded = _chunk_repair_excluded(result)
             if outcome == 'failed' and boundaries and not excluded:
@@ -15319,11 +15323,14 @@ def _run_dynamic_flow(
                 if _settle_parent_on_exit and parent_node_id:
                     meta = result.get('reply_meta') or {}
                     raw_status = meta.get('step_status') or result.get('status') or 'ok'
-                    status = 'failed' if violations or outcome == 'failed' or raw_status in ('failed', 'blocked') else (
-                        'running' if raw_status == 'waiting' else 'completed')
+                    status = ('failed' if violations else 'blocked' if raw_status == 'blocked' else
+                              'failed' if outcome == 'failed' or raw_status == 'failed' else
+                              'running' if raw_status == 'waiting' else 'completed')
+                    error = meta.get('worker_error') or (
+                        'chunk_boundary_violation: ' + ', '.join(map(str, unique_violations))[:300] if violations else '')
                     runtime_bridge.settle_parent_chunk_node(result.get('orchestration_run_id') or role.get('_orch_run_id'),
                         parent_node_id, status=status, summary=result.get('clean_reply') or '',
-                        verdict=result.get('verdict') or '', error=str(meta.get('worker_error') or ''))
+                        verdict=result.get('verdict') or '', error=str(error))
                 return result
             _commit_role_reply(board, root_sid, role, result)
             _accumulate_stage_usage([result])
@@ -15535,8 +15542,18 @@ def _run_dynamic_flow(
                     p.removesuffix(_DELETION_SUFFIX) if isinstance(p, str) else p for p in direct_changes
                 ], cwd=gate_cwd))
             if steward_state.get('active') and current_role['id'] == steward_state.get('role_id'):
+                steward_status = str(step_meta.get('structured_step_status') or step_meta.get('step_status') or res.get('status') or '').strip().lower()
                 violations = delegation_runtime.detect_steward_boundary_violation(
-                    res.get('changed_files') or step_meta.get('changed_files') or [], steward_state.get('file_boundaries') or [], cwd=gate_cwd)
+                    list(dict.fromkeys([*(res.get('changed_files') or step_meta.get('changed_files') or ()),
+                                        *(res.get('external_changed_files') or ()),
+                                        *(step_meta.get('external_changed_files') or ())])),
+                    steward_state.get('file_boundaries') or [], cwd=gate_cwd)
+                if violations:
+                    unique_violations = list(dict.fromkeys(violations))
+                    step_meta.update(step_status='failed', chunk_boundary_violation=unique_violations)
+                    runtime_bridge.mark_node_boundary_violation(
+                        res.get('orchestration_run_id') or f"{root_sid}:{root_req_id or 'current'}",
+                        res.get('orchestration_node_id'), unique_violations)
                 senior_ids = {rid for rid in (steward_state.get('granted_by'), coord_id)
                               if rid and rid != current_role['id']}
                 explicit_up = any(item[0].get('id') in senior_ids or (item[7] or {}).get('escalate')
@@ -15548,7 +15565,6 @@ def _run_dynamic_flow(
                 blocking = _blocking_async_review(root_sid, cwd=gate_cwd, turn_start_seq=turn_start_seq,
                     current_turn_files=[*turn_written_files, *turn_dispatched_code_scopes], base_ref=worktree_base_ref)
                 teams.update_team_state(root_sid, execution_steward=dict(steward_state, rework_failures=failures))
-                steward_status = str(step_meta.get('structured_step_status') or step_meta.get('step_status') or res.get('status') or '').strip().lower()
                 reason = ('领班显式声明阻塞' if steward_status == 'blocked' or res.get('blocked_escalations') else
                           '领班显式声明执行失败' if steward_status == 'failed' and not res.get('delegations') else
                           '后台异构审查发现实锤 P0/P1 阻塞缺陷' if blocking else '越界生产文件' if violations else
@@ -16910,9 +16926,9 @@ def _run_dynamic_flow(
                 t1 = time.time()
                 sub_meta = sub_res.get('reply_meta') or {}
                 st = sub_meta.get('step_status') or ('failed' if sub_meta.get('worker_error') else 'ok')
-                if st in ('waiting', 'canceled', 'cancelled', 'timeout'):
+                if sub_meta.get('chunk_boundary_violation') or sub_meta.get('worker_error') or st in ('waiting', 'canceled', 'cancelled', 'timeout'):
                     st = 'failed'
-                if (_receipts_have_failure_signal([{'text': sub_res.get('clean_reply'), 'meta': sub_meta}])
+                if st != 'blocked' and (_receipts_have_failure_signal([{'text': sub_res.get('clean_reply'), 'meta': sub_meta}])
                         or _objective_verification_outcome(sub_res) == 'failed'
                         or (sub_res.get('verdict') or sub_meta.get('verdict')) in ('REVISE', 'ALERT')):
                     st = 'failed'
@@ -16946,7 +16962,7 @@ def _run_dynamic_flow(
                     else (tm.get('usage') if isinstance(tm.get('usage'), dict) else {})
                 )
                 return {
-                    'status': 'failed' if st in ('failed', 'blocked') else 'completed',
+                    'status': 'blocked' if st == 'blocked' else ('failed' if st == 'failed' else 'completed'),
                     'summary': sub_res.get('clean_reply') or '',
                     'verdict': sub_res.get('verdict') or sub_meta.get('verdict') or '',
                     'usage': dict(usage),
@@ -16966,7 +16982,7 @@ def _run_dynamic_flow(
                 max_workers=max(2, min(4, len(nodes_spec))),
                 cancel_event=stop_event,
             )
-            wave_failed = bool(dag_outcome.get('failed_node_ids') or dag_outcome.get('canceled_node_ids'))
+            wave_failed = bool(dag_outcome.get('failed_node_ids') or dag_outcome.get('blocked_node_ids') or dag_outcome.get('canceled_node_ids'))
             for failed_id in dag_outcome.get('failed_node_ids') or []:
                 if failed_id not in dag_sub_results:
                     failed_result = (dag_outcome.get('results') or {}).get(failed_id) or {}
@@ -16976,10 +16992,20 @@ def _run_dynamic_flow(
                         reply_meta={'worker_error': True, 'step_status': 'failed', 'permission_mode': failed_role.get('permission_mode')})
                     _commit_role_reply(board, root_sid, failed_role, failure)
                     feedback_blocks.append(_format_delegation_feedback(failed_role, failure, slice_label=dag_item_map[failed_id][0]))
+            for blocked_id in dag_outcome.get('blocked_node_ids') or []:
+                if blocked_id not in dag_sub_results:
+                    blocked_result = (dag_outcome.get('results') or {}).get(blocked_id) or {}
+                    blocked_role = dag_item_map[blocked_id][1][0]
+                    summary = str(blocked_result.get('summary') or blocked_result.get('error') or '上游执行阻塞且缺少有效回执')
+                    blocked = dict(clean_reply=summary, raw_reply=summary, changed_files=[], verdict=None, seq=None,
+                        reply_meta={'step_status': 'blocked', 'permission_mode': blocked_role.get('permission_mode')})
+                    _commit_role_reply(board, root_sid, blocked_role, blocked)
+                    feedback_blocks.append(_format_delegation_feedback(blocked_role, blocked, slice_label=dag_item_map[blocked_id][0]))
             teams.append_ledger_entry(root_sid, 'system', '依赖链执行统计', meta={
                 'kind': 'dag_execution_summary', 'node_count': len(nodes_spec),
                 'dep_edge_count': sum(len(n['deps']) for n in nodes_spec),
                 'targeted_handoff_count': sum(bool(n['deps']) and n['node_id'] in dag_sub_results for n in nodes_spec),
+                'blocked_count': len(dag_outcome.get('blocked_node_ids') or ()),
                 'canceled_count': len(dag_outcome.get('canceled_node_ids') or ())})
             integration = dag_outcome.get('integration')
             integration_ok = integration is None or (integration.get('ok', False) if isinstance(integration, dict) else integration.ok)
@@ -18438,18 +18464,22 @@ def _run_post_deploy_verify_chain(board, root_sid, cfg, roles, instruction, payl
             failed = (delegation_runtime._result_failed(result, allow_audit_artifacts=True) or bool(result.get('delegations') or result.get('control_intents'))
                       or (result.get('reply_meta') or {}).get('step_status') == 'waiting' or result.get('async_handoff')
                       or item['mode'] == 'review' and (result.get('verdict') or (result.get('reply_meta') or {}).get('verdict')) not in ('PASS', 'CLEAN'))
+            meta = result.get('reply_meta') or {}
+            blocked = ((meta.get('structured_step_status') or meta.get('step_status') or result.get('status')) == 'blocked'
+                       and not meta.get('worker_error') and not result.get('worker_error')
+                       and (result.get('verdict') or meta.get('verdict')) not in ('REVISE', 'ALERT'))
             with lock:
                 completed[node.node_id] = (role, item['brief'], {}, label, result)
                 receipts.append(dict(id=label, role=role, result=result))
-                passed += int(not failed)
-            return {'status': 'failed' if failed else 'completed', 'summary': result.get('clean_reply') or '',
+                passed += int(not failed and not blocked)
+            return {'status': 'blocked' if blocked else ('failed' if failed else 'completed'), 'summary': result.get('clean_reply') or '',
                     'verdict': result.get('verdict') or '', 'outputs': {'result': result}}
         specs = [dict(node_id=ids[n['id']], deps=[ids[d] for d in n['depends_on']], role_id=n['role']['id'],
                       task_kind=n['mode'], side_effect_class='read_only_idempotent') for n in nodes]
         with closing(runtime_bridge._store()) as store:
             for item in nodes:
                 prior = store.get_node(ids[item['id']])
-                if prior is not None and prior.receipt is not None and prior.status.value in ('completed', 'failed', 'canceled'):
+                if prior is not None and prior.receipt is not None and prior.status.value in ('completed', 'failed', 'blocked', 'canceled'):
                     result = prior.receipt.outputs.get('result') or {'clean_reply': prior.receipt.summary,
                         'reply_meta': {'step_status': prior.status.value}, 'verdict': prior.receipt.verdict}
                     completed[prior.node_id] = (item['role'], item['brief'], {}, item['id'], result)

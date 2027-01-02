@@ -29,6 +29,7 @@ class NodeStatus(str, Enum):
     INTEGRATING = "integrating"
     COMPLETED = "completed"
     FAILED = "failed"
+    BLOCKED = "blocked"
     CANCELED = "canceled"
     PAUSED_NEEDS_HUMAN = "paused_needs_human"
 

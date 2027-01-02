@@ -1272,7 +1272,12 @@ class OrchestrationIntegrationTests(unittest.TestCase):
                 self.assertNotIn('child', executed)
                 self.assertNotIn('grandchild', executed)
                 self.assertEqual(len(results), 1, diagnostics)
-                self.assertEqual(len(results[0]['failed_node_ids']), 1)
+                if status == 'failed':
+                    self.assertEqual(len(results[0]['failed_node_ids']), 1)
+                    self.assertEqual(results[0]['blocked_node_ids'], [])
+                else:
+                    self.assertEqual(results[0]['failed_node_ids'], [])
+                    self.assertEqual(len(results[0]['blocked_node_ids']), 1)
                 active = next(i for i, cp in enumerate(saved) if cp.get('pending_instruction') == 'bad')
                 after = saved[active + 1:]
                 self.assertTrue(after)
@@ -1281,8 +1286,12 @@ class OrchestrationIntegrationTests(unittest.TestCase):
                     self.assertNotIn(cp.get('pending_instruction'), ('child', 'grandchild'))
                     self.assertEqual(cp.get('dynamic_remaining_delegations', []), [])
                 with closing(self.store()) as store:
-                    failed = store.get_node(results[0]['failed_node_ids'][0])
-                    self.assertEqual(failed.status, NodeStatus.FAILED)
+                    if status == 'failed':
+                        failed = store.get_node(results[0]['failed_node_ids'][0])
+                        self.assertEqual(failed.status, NodeStatus.FAILED)
+                    else:
+                        blocked = store.get_node(results[0]['blocked_node_ids'][0])
+                        self.assertEqual(blocked.status, NodeStatus.BLOCKED)
                     canceled = [node for node in store.list_nodes(results[0]['run_id'])
                                 if node.status == NodeStatus.CANCELED]
                     self.assertEqual(len(canceled), 2)
@@ -2008,8 +2017,33 @@ class OrchestrationIntegrationTests(unittest.TestCase):
             'kind': 'async_review_alert', 'severity': 'P0', 'status': 'open'})
         self.assertFalse(bridge.check_auto_merge_delivery_gate(self.sid)[0])
 
+    def test_boundary_violation_corrects_completed_node_and_preserves_outputs(self):
+        from tatai.core.orchestration.contracts import StepReceipt
+        with closing(self.store()) as store:
+            store.add_nodes(self.run_id, [
+                TaskNode('completed', status=NodeStatus.COMPLETED,
+                         receipt=StepReceipt('completed', outputs={'status': 'ok', 'proof': ['saved']})),
+                TaskNode('dependent', deps=['completed'])])
+        node = bridge.mark_node_boundary_violation(self.run_id, 'completed', ['outside.py'])
+        self.assertEqual((node.status, node.receipt.status), (NodeStatus.FAILED, NodeStatus.FAILED))
+        self.assertEqual(node.receipt.outputs, {'status': 'ok', 'proof': ['saved']})
+        self.assertEqual(node.error, 'chunk_boundary_violation: outside.py')
+        with closing(self.store()) as store:
+            self.assertEqual(store.get_node('dependent').status, NodeStatus.CANCELED)
+            self.assertNotEqual(store.get_run(self.run_id).delivery_state, DeliveryState.VERIFIED_DELIVERABLE)
+            self.assertTrue(any(e.event_kind == 'node_boundary_violation'
+                                for e in store.list_events(self.run_id)))
+        self.assertIsNone(bridge.mark_node_boundary_violation('foreign', 'completed', ['bad']))
+        self.assertIsNone(bridge.mark_node_boundary_violation(self.run_id, 'missing', ['bad']))
+        with closing(self.store()) as store:
+            store.add_nodes(self.run_id, [TaskNode('no-receipt', status=NodeStatus.COMPLETED)])
+        node = bridge.mark_node_boundary_violation(self.run_id, 'no-receipt', ['x' * 400])
+        self.assertEqual(node.receipt.node_id, 'no-receipt')
+        self.assertEqual(node.receipt.status, NodeStatus.FAILED)
+        self.assertEqual(len(node.error), len('chunk_boundary_violation: ') + 300)
+
     def test_worker_waiting_and_blocked_never_pause_global_run(self):
-        for status, expected in [('waiting', NodeStatus.RUNNING), ('blocked', NodeStatus.FAILED)]:
+        for status, expected in [('waiting', NodeStatus.RUNNING), ('blocked', NodeStatus.BLOCKED)]:
             dispatched = self.invoke('tower_dispatch_tasks', {'tasks': [self.task()]})
             nid = dispatched['accepted_node_ids'][0]
             env = bridge.begin_step_control_session(self.sid, 'coder', is_coordinator=False, node_id=nid)
@@ -2211,13 +2245,14 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         def step(board, root_sid, team_cfg, role, root_req_id=None, scope_paths=None):
             return {'reply_meta': {'step_status': role['status']}, 'clean_reply': 'progress',
                     'changed_files': ['bounded.py'] if role.get('changed') else [], 'verdict': None}
-        for status, expected in [('waiting', NodeStatus.RUNNING), ('blocked', NodeStatus.FAILED)]:
+        for status, expected in [('waiting', NodeStatus.RUNNING), ('blocked', NodeStatus.BLOCKED)]:
             rid = 'mapped-' + status
             result = step(self.board, self.sid, self.cfg,
                           {'id': 'coder', 'action_mode': 'code', 'status': status}, root_req_id=rid)
             with closing(self.store()) as store:
                 run = store.get_run(result['orchestration_run_id'])
                 self.assertEqual(store.list_nodes(run.run_id)[0].status, expected)
+                self.assertEqual(result['orchestration_node_id'], store.list_nodes(run.run_id)[0].node_id)
                 self.assertNotEqual(run.delivery_state, DeliveryState.PAUSED_NEEDS_HUMAN)
         from tatai.core.orchestration.contracts import StepReceipt
         run_id = self.sid + ':write-after-review'

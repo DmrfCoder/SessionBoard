@@ -20,7 +20,7 @@ from .contracts import (
     TaskNode,
 )
 
-_TERMINAL = {NodeStatus.COMPLETED, NodeStatus.FAILED, NodeStatus.CANCELED}
+_TERMINAL = {NodeStatus.COMPLETED, NodeStatus.FAILED, NodeStatus.BLOCKED, NodeStatus.CANCELED}
 _TELEMETRY_KEYS = (
     "started_at",
     "finished_at",
@@ -38,7 +38,7 @@ _STATUS_MAP = {
     "ok": NodeStatus.COMPLETED,
     "completed": NodeStatus.COMPLETED,
     "failed": NodeStatus.FAILED,
-    "blocked": NodeStatus.FAILED,
+    "blocked": NodeStatus.BLOCKED,
     "canceled": NodeStatus.CANCELED,
     "cancelled": NodeStatus.CANCELED,
     "paused_needs_human": NodeStatus.PAUSED_NEEDS_HUMAN,
@@ -53,6 +53,7 @@ class DagExecutionResult:
     node_results: dict[str, Any] = field(default_factory=dict)
     completed_node_ids: list[str] = field(default_factory=list)
     failed_node_ids: list[str] = field(default_factory=list)
+    blocked_node_ids: list[str] = field(default_factory=list)
     canceled_node_ids: list[str] = field(default_factory=list)
     merged_files: list[str] = field(default_factory=list)
     conflicts: list[str] = field(default_factory=list)
@@ -312,7 +313,7 @@ def _settle_node(store, node_id: str, out: Any, t0: float, t1: float) -> NodeSta
                              if key in ('started_at', 'finished_at')}
         if existing.receipt is not None:
             final_status = existing.status if existing.status in _TERMINAL else status
-            if existing.status == NodeStatus.COMPLETED and status in (NodeStatus.FAILED, NodeStatus.CANCELED):
+            if existing.status == NodeStatus.COMPLETED and status in (NodeStatus.FAILED, NodeStatus.BLOCKED, NodeStatus.CANCELED):
                 final_status = status
             if final_status != existing.status or existing.status not in _TERMINAL:
                 telem_updates["status"] = final_status
@@ -451,7 +452,7 @@ def execute_dag(
     target_set = None if target_node_ids is None else set(target_node_ids)
     if target_set is not None:
         _cancel_superseded_pending(store, run_id, target_set)
-    completed_ids, failed_ids = [], []
+    completed_ids, failed_ids, blocked_ids = [], [], []
     canceled_ids: list[str] = []
     node_results: dict[str, Any] = {}
     timeline: list[dict[str, Any]] = []
@@ -475,7 +476,7 @@ def execute_dag(
                     by_id = {n.node_id: n for n in nodes}
                     running_ids = {nid for nid, _, _ in inflight.values()}
                     for ready in state_machine.select_ready_nodes(store, run_id):
-                        if ready.node_id in running_ids or (target_set is not None and ready.node_id not in target_set):
+                        if ready.node_id in running_ids or set(ready.deps) & running_ids or (target_set is not None and ready.node_id not in target_set):
                             continue
                         can_launch, node_cwd = _resolve_node_cwd(ready, by_id, ctx, workspace_cwd)
                         if not can_launch:
@@ -527,6 +528,8 @@ def execute_dag(
                             ctx.slice_changed_files[nid] = list(sr.changed_files)
                     elif final_status == NodeStatus.CANCELED:
                         _append_unique(canceled_ids, [nid])
+                    elif final_status == NodeStatus.BLOCKED:
+                        blocked_ids.append(nid)
                     else:
                         failed_ids.append(nid)
                 _record_upstream_cancellations(store, run_id, canceled_ids, target_set)
@@ -541,11 +544,9 @@ def execute_dag(
         _cleanup_cow_context(ctx)
     integration = ctx.integration
     return DagExecutionResult(
-        run_status=final_run.status,
-        delivery_state=final_run.delivery_state,
-        node_results=node_results,
-        completed_node_ids=completed_ids,
-        failed_node_ids=failed_ids,
+        run_status=final_run.status, delivery_state=final_run.delivery_state, node_results=node_results,
+        completed_node_ids=completed_ids, failed_node_ids=failed_ids,
+        blocked_node_ids=blocked_ids,
         canceled_node_ids=canceled_ids,
         merged_files=list(ctx.merged_files),
         conflicts=list(integration.conflicts) if integration and not integration.ok else [],

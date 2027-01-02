@@ -72,6 +72,50 @@ class DagExecutorTests(unittest.TestCase, _GitFixtureMixin):
     def _new_run(self, run_id: str = "run-1") -> None:
         self.store.create_run(RunRecord(run_id, "root-1", coordinator_role="lead"))
 
+    def test_blocked_write_prunes_dependents_and_merges_independent_sibling(self):
+        repo = self._init_repo(self.root)
+        self._new_run('blocked-dag')
+        self.store.add_nodes('blocked-dag', [
+            TaskNode('blocked', scope=['bad.txt'], side_effect_class=SideEffectClass.LOCAL_ISOLATED_WRITE),
+            TaskNode('sibling', scope=['good.txt'], side_effect_class=SideEffectClass.LOCAL_ISOLATED_WRITE),
+            TaskNode('child', deps=['blocked']),
+            TaskNode('grandchild', deps=['child']),
+        ])
+        executed = []
+        def runner(node, cwd=''):
+            executed.append(node.node_id)
+            if node.node_id == 'blocked':
+                Path(cwd, 'bad.txt').write_text('discard')
+                # A premature inner completion must be corrected by the outer result.
+                self.store.update_node(node.node_id, status=NodeStatus.COMPLETED,
+                                       receipt=StepReceipt(node.node_id, outputs={'evidence': 'keep'}))
+                return {'status': 'blocked', 'summary': 'missing prerequisite'}
+            Path(cwd, 'good.txt').write_text('deliver')
+            return {'status': 'ok'}
+        result = execute_dag(self.store, 'blocked-dag', runner, workspace_cwd=str(repo))
+        self.assertEqual(result.blocked_node_ids, ['blocked'])
+        self.assertEqual(result.failed_node_ids, [])
+        self.assertEqual(result.completed_node_ids, ['sibling'])
+        self.assertEqual(set(result.canceled_node_ids), {'child', 'grandchild'})
+        self.assertEqual(set(executed), {'blocked', 'sibling'})
+        self.assertFalse((repo / 'bad.txt').exists())
+        self.assertEqual((repo / 'good.txt').read_text(), 'deliver')
+        node = self.store.get_node('blocked')
+        self.assertEqual((node.status, node.receipt.status), (NodeStatus.BLOCKED, NodeStatus.BLOCKED))
+        self.assertEqual(node.error, '')
+        self.assertEqual(node.receipt.outputs, {'evidence': 'keep'})
+
+    def test_structured_dag_returns_blocked_separately_and_not_ok(self):
+        result = runtime_bridge.execute_structured_dag(
+            'structured-blocked', [TaskNode('b'), TaskNode('child', deps=['b']), TaskNode('sibling')],
+            lambda node: {'status': 'blocked' if node.node_id == 'b' else 'ok'},
+            data_dir=self.root, enable_cow_parallel_write=False)
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['blocked_node_ids'], ['b'])
+        self.assertEqual(result['failed_node_ids'], [])
+        self.assertEqual(result['canceled_node_ids'], ['child'])
+        self.assertEqual(result['completed_node_ids'], ['sibling'])
+
     def test_new_wave_settles_old_orphans_before_cow_and_keeps_terminal_nodes(self):
         self._new_run("waves")
         self.store.add_nodes("waves", [

@@ -447,7 +447,7 @@ class SubmissionTaskScopeTests(unittest.TestCase):
                 self.assertEqual(node.receipt.verdict, stored)
 
     def test_invoke_control_allows_failed_or_pending_review_without_verdict(self):
-        for status, stored in (('failed', NodeStatus.FAILED), ('blocked', NodeStatus.FAILED),
+        for status, stored in (('failed', NodeStatus.FAILED), ('blocked', NodeStatus.BLOCKED),
                                ('waiting', NodeStatus.RUNNING)):
             with self.subTest(status=status):
                 result, node = self.invoke_submission('review', status=status)

@@ -2100,5 +2100,216 @@ class WiringEvidenceTests(unittest.TestCase):
         self.assertEqual(engine._objective_verification_outcome(result), '')
 
 
+class MilestoneTwoWiringE2ETests(RuntimeSandbox, unittest.TestCase):
+    """Real control receipts and persisted nodes, with only the host mocked."""
+
+    install_controlled = ControlledScopeE2ETests.install_controlled
+    flow = ControlledScopeE2ETests.flow
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(engine, '_maybe_schedule_async_code_review', return_value=None))
+
+    def invoke_result(self, status='ok'):
+        env = engine.runtime_bridge.current_control_env()
+        response = engine.runtime_bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'],
+            'tower_submit_result', dict(status=status, summary='结构化回执',
+                verification=dict(command='test block', exit_code=1 if status == 'blocked' else 0)))
+        self.assertTrue(response['ok'], response)
+
+    def test_mcp_blocked_stays_blocked_in_dag_and_chunk_parent(self):
+        for dag in (False, True):
+            with self.subTest(dag=dag):
+                self.install_controlled()
+                self.install_config(dict(self.cfg, auto_steward_handoff=True))
+                issued, calls, outcomes = False, [], []
+                def worker(role, prompt, instruction):
+                    nonlocal issued
+                    calls.append(role['id'])
+                    if role['id'] == 'lead':
+                        if issued: return '核对阻塞。<tower-no-proposal/>', None
+                        issued = True
+                        tasks = [dict(id='build', target_role='builder', task_kind='code',
+                            side_effect_class='local_isolated_write', brief='实现', scope_paths=['src/a.py'])]
+                        if dag:
+                            tasks.append(dict(id='check', target_role='sensor', task_kind='ops',
+                                side_effect_class='read_only_idempotent', brief='检查', depends_on=['build']))
+                        env = engine.runtime_bridge.current_control_env()
+                        reply = engine.runtime_bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'],
+                            'tower_dispatch_tasks', dict(tasks=tasks))
+                        self.assertTrue(reply['ok'], reply)
+                        return '已派单', None
+                    self.invoke_result('blocked')
+                    return '依赖阻塞', None
+                original = engine.runtime_bridge.execute_structured_dag
+                def execute(*args, **kwargs):
+                    result = original(*args, **kwargs)
+                    outcomes.append(result)
+                    return result
+                with patch.object(engine.runtime_bridge, 'execute_structured_dag', side_effect=execute):
+                    self.flow(worker, 'blocked-' + str(dag))
+                self.assertEqual(calls.count('builder'), 1, calls)
+                self.assertNotIn('sensor', calls)
+                with closing(engine.runtime_bridge._store()) as store:
+                    run = engine.runtime_bridge._latest_run(store, self.sid)
+                    nodes = store.list_nodes(run.run_id)
+                    builders = [n for n in nodes if n.role_id == 'builder']
+                    self.assertTrue(builders)
+                    for node in builders:
+                        self.assertEqual(node.status.value, 'blocked', node.to_dict())
+                        self.assertEqual(node.receipt.status.value, 'blocked')
+                    if dag:
+                        self.assertTrue(outcomes[-1]['blocked_node_ids'], outcomes)
+                        self.assertEqual(outcomes[-1]['failed_node_ids'], [])
+                        downstream = next(n for n in nodes if n.role_id == 'sensor')
+                        self.assertEqual(downstream.status.value, 'canceled')
+                        self.assertTrue(downstream.error.startswith('upstream_blocked:'), downstream.to_dict())
+                entries = teams.list_ledger_entries(self.sid)
+                builder_entries = [e for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == 'builder']
+                self.assertEqual(builder_entries[-1]['meta']['step_status'], 'blocked')
+                self.assertEqual(builder_entries[-1]['meta']['repair_round'], 0)
+                self.assertFalse(any(e['meta'].get('kind') == 'chunk_self_repair_attempt' for e in entries))
+                self.assertFalse(any(e['meta'].get('auto_steward_handoff') for e in entries))
+                if dag:
+                    summary = next(e['meta'] for e in entries if e['meta'].get('kind') == 'dag_execution_summary')
+                    self.assertEqual(summary['blocked_count'], 1)
+
+    def test_mcp_external_authorization_and_true_boundary_writeback(self):
+        for variant in ('external_file', 'external_directory', 'workspace_violation', 'external_violation'):
+            with self.subTest(variant=variant):
+                self.install_controlled()
+                external = self.workspace.parent / 'external'
+                external.mkdir(exist_ok=True)
+                target = (self.workspace / 'forbidden.py' if variant == 'workspace_violation' else
+                          external / ('child.py' if variant == 'external_directory' else 'file.py'))
+                scopes = ([str(external)] if variant == 'external_directory' else
+                          [str(target)] if variant == 'external_file' else ['src/a.py'])
+                issued, snapshots, edited, outcomes = False, [], [], []
+                def worker(role, prompt, instruction):
+                    nonlocal issued
+                    if role['id'] == 'lead':
+                        if issued: return '核对完成。<tower-no-proposal/>', None
+                        issued = True
+                        env = engine.runtime_bridge.current_control_env()
+                        response = engine.runtime_bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'],
+                            'tower_dispatch_tasks', dict(tasks=[dict(id='build', target_role='builder',
+                                task_kind='code', side_effect_class='local_isolated_write', brief='实现', scope_paths=scopes),
+                                dict(id='check', target_role='sensor', task_kind='ops',
+                                     side_effect_class='read_only_idempotent', brief='核验', depends_on=['build'])]))
+                        self.assertTrue(response['ok'], response)
+                        return '已派单', None
+                    if role['id'] == 'builder':
+                        target.write_text('value = 1\n')
+                        edited.append(str(target))
+                    self.invoke_result()
+                    return '完成', None
+                original = engine._execute_role_step
+                def step(*args, **kwargs):
+                    result = original(*args, **kwargs)
+                    if args[3]['id'] == 'builder': snapshots.append(result)
+                    return result
+                original_dag = engine.runtime_bridge.execute_structured_dag
+                def dag(*args, **kwargs):
+                    result = original_dag(*args, **kwargs)
+                    outcomes.append(result)
+                    return result
+                with patch.object(engine.team_policy, 'is_ephemeral_temp_path', return_value=False), \
+                        patch.object(runtime, '_is_ephemeral_boundary_path', return_value=False), \
+                        patch.object(engine, 'inspect_step_tool_trajectory', side_effect=lambda *a, **k:
+                            dict(edited_paths=edited if variant == 'workspace_violation' else [],
+                                 external_edited_paths=edited if variant != 'workspace_violation' else [])), \
+                        patch.object(engine, '_execute_role_step', side_effect=step), \
+                        patch.object(engine.runtime_bridge, 'execute_structured_dag', side_effect=dag):
+                    self.flow(worker, variant)
+                bad = variant.endswith('violation')
+                result = snapshots[0]
+                self.assertEqual(bool(result['reply_meta'].get('chunk_boundary_violation')), bad, result)
+                self.assertEqual(result['reply_meta']['step_status'], 'failed' if bad else 'ok')
+                self.assertIn(str(target.resolve()) if variant != 'workspace_violation' else 'forbidden.py',
+                              result['reply_meta']['boundary_observed_files'])
+                with closing(engine.runtime_bridge._store()) as store:
+                    node = store.get_node(result['orchestration_node_id'])
+                    self.assertEqual(node.status.value, 'failed' if bad else 'completed')
+                    self.assertEqual(node.receipt.status.value, node.status.value)
+                    events = store.list_events(node.run_id)
+                    self.assertEqual(any(e.event_kind == 'node_boundary_violation' and e.node_id == node.node_id for e in events), bad)
+                entry = next(e for e in teams.list_ledger_entries(self.sid) if e['entry_kind'] == 'role_reply' and e['role_id'] == 'builder')
+                self.assertEqual(bool(entry['meta'].get('chunk_boundary_violation')), bad)
+                if not bad:
+                    self.assertEqual(outcomes[-1]['failed_node_ids'], [])
+                    self.assertEqual(outcomes[-1]['canceled_node_ids'], [])
+                    self.assertTrue(engine._path_covered_by_scopes(str(target), scopes))
+
+    def test_steward_external_boundary_preserves_revocation_reason(self):
+        for authorized in (True, False):
+            with self.subTest(authorized=authorized):
+                self.install_controlled()
+                external = self.workspace.parent / 'steward_external'
+                external.mkdir(exist_ok=True)
+                target = external / 'file.py'
+                scopes = [str(target)] if authorized else [str(external / 'allowed.py')]
+                teams.update_team_state(self.sid, execution_steward=dict(active=True, role_id='builder',
+                    granted_by='lead', handoff_id='external-test', file_boundaries=scopes, rework_failures=0),
+                    sticky_role_id='builder', sticky_role_source='steward_handoff')
+                snapshots, calls, edited = [], [], []
+                def worker(role, prompt, instruction):
+                    calls.append(role['id'])
+                    if role['id'] == 'builder':
+                        target.write_text('value = 1\n')
+                        edited.append(str(target))
+                        self.invoke_result()
+                    return '完成。<tower-no-proposal/>', None
+                original = engine._execute_role_step
+                def step(*args, **kwargs):
+                    result = original(*args, **kwargs)
+                    if args[3]['id'] == 'builder': snapshots.append(result)
+                    return result
+                with patch.object(engine.team_policy, 'is_ephemeral_temp_path', return_value=False), \
+                        patch.object(runtime, '_is_ephemeral_boundary_path', return_value=False), \
+                        patch.object(engine, 'inspect_step_tool_trajectory', side_effect=lambda *a, **k:
+                            dict(edited_paths=[], external_edited_paths=edited)), \
+                        patch.object(engine, '_execute_role_step', side_effect=step):
+                    self.run_inline(worker, prompt='继续后台验收', record_user_entry=False)
+                result = snapshots[0]
+                self.assertEqual(result['reply_meta']['step_status'], 'ok' if authorized else 'failed')
+                with closing(engine.runtime_bridge._store()) as store:
+                    node = store.get_node(result['orchestration_node_id'])
+                    self.assertEqual(node.status.value, 'completed' if authorized else 'failed')
+                    self.assertEqual(node.receipt.status.value, node.status.value)
+                revokes = [e for e in teams.list_ledger_entries(self.sid) if e['meta'].get('kind') == 'steward_re_escalation']
+                if authorized:
+                    self.assertFalse(revokes, revokes)
+                else:
+                    self.assertEqual(calls[:2], ['builder', 'lead'])
+                    self.assertEqual(revokes[-1]['meta']['reason'], '越界生产文件')
+
+    def test_post_verify_blocked_receipt_reused_without_passing(self):
+        self.install_controlled()
+        payload = dict(batch_state='settled', handoff_role_id='lead', post_verify_auto_close=True,
+            post_verify=[dict(id='a', to='sensor', mode='ops', brief='先验'),
+                         dict(id='b', to='sensor', mode='ops', brief='后验', depends_on=['a'])])
+        calls = []
+        def worker(role, prompt, instruction):
+            calls.append(instruction)
+            self.invoke_result('blocked')
+            return '等待依赖', None
+        def run():
+            return engine._run_post_deploy_verify_chain(self.board, self.sid, self.cfg,
+                teams.active_roles(self.cfg), '部署回执', payload, request_id='blocked-post',
+                turn_start_seq=0, stop_event=threading.Event(), worker_executor=worker)
+        self.assertFalse(run()[0])
+        nid = self.sid + ':post-verify:blocked-post:a'
+        with closing(engine.runtime_bridge._store()) as store:
+            before = store.get_node(nid).to_dict()
+            self.assertEqual(before['status'], 'blocked')
+            self.assertEqual(before['receipt']['status'], 'blocked')
+        self.assertFalse(run()[0])
+        self.assertEqual(calls, ['先验'])
+        with closing(engine.runtime_bridge._store()) as store:
+            self.assertEqual(store.get_node(nid).to_dict(), before)
+        summary = [e['meta'] for e in teams.list_ledger_entries(self.sid) if e['meta'].get('kind') == 'post_deploy_verify_chain'][-1]
+        self.assertEqual(summary['passed_nodes'], 0)
+
+
 if __name__ == '__main__':
     unittest.main()

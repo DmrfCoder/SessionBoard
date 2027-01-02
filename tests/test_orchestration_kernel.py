@@ -35,6 +35,41 @@ class KernelTests(unittest.TestCase):
         return self.intent(ControlIntentKind.SUBMIT_RESULT,
                            {'receipt': StepReceipt(node_id=node_id, **receipt).to_dict()})
 
+    def test_blocked_is_terminal_and_cancels_only_dependents(self):
+        self.dispatch(TaskNode('blocked', scope=['a']), TaskNode('child', deps=['blocked']),
+                      TaskNode('grandchild', deps=['child']), TaskNode('sibling', scope=['b']))
+        self.finish('blocked', status=NodeStatus.BLOCKED, summary='missing prerequisite')
+        outcome = advance_run(self.store, 'run')
+        node = self.store.get_node('blocked')
+        self.assertEqual(node.status, NodeStatus.BLOCKED)
+        self.assertEqual(node.receipt.status, NodeStatus.BLOCKED)
+        self.assertEqual(node.error, '')
+        self.assertNotEqual(outcome.delivery_state, DeliveryState.PAUSED_NEEDS_HUMAN)
+        self.assertEqual(self.store.get_node('child').error, 'upstream_blocked:blocked')
+        self.assertEqual(self.store.get_node('grandchild').status, NodeStatus.CANCELED)
+        self.assertEqual([n.node_id for n in outcome.ready_nodes], ['sibling'])
+        with self.assertRaises(ValueError):
+            self.finish('blocked')
+        self.finish('sibling')
+        self.assertNotEqual(advance_run(self.store, 'run').delivery_state,
+                            DeliveryState.VERIFIED_DELIVERABLE)
+        self.dispatch(TaskNode('replacement', scope=['a']))
+        self.finish('replacement')
+        self.assertEqual(advance_run(self.store, 'run').delivery_state,
+                         DeliveryState.VERIFIED_DELIVERABLE)
+
+    def test_later_same_parent_completion_covers_blocked_attempt(self):
+        self.dispatch(TaskNode('parent', status=NodeStatus.PENDING),
+                      TaskNode('attempt', parent_node_id='parent'))
+        self.finish('attempt', status=NodeStatus.BLOCKED)
+        self.dispatch(TaskNode('retry', parent_node_id='parent'))
+        self.finish('retry')
+        from tatai.core.orchestration.state_machine import _unresolved_failures
+        self.assertEqual(_unresolved_failures(self.store.list_nodes('run')), [])
+        self.finish('parent')
+        self.assertEqual(advance_run(self.store, 'run').delivery_state,
+                         DeliveryState.VERIFIED_DELIVERABLE)
+
     def settled_run(self, rid, outcome='completed', *, delivery=DeliveryState.IN_PROGRESS,
                     tier='fast_path_exempt', nodes=True, **meta):
         status = {'completed': RunStatus.COMPLETED, 'failed': RunStatus.FAILED,
