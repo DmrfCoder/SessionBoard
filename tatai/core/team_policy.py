@@ -1179,3 +1179,105 @@ def is_light_readonly_inquiry(user_text):
     if re.search(r'修改|改动|编码|代码编写|重构|设计|方案|部署|安装|修复|优化|实现|画图|画个|建表|写入|删除|执行|提交|发布|增加|添加|调整|开发|并发.*修|implement|refactor|deploy|install|fix|optimi[sz]e|design|write|delete|create|update', text, re.I):
         return False
     return bool(re.search(r'[？?]|是吧|吗|什么原因|现状|支持|是否|有没有|是不是|正常|怎么回事|问答|排查|复盘|看(?:下|一下|状态|原因)|解释|核对|分析.{0,8}(?:原因|耗时)|\b(?:why|explain|investigate|check|status|review)\b', text))
+
+
+def validate_dispatch_handoff_admission(store, root_session_id, run_id, caller_role_id, tasks, *, data_dir=None):
+    """Fail-fast MCP admission check for upward escalation and downward steward handoff."""
+    team_info = teams.get_team_session(root_session_id, data_dir=data_dir)
+    if not isinstance(team_info, dict) or not isinstance(team_info.get('config'), dict):
+        return None
+    from contextlib import suppress
+    from tatai.core.orchestration import context_store, delegation_runtime
+
+    cfg = team_info['config']
+    state = team_info.get('state') or {}
+    coord_id = teams.coordinator_role_id(cfg)
+    roles = teams.active_roles(cfg)
+
+    def match_role(raw):
+        cleaned = str(raw or '').strip()
+        if not cleaned:
+            return None
+        return next((
+            r for r in roles
+            if cleaned in (r['id'], r.get('mention'), '@' + r.get('mention', ''),
+                           r.get('name'), '@' + r.get('name', ''))
+        ), None)
+
+    def fail(path, message):
+        return {'ok': False, 'error': 'validation_failed',
+                'validation_errors': [{'path': path, 'message': message}]}
+
+    caller = match_role(caller_role_id) or {}
+    for index, task in enumerate(tasks or ()):
+        prefix = f'arguments.tasks[{index}]'
+        raw_target = str(task.get('target_role') or '').strip()
+        if task.get('escalate') is True:
+            if cfg.get('mode') == 'pipeline':
+                return fail(prefix + '.escalate', 'Upward escalation is not supported in pipeline mode')
+            if caller_role_id == coord_id:
+                return fail(prefix + '.escalate', 'Current role is already the senior coordinator and cannot escalate upward')
+            if raw_target:
+                matched = match_role(raw_target)
+                if matched is None or matched['id'] != coord_id:
+                    coord_role = match_role(coord_id)
+                    label = '@' + (coord_role.get('mention') or coord_id) if coord_role else coord_id
+                    return fail(prefix + '.target_role', f'Upward escalation must target the senior coordinator ({label})')
+        if task.get('handoff_steward') is True:
+            if cfg.get('mode') == 'pipeline' or cfg.get('execution_steward_enabled') is False:
+                return fail(prefix + '.handoff_steward', 'Execution steward handoff is disabled for this team')
+            if state.get('turn_read_only'):
+                return fail(prefix + '.handoff_steward', 'Steward handoff is not allowed during a read-only turn')
+            active_steward = state.get('execution_steward') or {}
+            if active_steward.get('active') and active_steward.get('role_id') == caller_role_id:
+                return fail(prefix + '.handoff_steward', 'Active execution steward cannot hand off stewardship again; escalate to coordinator if blocked')
+            authorized = (
+                caller_role_id == coord_id or caller.get('can_delegate')
+                or teams.is_independent_single_agent_entry(cfg, caller_role_id)
+            ) and caller.get('permission_mode') != 'read_only'
+            if not authorized:
+                return fail(prefix + '.handoff_steward', 'Current role is not authorized to hand off execution stewardship')
+            is_auto = raw_target.lower() in ('', 'auto', 'steward')
+            matched = None if is_auto else match_role(raw_target)
+            if matched and (matched['id'] == coord_id or teams._role_level_rank(matched) > teams._role_level_rank(caller)):
+                label = '@' + (matched.get('mention') or matched['id'])
+                return fail(
+                    prefix + '.handoff_steward',
+                    f'Target {label} is a higher/coordinator role; use escalate=true without handoff_steward for upward escalation',
+                )
+            target = teams.resolve_execution_steward_role(
+                cfg, caller_role_id, explicit_role_id=None if is_auto else (matched['id'] if matched else raw_target),
+            )
+            if (not target or target.get('permission_mode') not in ('write', 'standard')
+                    or not teams._company_delegation_allowed(cfg, target)):
+                return fail(prefix + '.target_role', 'Target role is not an eligible writable downward execution steward')
+            turn_start_seq = int(state.get('turn_start_seq') or 0)
+            if any(bool((e.get('meta') or {}).get('steward_handoff'))
+                   for e in teams.list_ledger_entries(root_session_id, after_seq=turn_start_seq, data_dir=data_dir)):
+                return fail(prefix + '.handoff_steward', 'Execution steward handoff can only occur once per turn')
+            spec_epoch_at = float(state.get('spec_epoch_at') or 0.0)
+            pub_res = {}
+            if run_id:
+                with suppress(KeyError):
+                    pub_res = context_store.read_published_spec(store, root_session_id, run_id=run_id)
+            if not pub_res.get('spec'):
+                pub_res = context_store.read_published_spec(store, root_session_id, active_only=True, min_updated_at=spec_epoch_at)
+            bb = context_store.get_blackboard(store, root_session_id)
+            if spec_epoch_at > 0 and float((bb or {}).get('updated_at') or 0.0) < spec_epoch_at:
+                bb = None
+            locked_spec = (
+                teams.latest_turn_spec(root_session_id, after_seq=turn_start_seq, data_dir=data_dir)
+                or (state.get('active_locked_spec') or {}).get('text') or ''
+            )
+            scopes = task.get('scope_paths') or () if task.get('task_kind') == 'code' else ()
+            commands = task.get('verify_commands') or () if task.get('task_kind') == 'code' else ()
+            contract, _ = delegation_runtime.resolve_steward_contract(
+                locked_spec=locked_spec, published_spec=pub_res.get('spec') or None,
+                blackboard=bb, wave_file_boundaries=scopes, wave_verify_commands=commands,
+            )
+            if not contract['file_boundaries']:
+                return fail(
+                    prefix + '.handoff_steward',
+                    'Steward handoff requires a locked contract with explicit file_boundaries; call tower_publish_spec first or dispatch a regular task without handoff_steward',
+                )
+    return None

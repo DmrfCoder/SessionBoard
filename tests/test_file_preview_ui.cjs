@@ -1483,3 +1483,86 @@ test('pptx preview renders slides, navigation, notes toggle, scroll mode, and co
   assert.equal(scrollWrap.hidden, false);
   assert.equal(scrollWrap.querySelectorAll('.preview-ppt-scroll-card').length, 2);
 });
+
+test('html preview bridges nested subdoc iframe switches and relative link navigation', async () => {
+  const fetchedUrls = [];
+  const h = createPreviewHarness({
+    fetchMap: (url) => {
+      fetchedUrls.push(url);
+      if (url.includes('index.html')) {
+        return {
+          kind: 'html',
+          name: 'index.html',
+          path: '/Users/demo/repo/.ui-audit/holdings-demos/index.html',
+          dir: '/Users/demo/repo/.ui-audit/holdings-demos',
+          size: 2355,
+          content: '<html><body><iframe src="demo-a.html"></iframe></body></html>',
+          bundled_html: '<html><body><iframe data-tower-src="demo-a.html" srcdoc="<h1>A</h1>"></iframe></body></html>',
+        };
+      }
+      if (url.includes('demo-b.html')) {
+        return {
+          kind: 'html',
+          name: 'demo-b.html',
+          path: '/Users/demo/repo/.ui-audit/holdings-demos/demo-b.html',
+          dir: '/Users/demo/repo/.ui-audit/holdings-demos',
+          size: 448,
+          content: '<html><body><h1>B</h1></body></html>',
+          bundled_html: '<html><body><style>body{color:red}</style><h1>B</h1></body></html>',
+        };
+      }
+      return null;
+    },
+  });
+
+  const handlers = new Map();
+  const posted = [];
+  const fakeWin = {postMessage(msg) { posted.push(msg); }};
+  h.scope.window = {
+    addEventListener: (type, listener) => handlers.set(type, listener),
+    removeEventListener: type => handlers.delete(type),
+  };
+  const origCreate = h.scope.document.createElement;
+  h.scope.document.createElement = tag => {
+    const el = origCreate(tag);
+    if (tag === 'iframe') el.contentWindow = fakeWin;
+    return el;
+  };
+
+  await h.scope.openFilePreview('.ui-audit/holdings-demos/index.html');
+  const body = h.getEl('file-preview-body');
+  const frame = body.querySelector('iframe.preview-html-frame');
+  assert.ok(frame, 'expected preview iframe');
+  const receive = handlers.get('message');
+  assert.ok(typeof receive === 'function', 'expected message handler');
+
+  // 1) Dynamic iframe subdoc request fetches bundled_html with base dir and caches replies.
+  await receive({
+    source: fakeWin,
+    data: {type: 'tower-preview-subdoc', reqId: 7, path: 'demo-b.html'},
+  });
+  await flushMicrotasks();
+  const reply = posted.find(m => m.type === 'tower-preview-subdoc-reply' && m.reqId === 7);
+  assert.ok(reply, 'expected tower-preview-subdoc-reply');
+  assert.ok(reply.html.includes('<h1>B</h1>'));
+  assert.ok(fetchedUrls.some(u => u.includes('demo-b.html') && u.includes('base=')));
+
+  // Second request for the same subdoc hits cache (no duplicate network fetch).
+  const fetchCountBefore = fetchedUrls.length;
+  await receive({
+    source: fakeWin,
+    data: {type: 'tower-preview-subdoc', reqId: 8, path: 'demo-b.html'},
+  });
+  await flushMicrotasks();
+  assert.equal(fetchedUrls.length, fetchCountBefore);
+  assert.ok(posted.some(m => m.type === 'tower-preview-subdoc-reply' && m.reqId === 8 && m.html.includes('<h1>B</h1>')));
+
+  // 2) Relative link click inside preview navigates inside modal with Back stack preserved.
+  await receive({
+    source: fakeWin,
+    data: {type: 'tower-preview-navigate', path: 'demo-b.html'},
+  });
+  await flushMicrotasks();
+  assert.equal(h.getEl('file-preview-title').textContent, 'demo-b.html');
+  assert.equal(h.getEl('file-preview-back').hidden, false);
+});

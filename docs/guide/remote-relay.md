@@ -263,7 +263,7 @@ location ^~ /tower/assets/ {
 location ~ ^/tower/(?:.+/)?preview-frame\.html$ {
     add_header Cache-Control "no-store" always;
     add_header X-Content-Type-Options "nosniff" always;
-    add_header Content-Security-Policy "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data: https:; style-src 'unsafe-inline' blob: data: https:; img-src data: blob: https: http:; font-src data: blob: https:; media-src data: blob: https:; connect-src 'none'; frame-ancestors https://jofun.net" always;
+    add_header Content-Security-Policy "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data: https:; style-src 'unsafe-inline' blob: data: https:; img-src data: blob: https: http:; font-src data: blob: https:; media-src data: blob: https:; frame-src blob: data:; child-src blob: data:; connect-src 'none'; frame-ancestors https://jofun.net" always;
     try_files /tower/preview-frame.html =404;
 }
 
