@@ -1779,6 +1779,118 @@ class StageTwoRuntimeE2ETests(RuntimeSandbox, unittest.TestCase):
                 self.assertEqual(blocked['reply_meta']['changed_files'], [])
                 self.assertTrue(blocked['reply_meta']['cow_slice_discarded'])
 
+    def test_real_git_large_history_commit_preserves_physical_attribution(self):
+        for variant in ('unchanged', 'one_byte', 'clean_write', 'rollback'):
+            with self.subTest(variant=variant):
+                self.install_config(dict(self.flat_runtime_config(), auto_steward_handoff=False,
+                                         orchestration_cow_enabled=False))
+                def git(*args):
+                    return subprocess.run(['git', *args], cwd=self.workspace, check=True,
+                                          capture_output=True, text=True).stdout.strip()
+                git('init'); git('config', 'user.email', 'test@example.com'); git('config', 'user.name', 'Test')
+                historical = ['src/prior%02d.py' % n for n in range(25)]
+                current = ['src/current1.py', 'src/current2.py']
+                (self.workspace / 'src').mkdir(exist_ok=True)
+                for path in historical + current:
+                    (self.workspace / path).write_text('base')
+                git('add', '.'); git('commit', '-m', 'baseline')
+                for path in historical: (self.workspace / path).write_text('prior')
+                target = historical[-1]
+                if variant == 'clean_write':
+                    git('add', target); git('commit', '-m', 'prior clean')
+                captured = []
+                def worker(role, prompt, instruction):
+                    for path in current: (self.workspace / path).write_text('current')
+                    if variant == 'one_byte': (self.workspace / target).write_text('Prior')
+                    if variant == 'clean_write': (self.workspace / target).write_text('Prior')
+                    if variant == 'rollback': (self.workspace / target).write_text('base')
+                    git('add', '.'); git('commit', '-m', 'uniform')
+                    return '完成本块，Ran 2 tests in 0.01s OK', None
+                original = engine._execute_role_step
+                def evidence(*args, **kwargs):
+                    result = original(*args, **kwargs)
+                    captured.append(result)
+                    return result
+                with patch.object(engine, '_execute_role_step', side_effect=evidence), \
+                        patch.object(engine, '_snapshot_non_git_workspace', return_value={}):
+                    engine._execute_role_step(self.board, self.sid, self.cfg,
+                        dict(next(r for r in teams.active_roles(self.cfg) if r['id'] == 'builder'), action_mode='code'),
+                        '当前块', worker_executor=worker, scope_paths=current, stop_event=threading.Event())
+                self.assertTrue(captured)
+                result = captured[0]
+                observed = engine._chunk_boundary_evidence(result, repair_cwd=str(self.workspace),
+                    gate_cwd=str(self.workspace), isolated_slice=True, sibling_scopes=[], uncommitted=[],
+                    prior_written_files=historical, contract_boundaries=historical + current)
+                violations = runtime.detect_steward_boundary_violation(observed, current, cwd=str(self.workspace))
+                self.assertEqual(bool(violations), variant != 'unchanged', result)
+                self.assertGreater(len(result.get('committed_files') or []), 20)
+                if variant != 'unchanged':
+                    self.assertIn(target, [p.removesuffix(engine._DELETION_SUFFIX)
+                                           for p in result['reply_meta']['disk_diff_files']])
+
+    def test_non_steward_ops_blocked_returns_to_entry_and_code_still_escalates(self):
+        for mode, issue in (('ops', 'blocked'), ('research', 'blocked'), ('review', 'blocked'),
+                            ('code', 'blocked'), ('code', 'chunk_boundary_violation'),
+                            ('code', 'contract_conflict')):
+            with self.subTest(mode=mode, issue=issue):
+                cfg = dict(self.flat_runtime_config(), entry_role='builder', auto_steward_handoff=False,
+                           orchestration_cow_enabled=False)
+                cfg['roles'] = [dict(r, can_delegate=True) if r['id'] == 'builder' else r for r in cfg['roles']]
+                self.install_config(cfg)
+                issued, calls = False, []
+                def worker(role, prompt, instruction):
+                    nonlocal issued
+                    calls.append((role['id'], prompt))
+                    if role['id'] == 'builder' and not issued:
+                        issued = True
+                        return ('<tower-delegate to="sensor" mode="' + mode +
+                                '" scope="src/a.py">执行子任务</tower-delegate>'), None
+                    return '回执已收到。<tower-no-proposal/>', None
+                original = engine._execute_role_step
+                def evidence(*args, **kwargs):
+                    result = original(*args, **kwargs)
+                    if args[3]['id'] == 'sensor':
+                        result['reply_meta'].update(step_status='blocked', action_mode=mode)
+                        if issue != 'blocked': result['reply_meta'][issue] = True
+                    return result
+                with patch.object(engine, '_execute_role_step', side_effect=evidence):
+                    self.run_inline(worker, prompt='普通任务')
+                escalations = [e for e in teams.list_ledger_entries(self.sid)
+                               if e['meta'].get('kind') == 'chunk_repair_escalation']
+                if mode == 'code':
+                    self.assertTrue(escalations, calls)
+                    self.assertIn('编码块契约异常', escalations[-1]['text'])
+                    self.assertNotIn('授权已撤销', escalations[-1]['text'])
+                else:
+                    self.assertFalse(escalations, calls)
+                    self.assertEqual(calls[-1][0], 'builder', calls)
+                    self.assertFalse(any(r == 'lead' for r, _ in calls), calls)
+
+    def test_active_steward_ops_blocked_revokes_with_explicit_reason(self):
+        cfg = dict(self.flat_runtime_config(), auto_steward_handoff=False)
+        cfg['roles'] = [dict(r, can_delegate=True) if r['id'] == 'builder' else r for r in cfg['roles']]
+        self.install_config(cfg)
+        teams.update_team_state(self.sid, execution_steward=dict(active=True, role_id='builder', granted_by='lead',
+            handoff_id='ops-blocked', file_boundaries=['src/a.py'], spec_text='locked'),
+            sticky_role_id='builder', sticky_role_source='steward_handoff')
+        calls = []
+        def worker(role, prompt, instruction):
+            calls.append(role['id'])
+            if role['id'] == 'builder':
+                return '<tower-delegate to="sensor" mode="ops">浏览器核验</tower-delegate>', None
+            return '已收到回执。<tower-no-proposal/>', None
+        original = engine._execute_role_step
+        def evidence(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if args[3]['id'] == 'sensor': result['reply_meta'].update(step_status='blocked', action_mode='ops')
+            return result
+        with patch.object(engine, '_execute_role_step', side_effect=evidence):
+            self.run_inline(worker, prompt='继续执行', record_user_entry=False)
+        entries = [e for e in teams.list_ledger_entries(self.sid) if e['meta'].get('kind') == 'steward_re_escalation']
+        self.assertTrue(entries, calls)
+        self.assertIn('子任务显式声明阻塞', entries[-1]['text'])
+        self.assertEqual(calls[-1], 'lead')
+
     def test_blocked_chunk_revokes_active_steward_without_repair(self):
         self.install_config(dict(self.flat_runtime_config(), auto_steward_handoff=False))
         teams.update_team_state(self.sid, execution_steward=dict(active=True, role_id='builder', granted_by='lead',

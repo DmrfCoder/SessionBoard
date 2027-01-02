@@ -390,6 +390,11 @@ def build_steward_re_escalation_prompt(reason, steward_role, detail, handoff_id=
             f'请原高级主控裁决；原因：{reason}\n原始证据：{detail}')
 
 
+def build_chunk_escalation_prompt(reason, controller_role, detail):
+    return (f'当前主控 {_role_label(controller_role)} 收到编码块契约异常，请高级主控裁决；'
+            f'原因：{reason}\n原始证据：{detail}')
+
+
 def evaluate_auto_handoff_steward(*, team_cfg, current_role_id, coord_id, steward_active,
                                   steward_handoffs, locked_spec, wave_code_count, wave_failed,
                                   merge_failed, unanswered_followups, cancel_tasks,

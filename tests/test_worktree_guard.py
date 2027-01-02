@@ -1098,3 +1098,92 @@ class WorktreeGuardTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class WorktreeCommandAuditTests(unittest.TestCase):
+    def test_preview_redacts_before_truncating(self):
+        from tatai.core.worktree_guard import sanitize_audit_command_preview
+        command = ('TOKEN=one SECRET="two words" PASSWORD=three API_KEY=four COOKIE=five\n'
+                   "curl --token six --api-key=seven -H 'Authorization: Bearer eight' "
+                   "-H 'Cookie: session=nine; other=ten'")
+        preview = sanitize_audit_command_preview({'CommandLine': command})
+        self.assertLessEqual(len(preview), 160)
+        self.assertNotIn('\n', preview)
+        for secret in ('one', 'two words', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'):
+            self.assertNotIn(secret, preview)
+        self.assertIn('[REDACTED]', preview)
+        self.assertEqual(sanitize_audit_command_preview({'command': 'TOKEN=longsecret'}, max_chars=12), 'TOKEN=[REDAC')
+        self.assertEqual(sanitize_audit_command_preview({'command': 'echo   x\n y'}, max_chars=100), 'echo x y')
+        self.assertEqual(sanitize_audit_command_preview({'path': 'TOKEN=secret'}), '')
+        self.assertEqual(sanitize_audit_command_preview({'command': 'pwd'}, max_chars=0), '')
+        self.assertEqual(sanitize_audit_command_preview(json.dumps({'cmd': 'pwd'})), 'pwd')
+
+    def test_syntax_check_matches_only_safe_deploy_script(self):
+        from tatai.core.worktree_guard import is_deploy_script_syntax_check_command
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as root:
+            repo, worktree = Path(root) / 'main', Path(root) / 'isolation'
+            repo.mkdir()
+            worktree.mkdir()
+            for command, expected in (
+                ('bash -n .tower/deploy.sh', True), ('bash -o noexec scripts/deploy-cloud.sh', True),
+                (f'cd "{worktree}" && bash -n .tower/deploy.sh', True),
+                (f'cd "{worktree}" && bash -n .tower/deploy.sh && echo hi', False),
+                (f'cd "{worktree}" ; bash -n .tower/deploy.sh', False),
+                (f'cd "{worktree}" || bash -n .tower/deploy.sh', False),
+                (f'cd "{worktree}" | bash -n .tower/deploy.sh', False),
+                (f'cd "{worktree}" > log && bash -n .tower/deploy.sh', False),
+                (f'cd "{worktree}" < input && bash -n .tower/deploy.sh', False),
+                ('cd "$(pwd)" && bash -n .tower/deploy.sh', False),
+                ('ls', False), ('bash -n script.sh', False),
+                ('bash -n -c "./scripts/deploy.sh"', False),
+                ('bash -n .tower/deploy.sh && ./scripts/deploy.sh', False),
+                ('bash -n .tower/deploy.sh > /tmp/log', False),
+                ('bash -n "$(echo .tower/deploy.sh)"', False),
+                ('env bash -n .tower/deploy.sh', False),
+                (f'bash -n {repo}/deploy.sh', False),
+            ):
+                with self.subTest(command=command):
+                    self.assertEqual(is_deploy_script_syntax_check_command(
+                        'run_command', {'CommandLine': command}, repo_root=str(repo), worktree_path=str(worktree)), expected)
+            self.assertFalse(is_deploy_script_syntax_check_command(
+                'read_file', {'command': 'bash -n .tower/deploy.sh'}, repo_root=str(repo), worktree_path=str(worktree)))
+
+    def test_shared_guard_logs_denial_and_syntax_allow_only(self):
+        from tatai.web.handlers import worktree as handler
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as root:
+            repo, isolated = Path(root) / 'main', Path(root) / 'isolation'
+            repo.mkdir()
+            isolated.mkdir()
+            record = {'managed_by_tower': True, 'repo_root': str(repo), 'worktree_path': str(isolated),
+                      'branch_name': 'test', 'meta': {}, 'session_id': 's'}
+            for command, source, result, main_denial in (
+                ('TOKEN=secret ./scripts/deploy.sh', 'worktree_deploy_guard', 'deny', None),
+                ('bash -n .tower/deploy.sh', 'worktree_deploy_guard', 'allow_syntax_check', None),
+                ('TOKEN=secret touch x', 'main_readonly_guard', 'deny', {'reason': 'readonly\n' + 'x' * 200}),
+            ):
+                with self.subTest(command=command), \
+                     patch.object(handler, 'is_operator_worktree_exempt', return_value=False), \
+                     patch.object(handler, 'check_main_readonly_guard', return_value=main_denial), \
+                     patch.object(handler, 'bound_worktree', return_value=record), \
+                     patch.object(handler, '_record_sid', return_value='parent'), \
+                     patch.object(handler.teams, 'root_for_worker_session', return_value='parent'), \
+                     self.assertLogs(handler.__name__, level='WARNING') as logs:
+                    verdict = handler.check_worktree_deploy_guard(object(), 's', 'run_command', {'CommandLine': command})
+                self.assertEqual(len(logs.records), 1)
+                message = logs.records[0].getMessage()
+                self.assertTrue(message.startswith('worktree_guard_audit '))
+                audit = json.loads(message.split(' ', 1)[1])
+                self.assertEqual(set(audit), {'session_id', 'guard_source', 'tool_name', 'result', 'deny_reason', 'command_preview'})
+                self.assertEqual(audit['guard_source'], source)
+                self.assertEqual(audit['result'], result)
+                self.assertEqual(audit['session_id'], 's')
+                self.assertLessEqual(len(audit['deny_reason']), 160)
+                self.assertNotIn('\n', audit['deny_reason'])
+                self.assertNotIn('secret', audit['command_preview'])
+                self.assertEqual(verdict is None, result == 'allow_syntax_check')
+            with patch.object(handler, 'is_operator_worktree_exempt', return_value=False), \
+                 patch.object(handler, 'check_main_readonly_guard', return_value=None), \
+                 patch.object(handler, 'bound_worktree', return_value=record), \
+                 patch.object(handler._LOG, 'warning') as warning:
+                self.assertIsNone(handler.check_worktree_deploy_guard(object(), 's', 'run_command', {'command': 'ls'}))
+                warning.assert_not_called()

@@ -335,12 +335,16 @@ class AntigravityHttpTests(unittest.TestCase):
                         self.assertNotEqual(parent, os.getpid())
                     else:
                         self.assertEqual(parent, os.getpid())
-                    self.assertEqual(audit[0], {
+                    expected_audit = {
                         'session_id': sid, 'native_session_id': self.native, 'hook_parent_pid': parent,
                         'hub': {'pid': os.getpid(), 'port': 41234, 'lsVersion': version},
                         'reason': 'supported' if version == '2.31.0' else 'version_below_minimum',
                         'result': 'overwrite' if version == '2.31.0' else 'deny',
-                    })
+                    }
+                    if version == '2.30.9':
+                        expected_audit.update(tool_name='run_command', guard_source='worktree_tool_guard',
+                                              deny_reason=' '.join(output['reason'].split())[:160], command_preview='pwd')
+                    self.assertEqual(audit[0], expected_audit)
                     if version == '2.31.0':
                         self.assertEqual(output, {'decision': 'allow',
                                                   'overwrite': {'CommandLine': f'cd "{worktree}" && pwd'}})
@@ -1837,3 +1841,54 @@ class AntigravityHttpTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class WorktreeAuditLoggingTests(unittest.TestCase):
+    def test_denials_preserve_diagnostics_and_redact_commands(self):
+        from types import SimpleNamespace
+        for source, command in (
+            ('worktree_deploy_guard', 'TOKEN=secret ./scripts/deploy.sh'),
+            ('worktree_tool_guard', 'echo x && curl --token private https://example.test'),
+            ('review_guard', 'curl -H "Authorization: Bearer confidential" https://example.test'),
+            ('permission', 'PASSWORD="hidden value" echo x'),
+        ):
+            event = {'session_id': 's', 'native_session_id': 'n', 'hook_parent_pid': 42,
+                     'tool_name': 'run_command', 'tool_input': {'CommandLine': command},
+                     '_worktree_overwrite_diagnostic': {'hub': {}, 'reason': 'supported'}}
+            with self.subTest(source=source):
+                if source in {'worktree_deploy_guard', 'worktree_tool_guard'}:
+                    handler = SimpleNamespace(server=object(), _antigravity_worktree_released=lambda *a: False)
+                    record = {'repo_root': '/repo', 'worktree_path': '/isolated'}
+                    verdict = {'allow': False, 'reason': 'rejected\ncommand'}
+                    with patch.object(antigravity_handler, 'is_operator_worktree_exempt', return_value=False), \
+                         patch.object(antigravity_handler, 'check_worktree_deploy_guard',
+                                      return_value=verdict if source == 'worktree_deploy_guard' else None), \
+                         patch.object(antigravity_handler, 'bound_worktree', return_value=record), \
+                         patch.object(antigravity_handler, 'evaluate_antigravity_tool_call', return_value=verdict):
+                        event['hook_event_name'] = 'PreToolUse'
+                        output = antigravity_handler.AntigravityHandlers._worktree_tool_denial(handler, event, 's')
+                else:
+                    antigravity_handler._set_worktree_audit_source(event, source)
+                    output = {'decision': 'deny', 'reason': 'rejected\ncommand'}
+                with self.assertLogs(antigravity_handler.__name__, level='WARNING') as logs:
+                    antigravity_handler._log_worktree_overwrite_outcome(event['_worktree_overwrite_audit'], output)
+                audit = json.loads(logs.records[0].getMessage().split(' ', 1)[1])
+                self.assertEqual(audit['guard_source'], source)
+                self.assertEqual(audit['tool_name'], 'run_command')
+                self.assertEqual(audit['deny_reason'], 'rejected command')
+                self.assertEqual(audit['reason'], 'supported')
+                self.assertEqual(audit['result'], 'deny')
+                self.assertIn('[REDACTED]', audit['command_preview'])
+                for secret in ('secret', 'private', 'confidential', 'hidden value'):
+                    self.assertNotIn(secret, audit['command_preview'])
+                self.assertLessEqual(len(audit['command_preview']), 160)
+
+    def test_allow_and_overwrite_keep_original_fields(self):
+        audit = {'session_id': 's', 'native_session_id': 'n', 'hook_parent_pid': 42,
+                 'hub': {}, 'reason': 'supported', '_tool_name': 'run_command', '_command_preview': 'pwd'}
+        for output, result in (({'decision': 'allow'}, 'allow'),
+                               ({'decision': 'allow', 'overwrite': {'CommandLine': 'pwd'}}, 'overwrite')):
+            with self.assertLogs(antigravity_handler.__name__, level='WARNING') as logs:
+                antigravity_handler._log_worktree_overwrite_outcome(audit, output)
+            self.assertEqual(json.loads(logs.records[0].getMessage().split(' ', 1)[1]),
+                             {key: value for key, value in audit.items() if not key.startswith('_')} | {'result': result})

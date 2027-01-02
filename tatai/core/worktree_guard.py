@@ -953,6 +953,55 @@ def _arguments(value, keys, matching=False):
         yield value
 
 
+def sanitize_audit_command_preview(tool_input, *, max_chars=160) -> str:
+    """Extract shell command text and redact secrets before bounding log output."""
+    decoded = _decode(tool_input)
+    commands = [decoded] if isinstance(decoded, str) else list(_arguments(decoded, _COMMAND_KEYS))
+    text = ' '.join(' '.join(commands).split())
+    # Redact before truncation, including quoted values containing spaces.
+    value = r'(?:"[^"\r\n]*"|\'[^\'\r\n]*\'|[^\s;|&]+)'
+    text = re.sub(r'(?i)(authorization\s*:\s*(?:bearer|basic)\s+)[^\s"\';]+',
+                  r'\1[REDACTED]', text)
+    text = re.sub(r'(?i)(\b[\w-]*(?:token|secret|password|api[_-]?key|cookie)[\w-]*\s*=\s*)' + value,
+                  r'\1[REDACTED]', text)
+    text = re.sub(r'(?i)(--(?:[\w-]*token|secret|password|api[_-]?key|cookie)(?:=|\s+))' + value,
+                  r'\1[REDACTED]', text)
+    text = re.sub(r'(?i)(cookie\s*:\s*)[^"\'\r\n]+', r'\1[REDACTED]', text)
+    return text[:max(0, max_chars)]
+
+
+def is_deploy_script_syntax_check_command(tool_name, tool_input, *, repo_root, worktree_path) -> bool:
+    """Observe only an already-admitted, safe noexec check of a deploy script."""
+    if (_normalize_key(tool_name) not in _SHELL_TOOLS or not repo_root or not worktree_path
+            or os.path.realpath(repo_root) == os.path.realpath(worktree_path)):
+        return False
+    if not evaluate_worktree_deploy_command(
+            tool_name, tool_input, repo_root=repo_root, worktree_path=worktree_path)['allow']:
+        return False
+    decoded = _decode(tool_input)
+    commands = [decoded] if isinstance(decoded, str) else list(_arguments(decoded, _COMMAND_KEYS))
+    directories = list(_arguments(decoded, _DIRECTORY_KEYS))
+    cwd = os.path.join(worktree_path, directories[0]) if len(directories) == 1 else worktree_path
+    # Only a literal leading cd && may precede the single syntax check.
+    if len(commands) != 1:
+        return False
+    segments = list(_deploy_segments(commands[0]))
+    if len(segments) == 2:
+        words, writes, expansions, raw, following = segments[0]
+        if (len(words) != 2 or words[0] != 'cd' or words[1].startswith(('-', '~'))
+                or writes or expansions or following != '&&' or '<' in raw or '>' in raw):
+            return False
+        cwd = os.path.normpath(os.path.join(cwd, words[1]))
+    elif len(segments) != 1:
+        return False
+    words, writes, expansions, _, following = segments[-1]
+    program, args = _shell_program(words)
+    return bool(not following and _is_shell_syntax_check(
+        program, args, cwd, raw_words=words, writes=writes, expansions=expansions,
+        repo_root=repo_root, worktree_path=worktree_path)
+        and _deployment_script(args[-1], (), cwd))
+
+
 def _relative_to(path, root):
     """Get the suffix under a canonical root, including alternate case on macOS."""
     if os.path.commonpath((path, root)) == root:

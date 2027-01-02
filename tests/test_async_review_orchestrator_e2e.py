@@ -105,6 +105,32 @@ class SimplifiedGateAndAsyncReviewE2ETests(unittest.TestCase):
         self.assertTrue(check(cwd=str(non_git), turn_start_seq=10))
         self.assertEqual(alert['status'], 'open')
 
+    def test_production_settled_receipts_and_state_keep_alert_safety(self):
+        alert = dict(seq=2, entry_kind='system', meta=dict(kind='async_review_alert', status='open',
+            turn_seq=1, findings=[dict(severity='P1', file='app.py')]))
+        for receipt in (dict(seq=5, entry_kind='system_trigger', meta=dict(batch_state='settled')),
+                        dict(seq=5, entry_kind='system_trigger', meta=dict(trigger=dict(batch_state='settled'))),
+                        None):
+            with self.subTest(receipt=receipt):
+                entries = [alert] + ([receipt] if receipt else [])
+                state = {} if receipt else dict(last_settled_deploy_seq=5)
+                with patch.object(teams, 'get_team_session', return_value={'state': state}), \
+                        patch.object(teams, 'list_ledger_entries', return_value=entries), \
+                        patch.object(async_code_review, 'active_unmerged_workspace_files', return_value=set()) as active:
+                    args = dict(cwd=str(self.repo), turn_start_seq=10, current_turn_files=['other.py'])
+                    self.assertFalse(team_orchestrator._blocking_async_review('sid', **args))
+                    self.assertFalse(active.call_args.kwargs['include_unmerged_commits'])
+                    self.assertTrue(team_orchestrator._has_settled_deploy_boundary_since('sid', 3, state))
+                    self.assertTrue(team_orchestrator._blocking_async_review('sid', **dict(args, current_turn_files=['app.py'])))
+                    active.return_value = {'app.py'}
+                    self.assertTrue(team_orchestrator._blocking_async_review('sid', **args))
+                    active.return_value = set()
+                    self.assertTrue(team_orchestrator._blocking_async_review('sid', **dict(args, turn_start_seq=2)))
+        self.assertFalse(team_orchestrator._is_settled_deploy_ledger_entry(
+            dict(entry_kind='role_reply', meta=dict(batch_state='settled'))))
+        self.assertFalse(team_orchestrator._is_settled_deploy_ledger_entry(
+            dict(entry_kind='system_trigger', text='not settled', meta=dict(batch_state='blocked'))))
+
     def test_worktree_base_ref_rejects_self_head_and_unmanaged(self):
         from tatai.web.handlers import worktree
         checkout = dict(managed_by_tower=True, branch_name='slice', base_ref='main', meta={})
