@@ -227,7 +227,8 @@ PREVIEW_FRAME_HTML = (
 PREVIEW_FRAME_CSP = (
     "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data: https:; "
     "style-src 'unsafe-inline' blob: data: https:; img-src data: blob: https: http:; "
-    "font-src data: blob: https:; media-src data: blob: https:; connect-src 'none'; "
+    "font-src data: blob: https:; media-src data: blob: https:; "
+    "frame-src blob: data:; child-src blob: data:; connect-src 'none'; "
     "frame-ancestors http://127.0.0.1:* http://localhost:*"
 )
 

@@ -62,6 +62,16 @@ class DeployNginxConfigTest(unittest.TestCase):
         self.assertIn('add_header Cross-Origin-Resource-Policy "cross-origin" always;', assets)
         self.assertIn('try_files $uri =404;', assets)
 
+        preview_frame = self.locations[r'~ ^/tower/(?:.+/)?preview-frame\.html$']
+        csp_match = re.search(r'add_header Content-Security-Policy "([^"]+)" always;', preview_frame)
+        self.assertIsNotNone(csp_match)
+        preview_policy = dict(d.strip().split(' ', 1) for d in csp_match.group(1).split(';'))
+        self.assertEqual(preview_policy['default-src'], "'none'")
+        self.assertEqual(preview_policy['connect-src'], "'none'")
+        self.assertEqual(preview_policy['frame-src'], 'blob: data:')
+        self.assertEqual(preview_policy['child-src'], 'blob: data:')
+        self.assertEqual(preview_policy['frame-ancestors'], 'https://jofun.net')
+
     def test_hashed_sandbox_shares_strict_headers_with_legacy_route(self):
         hashed = self.locations[HASHED_SANDBOX]
         legacy = self.locations[LEGACY_SANDBOX]

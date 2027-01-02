@@ -53725,7 +53725,7 @@ function renderFilePreview(data,sid){
     stage.append(frame);
 
     const baseDir=data.dir||(typeof data.path==='string'&&data.path.includes('/')?data.path.slice(0,data.path.lastIndexOf('/')):'');
-    const assetCache=new Map();
+    const assetCache=new Map(),subdocCache=new Map();
     if(typeof window!=='undefined'){
       let renderedIntoFrame=false;
       const sendHtmlToFrame=()=>{
@@ -53738,6 +53738,35 @@ function renderFilePreview(data,sid){
         const msg=event.data;
         if(!msg)return;
         if(msg.type==='tower-preview-ready'){sendHtmlToFrame();return}
+        if(msg.type==='tower-preview-navigate'&&msg.path&&typeof msg.path==='string'&&sid){
+          const navPath=msg.path.trim();
+          if(!navPath||navPath.length>1024)return;
+          openFilePreview(navPath,{base:baseDir,sessionId:sid,push:true});
+          return;
+        }
+        if(msg.type==='tower-preview-subdoc'&&msg.path&&typeof msg.path==='string'&&sid){
+          const reqId=msg.reqId,relPath=msg.path.trim();
+          if(!relPath||relPath.length>1024)return;
+          let pending=subdocCache.get(relPath);
+          if(!pending){
+            const fileUrl='/api/sessions/'+encodeURIComponent(sid)+'/file?path='+encodeURIComponent(relPath)+(baseDir?'&base='+encodeURIComponent(baseDir):'');
+            pending=(async()=>{
+              const resp=await Tatai.net.request(fileUrl,{cache:'no-store',...(signal?{signal}:{})});
+              if(!resp.ok)return null;
+              const sub=await readJson(resp);
+              if(!sub||sub.kind!=='html')return null;
+              return typeof sub.bundled_html==='string'&&sub.bundled_html?sub.bundled_html:String(sub.content||'');
+            })().catch(()=>null).then(html=>{
+              if(!html)subdocCache.delete(relPath);
+              return html;
+            });
+            subdocCache.set(relPath,pending);
+          }
+          const html=await pending;
+          if(previewAssetMsgHandler!==onAssetMessage||signal?.aborted||event.source!==frame.contentWindow)return;
+          try{event.source.postMessage({type:'tower-preview-subdoc-reply',reqId,html:html||''},'*')}catch{}
+          return;
+        }
         if(msg.type!=='tower-preview-asset'||!msg.path||typeof msg.path!=='string'||!sid)return;
         const reqId=msg.reqId,relPath=msg.path.trim();
         if(!relPath||relPath.length>1024)return;

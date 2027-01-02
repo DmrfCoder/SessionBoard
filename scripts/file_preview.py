@@ -7,6 +7,7 @@ credentials, keys, and board secrets.
 """
 import base64
 from collections import deque
+import html as html_lib
 import os
 from pathlib import Path
 import re
@@ -74,8 +75,11 @@ HTML_EXTS = frozenset({'.html', '.htm'})
 MAX_HTML_BYTES = 1024 * 1024
 MAX_HTML_ASSET_BYTES = 512 * 1024
 MAX_HTML_BUNDLE_BYTES = 4 * 1024 * 1024
+MAX_HTML_IFRAME_DEPTH = 3
 _HTML_LINK_TAG_RE = re.compile(r'<link\b([^>]*?)/?>', re.IGNORECASE | re.DOTALL)
 _HTML_SCRIPT_TAG_RE = re.compile(r'<script\b([^>]*?)>\s*</script\s*>', re.IGNORECASE | re.DOTALL)
+_HTML_IFRAME_TAG_RE = re.compile(r'<iframe\b([^>]*?)>', re.IGNORECASE | re.DOTALL)
+_HTML_SRC_ATTR_RE = re.compile(r'\s+\bsrc\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s"\'=<>`]+)', re.IGNORECASE)
 _HTML_ASSET_ATTR_RE = re.compile(
     r'(<(?:img|source|video|audio)\b[^>]*?\bsrc\s*=\s*)(["\'])([^"\']+)\2',
     re.IGNORECASE | re.DOTALL,
@@ -84,31 +88,141 @@ _HTML_ATTR_RE = re.compile(r'([a-zA-Z_:][\w:.-]*)\s*(?:=\s*(?:"([^"]*)"|\'([^\']
 _CSS_URL_RE = re.compile(r'url\(\s*(["\']?)([^)"\']+)\1\s*\)', re.IGNORECASE)
 _EXTERNAL_URL_RE = re.compile(r'^(?:[a-z][a-z0-9+.-]*:|//|#)', re.IGNORECASE)
 _HTML_ASSET_SHIM = """<script>(function(){
-var pending={},seq=0;
+var pending={},relays={},subdocCache={},seq=0;
 function isRel(u){
   u=(u||'').trim();
   if(!u)return false;
   return /^file:\\/\\/(?:localhost)?\\//i.test(u)||!/^(?:[a-z][a-z0-9+.-]*:|\\/\\/|#)/i.test(u);
 }
+function joinRel(baseFile,rel){
+  rel=(rel||'').trim();
+  if(!baseFile||!rel||/^file:\\/\\//i.test(rel)||rel.charAt(0)==='/')return rel;
+  var clean=baseFile.split('#')[0].split('?')[0];
+  var slash=clean.lastIndexOf('/');
+  if(slash<0)return rel;
+  var parts=(clean.slice(0,slash+1)+rel).split('/'),out=[];
+  for(var i=0;i<parts.length;i++){
+    var p=parts[i];
+    if(!p||p==='.')continue;
+    if(p==='..'&&out.length&&out[out.length-1]!=='..')out.pop();
+    else out.push(p);
+  }
+  return out.join('/');
+}
+function findChildBase(win){
+  var frames=document.querySelectorAll('iframe');
+  for(var i=0;i<frames.length;i++){
+    try{if(frames[i].contentWindow===win)return frames[i].dataset.towerSrc||'';}catch(e){}
+  }
+  return '';
+}
 function req(el,attr){
+  if(!el||(el.tagName!=='IMG'&&el.tagName!=='SOURCE'))return;
   var raw=el.getAttribute(attr);
   if(!isRel(raw)||el.dataset.towerAssetReq===raw)return;
   el.dataset.towerAssetReq=raw;
   var id=++seq;
-  pending[id]=function(url){if(url&&el.getAttribute(attr)===raw)el.setAttribute(attr,url);};
+  pending[id]=function(d){if(d&&d.dataUrl&&el.getAttribute(attr)===raw)el.setAttribute(attr,d.dataUrl);};
   try{window.parent.postMessage({type:'tower-preview-asset',reqId:id,path:raw},'*');}catch(e){}
+}
+function reqSubdoc(el,raw){
+  raw=(raw||'').trim();
+  if(!isRel(raw))return;
+  el.dataset.towerSrc=raw;
+  el.removeAttribute('data-tower-pending-src');
+  if(subdocCache[raw]){el.srcdoc=subdocCache[raw];return;}
+  var id=++seq;
+  pending[id]=function(d){
+    if(d&&d.html){
+      subdocCache[raw]=d.html;
+      if(el.dataset.towerSrc===raw)el.srcdoc=d.html;
+    }
+  };
+  try{window.parent.postMessage({type:'tower-preview-subdoc',reqId:id,path:raw},'*');}catch(e){}
+}
+var iframeDesc=typeof HTMLIFrameElement!=='undefined'?Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype,'src'):null;
+if(iframeDesc&&iframeDesc.set){
+  Object.defineProperty(HTMLIFrameElement.prototype,'src',{
+    configurable:true,
+    enumerable:true,
+    get:function(){return this.dataset.towerSrc||(iframeDesc.get?iframeDesc.get.call(this):'');},
+    set:function(v){
+      var s=String(v||'').trim();
+      if(isRel(s)){
+        try{this.removeAttribute('src');}catch(e){}
+        reqSubdoc(this,s);
+        return;
+      }
+      delete this.dataset.towerSrc;
+      try{this.removeAttribute('srcdoc');}catch(e){}
+      iframeDesc.set.call(this,v);
+    }
+  });
+}
+var origSetAttr=typeof Element!=='undefined'&&Element.prototype?Element.prototype.setAttribute:null;
+if(origSetAttr){
+  Element.prototype.setAttribute=function(name,value){
+    if(this.tagName==='IFRAME'&&String(name||'').toLowerCase()==='src'&&isRel(String(value||''))){
+      try{this.removeAttribute('src');}catch(e){}
+      reqSubdoc(this,String(value||''));
+      return;
+    }
+    return origSetAttr.call(this,name,value);
+  };
 }
 window.addEventListener('message',function(ev){
   var d=ev&&ev.data;
-  if(!d||d.type!=='tower-preview-asset-reply')return;
+  if(!d||typeof d.type!=='string')return;
+  if(ev.source&&ev.source!==window&&ev.source!==window.parent){
+    if(d.type==='tower-preview-navigate'&&typeof d.path==='string'){
+      var np=joinRel(findChildBase(ev.source),d.path);
+      try{window.parent.postMessage({type:'tower-preview-navigate',path:np},'*');}catch(e){}
+      return;
+    }
+    if((d.type==='tower-preview-asset'||d.type==='tower-preview-subdoc')&&typeof d.path==='string'){
+      var rid=++seq,rp=joinRel(findChildBase(ev.source),d.path);
+      relays[rid]={win:ev.source,reqId:d.reqId};
+      try{window.parent.postMessage({type:d.type,reqId:rid,path:rp},'*');}catch(e){}
+      return;
+    }
+  }
+  if(d.type!=='tower-preview-asset-reply'&&d.type!=='tower-preview-subdoc-reply')return;
+  var rel=relays[d.reqId];
+  if(rel){
+    delete relays[d.reqId];
+    var fwd=Object.assign({},d,{reqId:rel.reqId});
+    try{rel.win.postMessage(fwd,'*');}catch(e){}
+    return;
+  }
   var cb=pending[d.reqId];delete pending[d.reqId];
-  if(cb&&d.dataUrl)cb(d.dataUrl);
+  if(cb)cb(d);
 });
+function handleIframe(el){
+  if(!el||el.tagName!=='IFRAME')return;
+  var p=el.getAttribute('data-tower-pending-src');
+  if(p){reqSubdoc(el,p);return;}
+  var s=el.getAttribute('src');
+  if(s&&isRel(s)&&!el.hasAttribute('srcdoc')){
+    try{el.removeAttribute('src');}catch(e){}
+    reqSubdoc(el,s);
+  }
+}
 function scan(root){
   if(!root||!root.querySelectorAll)return;
   var imgs=root.querySelectorAll('img[src],source[src]');
   for(var i=0;i<imgs.length;i++)req(imgs[i],'src');
+  var frames=root.querySelectorAll('iframe[src],iframe[data-tower-pending-src]');
+  for(var j=0;j<frames.length;j++)handleIframe(frames[j]);
 }
+document.addEventListener('click',function(ev){
+  var t=ev&&ev.target;
+  var a=t&&t.closest?t.closest('a[href]'):null;
+  if(!a)return;
+  var raw=a.getAttribute('href');
+  if(!isRel(raw))return;
+  ev.preventDefault();
+  try{window.parent.postMessage({type:'tower-preview-navigate',path:raw},'*');}catch(e){}
+},true);
 window.addEventListener('error',function(ev){
   var t=ev&&ev.target;
   if(t&&(t.tagName==='IMG'||t.tagName==='SOURCE'))req(t,'src');
@@ -116,12 +230,15 @@ window.addEventListener('error',function(ev){
 var mo=new MutationObserver(function(muts){
   for(var i=0;i<muts.length;i++){
     var m=muts[i];
-    if(m.type==='attributes'&&m.target&&(m.target.tagName==='IMG'||m.target.tagName==='SOURCE'))req(m.target,'src');
-    else if(m.addedNodes){
+    if(m.type==='attributes'&&m.target){
+      if(m.target.tagName==='IMG'||m.target.tagName==='SOURCE')req(m.target,'src');
+      else if(m.target.tagName==='IFRAME')handleIframe(m.target);
+    }else if(m.addedNodes){
       for(var j=0;j<m.addedNodes.length;j++){
         var n=m.addedNodes[j];
         if(n&&n.nodeType===1){
           if(n.tagName==='IMG'||n.tagName==='SOURCE')req(n,'src');
+          else if(n.tagName==='IFRAME')handleIframe(n);
           scan(n);
         }
       }
@@ -130,7 +247,7 @@ var mo=new MutationObserver(function(muts){
 });
 function start(){
   scan(document);
-  if(document.body)mo.observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['src']});
+  if(document.body)mo.observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['src','data-tower-pending-src']});
 }
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start,{once:true});
 else start();
@@ -774,10 +891,15 @@ def _bundle_html_preview(
     safe_prefixes=None,
     data_dir=None,
     home=None,
+    _depth=0,
+    _seen=None,
+    _budget=None,
 ):
-    """Inline authorized relative CSS/JS/small image assets into HTML for sandboxed iframe preview."""
+    """Inline authorized relative CSS/JS/small image/iframe HTML assets for sandboxed preview."""
     base_dir = html_path.parent
-    budget = [MAX_HTML_BUNDLE_BYTES - len(html_text.encode('utf-8', errors='ignore'))]
+    seen = set(_seen or ())
+    seen.add(_resolve_safe(html_path))
+    budget = _budget if _budget is not None else [MAX_HTML_BUNDLE_BYTES - len(html_text.encode('utf-8', errors='ignore'))]
 
     def resolve_rel(raw_ref, rel_base=None):
         ref = (raw_ref or '').strip()
@@ -884,9 +1006,58 @@ def _bundle_html_preview(
         uri = to_data_uri(cand)
         return f'{prefix}{qch}{uri}{qch}' if uri else m.group(0)
 
+    def _replace_iframe(m):
+        attr_str = m.group(1) or ''
+        attrs = _parse_html_attrs(attr_str)
+        if 'srcdoc' in attrs:
+            return m.group(0)
+        src = (attrs.get('src') or '').strip()
+        if not src or _EXTERNAL_URL_RE.match(src):
+            return m.group(0)
+        rest_attrs = _HTML_SRC_ATTR_RE.sub('', attr_str)
+        safe_src = html_lib.escape(src, quote=True)
+        clean_src = unquote(src.split('#', 1)[0].split('?', 1)[0]).strip()
+        if not clean_src or clean_src.startswith('/'):
+            return f'<iframe{rest_attrs} data-tower-src="{safe_src}">'
+        cand = resolve_rel(src)
+        if (
+            cand is not None
+            and cand.suffix.lower() in HTML_EXTS
+            and cand not in seen
+            and _depth < MAX_HTML_IFRAME_DEPTH
+            and budget[0] > 0
+        ):
+            try:
+                _, raw = _read_regular_bounded(cand, min(MAX_HTML_BYTES, budget[0]))
+                if len(raw) <= MAX_HTML_BYTES and len(raw) <= budget[0]:
+                    sub_text = raw.decode('utf-8', errors='replace')
+                    sub_budget = [budget[0] - len(raw)]
+                    sub_bundled = _bundle_html_preview(
+                        sub_text,
+                        cand,
+                        allowed_roots=allowed_roots,
+                        safe_prefixes=safe_prefixes,
+                        data_dir=data_dir,
+                        home=home,
+                        _depth=_depth + 1,
+                        _seen=seen | {cand},
+                        _budget=sub_budget,
+                    )
+                    escaped = html_lib.escape(sub_bundled, quote=True)
+                    escaped_bytes = len(escaped.encode('utf-8', errors='ignore'))
+                    if escaped_bytes <= budget[0]:
+                        budget[0] -= escaped_bytes
+                        return f'<iframe{rest_attrs} data-tower-src="{safe_src}" srcdoc="{escaped}">'
+            except OSError:
+                pass
+        if cand is not None:
+            return f'<iframe{rest_attrs} data-tower-src="{safe_src}" data-tower-pending-src="{safe_src}">'
+        return f'<iframe{rest_attrs} data-tower-src="{safe_src}">'
+
     out = _HTML_LINK_TAG_RE.sub(_replace_link, html_text)
     out = _HTML_SCRIPT_TAG_RE.sub(_replace_script, out)
     out = _HTML_ASSET_ATTR_RE.sub(_replace_asset_attr, out)
+    out = _HTML_IFRAME_TAG_RE.sub(_replace_iframe, out)
 
     if re.search(r'<head\b[^>]*>', out, re.IGNORECASE):
         out = re.sub(r'(<head\b[^>]*>)', r'\1\n' + _HTML_ASSET_SHIM, out, count=1, flags=re.IGNORECASE)

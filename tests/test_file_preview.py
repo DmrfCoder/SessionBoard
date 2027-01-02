@@ -1048,6 +1048,64 @@ class FilePreviewHttpTests(unittest.TestCase):
         self.assertEqual(bad_data['kind'], 'binary')
         self.assertTrue(bad_data.get('preview_error'))
 
+    def test_html_inlines_nested_relative_iframes_and_prevents_cycles_and_traversal(self):
+        demos = self.workspace / '.ui-audit' / 'holdings-demos'
+        demos.mkdir(parents=True)
+        (demos / 'shared.css').write_text('body { color: #123456; }', encoding='utf-8')
+        (demos / 'demo-ui.js').write_text('window.__DEMO_OK = true;', encoding='utf-8')
+        (demos / 'demo-a.html').write_text(
+            '<!doctype html><html><head>'
+            '<link rel="stylesheet" href="shared.css">'
+            '<script src="demo-ui.js" defer></script>'
+            '</head><body><h1>Variant A</h1></body></html>',
+            encoding='utf-8',
+        )
+        # Cyclic iframe pair: cycle-a -> cycle-b -> cycle-a
+        (demos / 'cycle-a.html').write_text(
+            '<html><body><iframe src="cycle-b.html"></iframe></body></html>',
+            encoding='utf-8',
+        )
+        (demos / 'cycle-b.html').write_text(
+            '<html><body><iframe src="cycle-a.html"></iframe></body></html>',
+            encoding='utf-8',
+        )
+        # Unauthorized secret outside workspace
+        secret = self.home / 'outside-secret.html'
+        secret.write_text('<h1>TOP SECRET</h1>', encoding='utf-8')
+        (demos / 'index.html').write_text(
+            '<!doctype html><html><head><link rel="stylesheet" href="shared.css"></head><body>'
+            '<iframe id="preview" src="demo-a.html"></iframe>'
+            '<iframe id="ext" src="https://example.com/embed"></iframe>'
+            f'<iframe id="bad" src="{secret}"></iframe>'
+            '</body></html>',
+            encoding='utf-8',
+        )
+
+        st, _, data = self.get(
+            f'/api/sessions/{self.sid}/file?path={quote(".ui-audit/holdings-demos/index.html", safe="")}',
+        )
+        self.assertEqual(st, 200, data)
+        bundled = data['bundled_html']
+        # Nested demo-a.html must be statically inlined as srcdoc with its CSS and JS bundled!
+        self.assertIn('data-tower-src="demo-a.html"', bundled)
+        self.assertIn('srcdoc="', bundled)
+        self.assertNotIn('<iframe id="preview" src="demo-a.html"', bundled)
+        self.assertIn('Variant A', bundled)
+        self.assertIn('__DEMO_OK', bundled)
+        # External iframe stays untouched; unauthorized path must NEVER be inlined.
+        self.assertIn('src="https://example.com/embed"', bundled)
+        self.assertNotIn('TOP SECRET', bundled)
+        # Runtime shim must support dynamic iframe subdoc loading and relative navigation.
+        self.assertIn('tower-preview-subdoc', bundled)
+        self.assertIn('tower-preview-navigate', bundled)
+
+        # Cycle terminates cleanly without RecursionError.
+        st_c, _, cyc = self.get(
+            f'/api/sessions/{self.sid}/file?path={quote(".ui-audit/holdings-demos/cycle-a.html", safe="")}',
+        )
+        self.assertEqual(st_c, 200, cyc)
+        self.assertIn('data-tower-src="cycle-b.html"', cyc['bundled_html'])
+
 
 if __name__ == '__main__':
     unittest.main()
