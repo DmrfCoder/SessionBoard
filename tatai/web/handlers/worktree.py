@@ -158,7 +158,14 @@ _ACTIVE_DEPLOY_CALLBACK_STATES = {'armed', 'pending', 'dispatching'}
 _ACTIVE_INTEGRATION_STATES = {'queued', 'pending', 'merging', 'resolving_conflict', 'conflict_returning'}
 
 
-def worktree_delivery_busy(board, sid, *, record=None, candidate_watch_job=None) -> str | None:
+def _delivery_turn_phase(board, sid, *, ignore_dispatching=False):
+    task, followup, _, dispatching = _auto_merge_turn_inputs(board, sid)
+    return _classify_auto_merge_turn(
+        board, sid, inputs=(task, followup, False, False if ignore_dispatching else dispatching),
+    )[0]
+
+
+def worktree_delivery_busy(board, sid, *, record=None, candidate_watch_job=None, ignore_dispatching=False) -> str | None:
     """Read-only ownership boundary for a managed Worktree delivery transaction."""
     record = record if record is not None else bound_worktree(board, sid, include_inactive=True)
     if (not record or not record.get('managed_by_tower') or record.get('host') == 'trae'
@@ -178,7 +185,7 @@ def worktree_delivery_busy(board, sid, *, record=None, candidate_watch_job=None)
         return 'merge_active'
     phase = None
     if latest and latest.get('state') == 'pending':
-        phase = _classify_auto_merge_turn(board, sid)[0]
+        phase = _delivery_turn_phase(board, sid, ignore_dispatching=ignore_dispatching)
         if phase == 'completed':
             return 'merge_active'
     terminal = {'canceled', 'failed', 'dismissed', 'superseded', 'reported'}
@@ -208,7 +215,7 @@ def worktree_delivery_busy(board, sid, *, record=None, candidate_watch_job=None)
     if (record.get('status') not in worktree.AUTO_MERGE_STATUSES or meta.get('auto_merge_armed') is not True
             or meta.get('auto_merge_internal') or not _auto_merge_enabled(board, record, store=store)):
         return None
-    if (phase or _classify_auto_merge_turn(board, sid)[0]) != 'completed':
+    if (phase or _delivery_turn_phase(board, sid, ignore_dispatching=ignore_dispatching)) != 'completed':
         return None
     job = store.get_integration_job_by_turn(record_id, _integration_turn_key(record))
     if job and job.get('state') != 'pending':
@@ -234,8 +241,10 @@ def worktree_delivery_busy(board, sid, *, record=None, candidate_watch_job=None)
     return None
 
 
-def worktree_followup_queue_busy(board, sid, *, record=None) -> bool:
-    return worktree_delivery_busy(board, sid, record=record) in {'handoff_pending', 'merge_active', 'callback_pending'}
+def worktree_followup_queue_busy(board, sid, *, record=None, ignore_dispatching=True) -> bool:
+    return worktree_delivery_busy(
+        board, sid, record=record, ignore_dispatching=ignore_dispatching,
+    ) in {'handoff_pending', 'merge_active', 'callback_pending'}
 
 
 def notify_scheduler_if_delivery_idle(board, sid) -> bool:
@@ -2694,7 +2703,7 @@ def _block_integration_turn(store, record, blocker, *, board=None, job=None, pre
 
 def _prepare_conflict_resolution(board, sid, record, store, job, *, manual=False):
     """Reserve the original session before releasing the merge worker."""
-    if record['host'] == 'trae' or (not manual and _classify_auto_merge_turn(board, sid)[0] != 'completed'):
+    if record['host'] == 'trae' or (not manual and _delivery_turn_phase(board, sid) != 'completed'):
         return None
     attempt = job['conflict_attempts'] + 1
     branch = job['target_branch']
@@ -3939,11 +3948,12 @@ def _observe_integration_turn(board, store, row, default_enabled, sidecar_jobs):
         meta = row['meta']
         auto = meta.get('auto_merge') or {}
         enabled = _auto_merge_enabled(board, row, default=default_enabled)
-        inputs = _auto_merge_turn_inputs(board, sid)
-        task, followup, _, _ = inputs
+        task, followup, _, dispatching = _auto_merge_turn_inputs(board, sid)
         if is_post_deploy_report_followup(followup):
             return False
-        state, blocker = _classify_auto_merge_turn(board, sid, inputs=inputs, check_delivery=False)
+        state, blocker = _classify_auto_merge_turn(
+            board, sid, inputs=(task, followup, False, dispatching), check_delivery=False,
+        )
         if (state == 'running' and task.get('provider') in {'claude', 'antigravity'}
                 and not task.get('is_team_worker') and not teams.is_team_session(sid)
                 and followup.get('status') not in _FOLLOWUP_RUNNING | {'needs_approval'}):
@@ -4062,10 +4072,11 @@ def _observe_integration_turn(board, store, row, default_enabled, sidecar_jobs):
         )):
             return False
         enabled = _auto_merge_enabled(board, current, store=store)
+        task2, followup2, queued2, dispatching2 = _auto_merge_turn_inputs(board, sid)
         with board.lock:
             pending_arm = sid in getattr(board, '_deferred_auto_merge_arms', ())
         if (pending_arm or enabled is not True or current_meta.get('auto_merge_armed_at') != arm_at
-                or _classify_auto_merge_turn(board, sid)[0] != 'completed'):
+                or _classify_auto_merge_turn(board, sid, inputs=(task2, followup2, False, dispatching2))[0] != 'completed'):
             return False
         current_job = (store.get_integration_job(repair_id) if repair_id
                        else store.get_integration_job_by_turn(record_id, turn_key))
@@ -4097,6 +4108,13 @@ def _observe_integration_turn(board, store, row, default_enabled, sidecar_jobs):
             and (deferred.get('handoff_turn_at') or deferred.get('turn_at')) != arm_at
         )
         authorized_to_merge = action in {'merge', 'deploy'} or explicit_deferred or carried_agent_handoff or job_authorized
+        owns_delivery = bool(
+            authorized_to_merge or current_job or decision['action'] in {'merge', 'deploy'}
+            or (deferred.get('requested') and not deferred.get('merged_commit')
+                and deferred.get('turn_at') == arm_at and not current_meta.get('deploy_declined'))
+        )
+        if queued2 and not owns_delivery:
+            return False
 
         if decision['warning']:
             _record_delivery_warning(store, current, sid, decision['rejected_reason'], decision['warning'])

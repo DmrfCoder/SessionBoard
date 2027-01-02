@@ -196,6 +196,32 @@ class DeliveryGuardTests(unittest.TestCase):
              patch.object(teams, 'get_team_session', return_value={'state': {'status': 'idle', 'last_turn_outcome': 'awaiting_async'}}):
             self.assertIsNone(self.busy())
 
+    def test_delivery_busy_ignores_passive_queue_and_queue_gate_ignores_self_dispatching(self):
+        self.phase.side_effect = self.real_classifier
+        self.board.sessions[self.sid] = {'status': 'completed', 'provider': 'codex'}
+        self.board.pending_cli_followups[self.sid] = [{'request_id': 'queued-1', 'provider': 'codex'}]
+        with patch.object(handlers, '_has_pending_cli_restart_resume', return_value=False), \
+             patch.object(teams, 'is_team_session', return_value=False), \
+             patch.object(teams, 'root_for_worker_session', return_value=None), \
+             patch.object(schedule_store, 'has_active_watch', return_value=False):
+            # Case 1: latest integration job is pending while a passive followup is queued.
+            self.store.get_latest_integration_job.return_value = {'state': 'pending'}
+            self.assertEqual(self.busy(), 'merge_active')
+            self.assertTrue(handlers.worktree_followup_queue_busy(self.board, self.sid, record=self.record))
+            self.board._dispatching_cli_followups = {self.sid}
+            self.assertIsNone(self.busy())
+            self.assertTrue(handlers.worktree_followup_queue_busy(self.board, self.sid, record=self.record))
+
+            # Case 2: un-observed handoff_pending while a passive followup is queued.
+            self.board._dispatching_cli_followups.clear()
+            self.store.get_latest_integration_job.return_value = None
+            self.record['meta']['deferred_deploy'] = {'requested': True, 'turn_at': 10, 'source': 'agent_handoff'}
+            self.assertEqual(self.busy(), 'handoff_pending')
+            self.assertTrue(handlers.worktree_followup_queue_busy(self.board, self.sid, record=self.record))
+            self.board._dispatching_cli_followups = {self.sid}
+            self.assertIsNone(self.busy())
+            self.assertTrue(handlers.worktree_followup_queue_busy(self.board, self.sid, record=self.record))
+
     def test_non_integrator_report_release(self):
         self.record['meta'].update(auto_merge_armed=False,
             pending_post_deploy_continuation={'batch_id': 'b', 'mode': 'report', 'request_id': 'r'},
