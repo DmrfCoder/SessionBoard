@@ -640,6 +640,38 @@ class PolicyTests(unittest.TestCase):
 
 
 class StewardResultCapabilityTests(unittest.TestCase):
+    def test_spec_publication_is_reserved_for_senior_coordinator(self):
+        from tatai.core.orchestration import desktop_auth as auth
+        auth.reset_for_tests()
+        self.addCleanup(auth.reset_for_tests)
+        for steward in (False, True):
+            with self.subTest(steward=steward):
+                context = dict(is_team_session=True, is_coordinator=True, allow_submit_result=steward)
+                names = {t['name'] for t in tools_for_context(**context)}
+                self.assertEqual('tower_publish_spec' in names, not steward)
+                valid, payload = validate_tool_call('tower_publish_spec', VALID['tower_publish_spec'], **context)
+                self.assertEqual(valid, not steward)
+                if steward: self.assertEqual(payload['error'], 'permission_denied')
+                invoker = Mock(return_value={'ok': True})
+                server = OrchestrationMCPServer(invoker, step_token='token', **context)
+                listed = server.handle(request('tools/list'))['result']['tools']
+                self.assertEqual('tower_publish_spec' in {t['name'] for t in listed}, not steward)
+                result = server.handle(request('tools/call', dict(
+                    name='tower_publish_spec', arguments=VALID['tower_publish_spec'])))['result']
+                self.assertEqual(result['isError'], steward)
+                self.assertEqual(invoker.called, not steward)
+                if steward: self.assertEqual(json.loads(result['content'][0]['text'])['error'], 'permission_denied')
+                cid = 'steward' if steward else 'senior'
+                auth.register_active_conversation(cid, cid + '-token', is_coordinator=True,
+                                                   allow_submit_result=steward)
+                ok, ticket, reason = auth.mint_call_ticket(cid, action='publish_spec')
+                self.assertEqual(ok, not steward)
+                if steward:
+                    self.assertIsNone(ticket)
+                    self.assertTrue(reason)
+                else:
+                    self.assertEqual(auth.consume_call_ticket(ticket, expected_action='publish_spec'), cid + '-token')
+
     def test_coordinator_capability_schema_and_server(self):
         payload = dict(status='ok', summary='done', verifications=[
             dict(command='test a', exit_code=0), dict(command='test b', exit_code=0)])

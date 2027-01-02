@@ -224,6 +224,25 @@ class LayeredVerifyUnitTests(unittest.TestCase):
         self.assertEqual(teams.parse_delegations_v2(text, cfg['roles']), expected_6)
         self.assertEqual(teams.parse_delegations_full(text, cfg['roles']), expected_6)
 
+    def test_ops_and_operator_none_verify_allow_task_measurements(self):
+        cfg = teams.daily_dev_preset()
+        roles = {r['id']: r for r in cfg['roles']}
+        sid = '2b000001-0000-4000-8000-000000000002'
+        teams.enable_team_session(sid, cfg, data_dir=self.data)
+        operator = dict(roles['coder'], id='operator')
+        for role in (roles['ops'], operator, roles['coder']):
+            with self.subTest(role=role['id']):
+                prompt, _ = teams.build_worker_prompt_with_delta(
+                    sid, cfg, role, '按单核查', verify_mode='none', data_dir=self.data,
+                    action_mode='ops' if role['id'] == 'ops' else 'code')
+                self.assertIn('本单验证档位【免测 L0】', prompt)
+                if role['id'] == 'coder':
+                    self.assertIn('仅做静态/语法检查', prompt)
+                else:
+                    self.assertNotIn('仅做静态/语法检查', prompt)
+                    self.assertIn('免执行代码测试套件、打包或部署', prompt)
+                    self.assertIn('仍按本单任务要求完成运维、只读核查或浏览器实测', prompt)
+
     def test_build_worker_prompt_injects_contracts_and_coordinator_fast_track(self):
         cfg = teams.daily_dev_preset()
         by_id = {r['id']: r for r in cfg['roles']}

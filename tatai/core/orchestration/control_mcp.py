@@ -89,7 +89,9 @@ def tools_for_context(*, is_team_session, is_coordinator, allow_submit_result=Fa
     if not is_team_session:
         return []
     if is_coordinator:
-        selected = [tool for tool in ORCHESTRATION_TOOLS if tool['name'] not in _WORKER_ONLY_TOOLS or allow_submit_result]
+        selected = [tool for tool in ORCHESTRATION_TOOLS
+                    if (tool['name'] not in _WORKER_ONLY_TOOLS or allow_submit_result)
+                    and not (allow_submit_result and tool['name'] == 'tower_publish_spec')]
     else:
         selected = [tool for tool in ORCHESTRATION_TOOLS
                     if tool['name'] in _WORKER_ONLY_TOOLS or tool['name'] in _SHARED_TOOLS]

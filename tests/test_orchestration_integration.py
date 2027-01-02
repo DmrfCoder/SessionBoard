@@ -1633,6 +1633,57 @@ class OrchestrationIntegrationTests(unittest.TestCase):
                 team_orchestrator._launch_or_resume_antigravity_worker(self.board, self.sid, coder,
                     '/isolated/slice', 'task', 'task', [], None)
 
+    def test_blackboard_prefers_current_run_spec_and_marks_fallback(self):
+        current_spec = dict(essence='current', invariants=['safe'], root_cause_or_exception='cause',
+                            file_boundaries=['current.py'], verify_commands=['test'])
+        self.assertTrue(self.invoke('tower_publish_spec', current_spec)['ok'])
+        with closing(self.store()) as store:
+            store.create_run(RunRecord('other-run', self.sid, coordinator_role='lead',
+                                      spec={'essence': 'newer other run'}))
+        current = bridge.get_blackboard_context(self.sid, data_dir=self.data, run_id=self.run_id,
+                                                 min_spec_updated_at=time.time() + 100)
+        self.assertEqual(current['published_spec'], current_spec)
+        self.assertEqual(current['published_spec_run_id'], self.run_id)
+        self.assertTrue(current['published_spec_from_current_run'])
+        with closing(self.store()) as store:
+            store.create_run(RunRecord('empty-run', self.sid, coordinator_role='lead'))
+        for run_id in ('', 'missing-run', 'empty-run'):
+            fallback = bridge.get_blackboard_context(self.sid, data_dir=self.data, run_id=run_id)
+            self.assertEqual(fallback['published_spec'], {'essence': 'newer other run'})
+            self.assertEqual(fallback['published_spec_run_id'], 'other-run')
+            self.assertFalse(fallback['published_spec_from_current_run'])
+        empty = bridge.get_blackboard_context(self.sid, data_dir=self.data / 'missing', run_id=self.run_id)
+        self.assertIsNone(empty['published_spec'])
+        self.assertEqual(empty['published_spec_run_id'], '')
+        self.assertFalse(empty['published_spec_from_current_run'])
+
+    def test_parallel_bridge_selects_only_completed_slice(self):
+        self.init_git()
+        plan = bridge.prepare_parallel_write_slices(str(self.workspace), [1, 2])
+        for i, cwd in enumerate(plan['cwds']):
+            (Path(cwd) / 'same').write_text(f'slice-{i}\n')
+            (Path(cwd) / f'new-{i}').write_text('new\n')
+        result = bridge.finalize_parallel_write_slices(plan, apply=True, apply_indices=[-1, 0, 2])
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['applied_indices'], [0])
+        self.assertEqual(result['slice_changed_files'], [['new-0', 'same'], []])
+        self.assertEqual((self.workspace / 'same').read_text(), 'slice-0\n')
+        self.assertTrue((self.workspace / 'new-0').exists())
+        self.assertFalse((self.workspace / 'new-1').exists())
+        self.assertFalse(Path(plan['slices_root']).exists())
+
+    def test_parallel_bridge_empty_selection_discards_all(self):
+        self.init_git()
+        plan = bridge.prepare_parallel_write_slices(str(self.workspace), [1, 2])
+        for cwd in plan['cwds']:
+            (Path(cwd) / 'same').write_text('discarded\n')
+        result = bridge.finalize_parallel_write_slices(plan, apply_indices=[])
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['applied_indices'], [])
+        self.assertEqual(result['slice_changed_files'], [[], []])
+        self.assertEqual((self.workspace / 'same').read_text(), 'base\n')
+        self.assertEqual(bridge.finalize_parallel_write_slices({'baseline': None})['applied_indices'], [])
+
     def test_parallel_bridge_real_git_isolation_and_cleanup(self):
         self.init_git()
         before = (self.git('rev-parse', 'HEAD'), (self.workspace / '.git/index').read_bytes())
@@ -1656,6 +1707,7 @@ class OrchestrationIntegrationTests(unittest.TestCase):
             (Path(cwd) / 'same').write_text(str(i) + '\n')
         result = bridge.finalize_parallel_write_slices(plan)
         self.assertFalse(result['ok'])
+        self.assertEqual(result['applied_indices'], [])
         self.assertEqual(result['conflicts'], ['same'])
         self.assertEqual((self.workspace / 'same').read_text(), 'base\n')
         plan = bridge.prepare_parallel_write_slices(str(self.workspace), [1, 2])

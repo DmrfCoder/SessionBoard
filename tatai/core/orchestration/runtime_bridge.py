@@ -140,12 +140,23 @@ def record_handoff_pack(root_sid, *, data_dir=None, **kwargs):
 def clear_blackboard_contract(root_sid, *, data_dir=None):
     if not _db_path(data_dir).exists(): return None
     with _lock, closing(_store(data_dir)) as store: return context_store.clear_blackboard_contract(store, root_sid)
-def get_blackboard_context(root_sid, *, data_dir=None, min_spec_updated_at=0.0):
-    if not _db_path(data_dir).exists(): return {'version': 0, 'text': '', 'blackboard': None, 'published_spec': None}
+def get_blackboard_context(root_sid, *, data_dir=None, min_spec_updated_at=0.0, run_id=''):
+    empty = {'published_spec_run_id': '', 'published_spec_from_current_run': False}
+    if not _db_path(data_dir).exists():
+        return {'version': 0, 'text': '', 'blackboard': None, 'published_spec': None, **empty}
     with closing(_store(data_dir)) as store:
         bb = context_store.get_blackboard(store, root_sid)
-        spec = context_store.read_published_spec(store, root_sid, active_only=True, min_updated_at=min_spec_updated_at).get('spec') or None
-    return {'version': int(bb.get('version') or 0), 'text': context_store.format_blackboard_prompt(bb), 'blackboard': bb, 'published_spec': spec}
+        res = {}
+        if run_id:
+            with suppress(KeyError):
+                res = context_store.read_published_spec(store, root_sid, run_id=run_id)
+        current = bool(res.get('spec'))
+        if not current:
+            res = context_store.read_published_spec(store, root_sid, active_only=True, min_updated_at=min_spec_updated_at)
+    return {'version': int(bb.get('version') or 0), 'text': context_store.format_blackboard_prompt(bb),
+            'blackboard': bb, 'published_spec': res.get('spec') or None,
+            'published_spec_run_id': run_id if current else res.get('run_id') or '',
+            'published_spec_from_current_run': current}
 _extract_node_telemetry = delegation_runtime.extract_node_telemetry
 def current_control_env(): return dict(getattr(_local, 'env', {}))
 def call_with_control(function, *args, **kwargs):
@@ -435,16 +446,21 @@ def prepare_parallel_write_slices(cwd, batch, *, root_session_id='', slices_root
     except BaseException:
         finalize_parallel_write_slices(plan, apply=False)
         raise
-def finalize_parallel_write_slices(plan, *, apply=True):
+def finalize_parallel_write_slices(plan, *, apply=True, apply_indices=None):
     baseline = plan.get('baseline')
     if not baseline:
-        return {'ok': True, 'merged_files': [], 'conflicts': [], 'slice_changed_files': []}
+        return {'ok': True, 'merged_files': [], 'conflicts': [], 'slice_changed_files': [], 'applied_indices': []}
     try:
-        results = [cow_worktree.capture_slice_result(s) for s in plan['slices']] if apply else []
-        outcome = cow_worktree.integrate_slices(baseline, results, apply_to_workspace=apply)
+        slices = plan['slices']
+        selected = ([i for i in (range(len(slices)) if apply_indices is None else apply_indices)
+                     if 0 <= i < len(slices)] if apply else [])
+        results = [cow_worktree.capture_slice_result(slices[i]) for i in selected]
+        outcome = cow_worktree.integrate_slices(baseline, results, apply_to_workspace=bool(selected))
+        changed = [[] for _ in slices] if apply else []
+        for i, result in zip(selected, results): changed[i] = list(result.changed_files)
         return dict(ok=outcome.ok, merged_files=outcome.merged_files, conflicts=outcome.conflicts,
-                    conflicting_slice_id=outcome.conflicting_slice_id,
-                    slice_changed_files=[list(r.changed_files) for r in results])
+                    conflicting_slice_id=outcome.conflicting_slice_id, slice_changed_files=changed,
+                    applied_indices=selected if outcome.ok else [])
     finally:
         cow_worktree.cleanup_slices(baseline, plan['slices'])
         if plan.get('owned_root'):

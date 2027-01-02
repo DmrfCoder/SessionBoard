@@ -1005,6 +1005,8 @@ class ControlledScopeE2ETests(RuntimeSandbox, unittest.TestCase):
                         paths = [str(root / f'src/{name}.py'), str(root / f'tests/test_{name}.py')]
                         if role['id'] == 'builder' and variant == 'outside_scope':
                             paths.append(str(self.workspace / 'src/forbidden.py'))
+                            result['reply_meta'].update(structured_step_status='blocked',
+                                structured_verifications=[dict(command='test blocked', exit_code=1)])
                         if role['id'] == 'builder' and variant == 'outside_workspace':
                             paths.append('/outside-workspace/forbidden.py')
                         if variant == 'temporary_log':
@@ -1034,6 +1036,10 @@ class ControlledScopeE2ETests(RuntimeSandbox, unittest.TestCase):
                     self.assertFalse(any(violations), violations)
                 if variant.startswith('outside'):
                     self.assertTrue(any('forbidden.py' in str(v) for v in violations))
+                if variant == 'outside_scope':
+                    offender = next(r for r in results if r['reply_meta'].get('chunk_boundary_violation'))
+                    self.assertEqual(offender['reply_meta']['step_status'], 'failed')
+                    self.assertFalse(offender['reply_meta'].get('chunk_blocked'))
                 self.assertEqual(len(slice_dirs), 2)
                 self.assertTrue(all(not Path(p).exists() for p in slice_dirs))
                 stats = [e['meta'] for e in teams.list_ledger_entries(self.sid)
@@ -1104,6 +1110,11 @@ class StageTwoRuntimeE2ETests(RuntimeSandbox, unittest.TestCase):
         for verification in (dict(exit_code=1), dict(failed_count=1)):
             self.assertEqual(engine._objective_verification_outcome(dict(verification=verification)), 'failed')
             self.assertEqual(engine._objective_verification_outcome(dict(verification=verification, reply_meta=dict(step_status='blocked'))), '')
+            for status in ('blocked', 'waiting', 'canceled', 'cancelled'):
+                result = dict(reply_meta=dict(structured_step_status=status, step_status='failed',
+                              structured_verifications=[verification]))
+                self.assertEqual(engine._objective_verification_outcome(result), '')
+                self.assertTrue(engine._chunk_repair_excluded(result))
         self.assertEqual(engine._objective_verification_outcome(dict(status='failed')), 'failed')
         self.assertEqual(engine._objective_verification_outcome(dict(verification=dict(exit_code=0))), '')
         self.assertEqual(engine._objective_verification_outcome(dict(verification=dict(exit_code=0, passed_count=1))), 'passed')
@@ -1112,7 +1123,7 @@ class StageTwoRuntimeE2ETests(RuntimeSandbox, unittest.TestCase):
         self.assertEqual(engine._objective_verification_outcome(dict(reply_meta=dict(step_status='failed', worker_error=True))), '')
 
     def test_blocked_or_infrastructure_failure_never_spends_repair_budget(self):
-        for variant in ('blocked', 'blocked_exit', 'worker_error', 'failed', 'exit', 'failed_count'):
+        for variant in ('blocked', 'blocked_exit', 'blocked_structured', 'repair_blocked', 'worker_error', 'failed', 'exit', 'failed_count'):
             with self.subTest(variant=variant):
                 self.install_config(dict(self.flat_runtime_config(), auto_steward_handoff=False))
                 issued, attempts, results = False, [], []
@@ -1131,13 +1142,18 @@ class StageTwoRuntimeE2ETests(RuntimeSandbox, unittest.TestCase):
                 def evidence(*args, **kwargs):
                     result = original(*args, **kwargs)
                     if args[3]['id'] == 'builder':
-                        if len(attempts) == 1:
+                        if len(attempts) == 1 or variant == 'repair_blocked':
                             meta = result['reply_meta']
                             if variant.startswith('blocked'): meta['step_status'] = 'blocked'
                             elif variant == 'worker_error': meta.update(step_status='failed', worker_error=True)
                             elif variant == 'failed': meta['step_status'] = 'failed'
                             if variant in ('blocked_exit', 'exit'): meta['structured_verification'] = dict(exit_code=1)
                             if variant == 'failed_count': meta['structured_verification'] = dict(failed_count=1)
+                            if variant == 'blocked_structured' or (variant == 'repair_blocked' and len(attempts) > 1):
+                                meta.update(structured_step_status='blocked', step_status='failed',
+                                            structured_verifications=[dict(command='test block', exit_code=1, failed_count=1)])
+                            elif variant == 'repair_blocked':
+                                meta.update(structured_step_status='ok', structured_verifications=[dict(command='test block', exit_code=1)])
                         results.append(result)
                     return result
                 with patch.object(engine, '_execute_role_step', side_effect=evidence):
@@ -1151,6 +1167,12 @@ class StageTwoRuntimeE2ETests(RuntimeSandbox, unittest.TestCase):
                     self.assertEqual(results[0]['reply_meta']['repair_round'], 0)
                 else:
                     self.assertEqual(results[-1]['reply_meta']['repair_round'], 0 if variant == 'worker_error' else 1)
+                if variant == 'repair_blocked':
+                    self.assertTrue(results[-1]['reply_meta']['chunk_blocked'])
+                    self.assertEqual(results[-1]['reply_meta']['step_status'], 'blocked')
+                if blocked or variant == 'repair_blocked':
+                    entries = teams.list_ledger_entries(self.sid)
+                    self.assertFalse(any(e.get('role_id') == 'sensor' and e['entry_kind'] == 'role_reply' for e in entries))
 
     def test_shared_dag_excludes_unrelated_siblings_but_keeps_own_tool_writes(self):
         for variant in ('sibling', 'temporary', 'self_outside'):
@@ -1557,6 +1579,133 @@ class StageTwoRuntimeE2ETests(RuntimeSandbox, unittest.TestCase):
                 self.assertEqual(calls[:2], ['builder', 'lead'])
                 events = [e for e in teams.list_ledger_entries(self.sid) if e['meta'].get('kind') == 'steward_re_escalation']
                 self.assertIn('显式声明', events[-1]['meta']['reason'])
+
+    def test_steward_upstream_dispatch_and_spec_return_context_without_children(self):
+        for variant in ('grantor', 'coordinator', 'reason', 'spec'):
+            with self.subTest(variant=variant):
+                self.install_config(dict(self.flat_runtime_config(), auto_steward_handoff=False))
+                teams.update_team_state(self.sid, execution_steward=dict(active=True, role_id='builder',
+                    granted_by='lead' if variant != 'grantor' else 'sensor', handoff_id='authority',
+                    file_boundaries=['src/a.py'], spec_text='old locked'),
+                    sticky_role_id='builder', sticky_role_source='steward_handoff',
+                    active_locked_spec=dict(text='old locked'))
+                calls, prompts = [], []
+                def worker(role, prompt, instruction):
+                    calls.append(role['id'])
+                    if role['id'] == 'builder':
+                        if variant == 'spec':
+                            return '<tower-spec>new unauthorized contract</tower-spec>request context', None
+                        target = 'sensor' if variant == 'grantor' else 'lead'
+                        return ('<tower-delegate to="' + target + '"' +
+                                (' escalation_reason="authority"' if variant == 'reason' else '') +
+                                '>upstream context</tower-delegate>request context'), None
+                    prompts.append(prompt)
+                    self.assertIsNone(self.state().get('execution_steward'))
+                    return '已接回。<tower-no-proposal/>', None
+                with patch.object(engine.runtime_bridge, 'cancel_dispatch_nodes', wraps=engine.runtime_bridge.cancel_dispatch_nodes) as cancel:
+                    self.run_inline(worker, prompt='继续', record_user_entry=False)
+                self.assertEqual(calls[:2], ['builder', 'sensor' if variant == 'grantor' else 'lead'])
+                self.assertTrue(any(c.kwargs.get('reason') == 'steward_re_escalation' for c in cancel.call_args_list))
+                self.assertIn('new unauthorized contract' if variant == 'spec' else 'upstream context', prompts[0])
+                self.assertFalse(any(e['entry_kind'] == 'spec' and e['role_id'] == 'builder'
+                                     for e in teams.list_ledger_entries(self.sid)))
+
+    def test_new_senior_spec_invalidates_old_steward_and_stale_run_contract(self):
+        cfg = dict(self.flat_runtime_config(), auto_steward_handoff=False)
+        self.install_config(cfg)
+        teams.update_team_state(self.sid, execution_steward=dict(active=True, role_id='builder', granted_by='lead'),
+                                active_locked_spec=dict(text='old locked'))
+        original = engine._execute_role_step
+        captured = []
+        def worker(role, prompt, instruction):
+            return '<tower-spec>new locked</tower-spec><tower-design-confirm/>请确认', None
+        def execute(*args, **kw):
+            result = original(*args, **kw)
+            captured.append(self.state().copy())
+            return result
+        with patch.object(engine, '_execute_role_step', side_effect=execute):
+            self.run_inline(worker, prompt='新方案', request_id='new-spec')
+        self.assertIsNone(captured[0].get('execution_steward'))
+        self.assertEqual(self.state()['active_locked_spec']['text'], 'new locked')
+        # A current-turn contract must outrank a published contract from an old run.
+        self.install_config(dict(self.flat_runtime_config(), auto_steward_handoff=True))
+        issued = False
+        contracts = []
+        original_resolve = runtime.resolve_steward_contract
+        def resolve(**kw):
+            contracts.append(kw)
+            return original_resolve(**kw)
+        def dispatch(role, prompt, instruction):
+            nonlocal issued
+            if role['id'] == 'lead' and not issued:
+                issued = True
+                return ('<tower-spec>' + json.dumps(dict(file_boundaries=['src/a.py'], verify_commands=['test new'])) +
+                        '</tower-spec><tower-delegate to="builder" mode="code" scope="src/a.py">开发</tower-delegate>'), None
+            return 'Ran 1 test in 0.01s OK <tower-no-proposal/>', None
+        with patch.object(engine.runtime_bridge, 'get_blackboard_context', return_value=dict(
+                published_spec=dict(file_boundaries=['old.py'], verify_commands=['test old']),
+                published_spec_from_current_run=False)), patch.object(runtime, 'resolve_steward_contract', side_effect=resolve):
+            self.run_inline(dispatch, prompt='新契约开工', request_id='stale-run')
+        current = [c for c in contracts if 'test new' in c.get('locked_spec', '')]
+        self.assertTrue(current)
+        self.assertTrue(all(c.get('published_spec') is None for c in current))
+
+    def test_flat_cow_keeps_green_sibling_and_discards_blocked_evidence(self):
+        for indexed in (False, True):
+            with self.subTest(indexed=indexed):
+                self.install_config(dict(self.flat_runtime_config(), auto_steward_handoff=False,
+                                         orchestration_cow_enabled=True))
+                for name in ('a', 'b'):
+                    target = self.workspace / ('src/' + name + '.py')
+                    target.parent.mkdir(exist_ok=True)
+                    target.write_text('value = 0')
+                def git(*args):
+                    subprocess.run(['git', '-C', str(self.workspace), *args], check=True, capture_output=True)
+                git('init', '-q'); git('add', '.')
+                git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'baseline')
+                issued, results = False, []
+                def worker(role, prompt, instruction):
+                    nonlocal issued
+                    if role['id'] == 'lead':
+                        if issued: return '已处理。<tower-no-proposal/>', None
+                        issued = True
+                        return ('<tower-delegate to="builder" mode="code" scope="src/a.py">独立绿片</tower-delegate>'
+                                '<tower-delegate to="sensor" mode="code" scope="src/b.py">独立阻塞片</tower-delegate>'), None
+                    name = 'a' if role['id'] == 'builder' else 'b'
+                    (Path(role['_orch_cwd']) / ('src/' + name + '.py')).write_text('value = 1')
+                    return 'Ran 1 test in 0.01s OK', None
+                original = engine._execute_role_step
+                def execute(*args, **kw):
+                    result = original(*args, **kw)
+                    if args[3]['id'] in ('builder', 'sensor'):
+                        if args[3]['id'] == 'sensor':
+                            result['reply_meta'].update(structured_step_status='blocked', step_status='blocked',
+                                structured_verifications=[dict(command='test blocked', exit_code=1)])
+                        results.append((args[3]['id'], result))
+                    return result
+                legacy = engine.runtime_bridge.finalize_parallel_write_slices
+                def finalize(plan, *, apply=True, apply_indices=None):
+                    if apply_indices is None: return legacy(plan, apply=apply)
+                    all_slices = plan.get('slices') or []
+                    selected = dict(plan, slices=[all_slices[i] for i in apply_indices], owned_root=False)
+                    try:
+                        integration = legacy(selected, apply=apply)
+                    finally:
+                        legacy(dict(plan, slices=[v for i, v in enumerate(all_slices) if i not in apply_indices]), apply=False)
+                    files = [[] for _ in all_slices]
+                    for i, paths in zip(apply_indices, integration.get('slice_changed_files') or []): files[i] = paths
+                    return dict(integration, applied_indices=apply_indices, slice_changed_files=files)
+                with patch.object(engine, '_execute_role_step', side_effect=execute), \
+                        patch.object(engine.runtime_bridge, 'finalize_parallel_write_slices', new=finalize if indexed else legacy):
+                    self.run_inline(worker, prompt='并发独立块', request_id='selective-' + str(indexed))
+                self.assertEqual((self.workspace / 'src/a.py').read_text(), 'value = 1')
+                self.assertEqual((self.workspace / 'src/b.py').read_text(), 'value = 0')
+                green = next(r for role, r in results if role == 'builder')
+                blocked = next(r for role, r in results if role == 'sensor')
+                self.assertIn('src/a.py', green['changed_files'])
+                self.assertEqual(blocked['changed_files'], [])
+                self.assertEqual(blocked['reply_meta']['changed_files'], [])
+                self.assertTrue(blocked['reply_meta']['cow_slice_discarded'])
 
     def test_blocked_chunk_revokes_active_steward_without_repair(self):
         self.install_config(dict(self.flat_runtime_config(), auto_steward_handoff=False))

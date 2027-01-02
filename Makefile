@@ -85,10 +85,10 @@ venv:
 	fi
 
 sync-team-catalog:
-	@$(PYTHON3) -B scripts/sync_team_catalog.py
+	@"$(TEST_PYTHON)" -B scripts/sync_team_catalog.py
 
 check-team-catalog:
-	@$(PYTHON3) -B scripts/sync_team_catalog.py --check-catalog
+	@"$(TEST_PYTHON)" -B scripts/sync_team_catalog.py --check-catalog
 
 web-deps:
 	npm ci --no-audit --no-fund

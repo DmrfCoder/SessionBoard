@@ -8774,6 +8774,8 @@ def build_worker_prompt_with_delta(
             ),
             'full': '本单验证档位【全量回归 L2】：当前为交付/收口前完整验证，请执行完整回归测试套件并汇报客观的通过/跳过/失败统计。',
         }
+        if action == 'ops' or base_role_id(role_spec.get('id') or '') == 'operator':
+            verify_contracts['none'] = '本单验证档位【免测 L0】：免执行代码测试套件、打包或部署；仍按本单任务要求完成运维、只读核查或浏览器实测。'
         parts.append(verify_contracts[norm_verify])
     if not is_coordinator:
         if action == 'ops':

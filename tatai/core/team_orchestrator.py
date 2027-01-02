@@ -9426,7 +9426,8 @@ def _execute_role_attempt(
         upgrade = next((
             item for item in delegations
             if item[0]['id'] == coord_id and role['id'] != coord_id
-            and (item[7].get('escalate') or role['id'] == entry_id)
+            and (item[7].get('escalate') or item[7].get('escalation_reason') or role['id'] == entry_id
+                 or teams.is_execution_steward_role(team_cfg, state, role['id']))
         ), None) if effective_allow_escalation and (allow_delegation or (dynamic_controller and role['id'] == entry_id)) else None
         if upgrade:
             delegations = [(*upgrade[:7], dict(upgrade[7], escalate=True))]
@@ -9470,7 +9471,7 @@ def _execute_role_attempt(
     invalid_dispatch_draft = dynamic_controller and defer_terminal_commit and delegation_diagnostics and not delegations
     if (is_coordinator and not turn_read_only and not invalid_dispatch_draft
             and state.get('active_internal_worktree_task') != 'resolve_conflict'):
-        if spec_text and not frontline:
+        if spec_text and not frontline and not teams.is_execution_steward_role(team_cfg, state, role['id']):
             spec_turn_seq = turn_start_seq or state.get('turn_start_seq') or 0
             if defer_terminal_commit and not delegations and teams.is_architect_coordinator(
                 team_cfg, role, is_coordinator=is_coordinator, effective_level=role.get('effective_level'),
@@ -9480,7 +9481,8 @@ def _execute_role_attempt(
                 teams.append_ledger_entry(
                     root_sid, 'spec', spec_text, role_id=role['id'], meta={'turn_start_seq': spec_turn_seq},
                 )
-                teams.update_team_state(root_sid, active_locked_spec=dict(text=spec_text, spec_seq=spec_turn_seq, role_id=role['id']))
+                teams.update_team_state(root_sid, execution_steward=None,
+                                        active_locked_spec=dict(text=spec_text, spec_seq=spec_turn_seq, role_id=role['id']))
     if not is_coordinator:
         delegations = [
             (target, brief, False, *options)
@@ -9769,11 +9771,14 @@ def _commit_role_reply(board, root_sid, role, result, gate_meta=None, *, clear_a
             raw = visible
     if final and '_gate_pre_deploy_snapshot' in result:
         meta['_gate_pre_deploy_snapshot'] = result['_gate_pre_deploy_snapshot']
-    if (spec_turn_seq := result.pop('deferred_spec_seq', None)) is not None:
+    if ((spec_turn_seq := result.pop('deferred_spec_seq', None)) is not None
+            and not teams.is_execution_steward_role((teams.get_team_session(root_sid) or {}).get('config') or {},
+                                                    (teams.get_team_session(root_sid) or {}).get('state') or {}, role['id'])):
         teams.append_ledger_entry(
             root_sid, 'spec', result['spec_text'], role_id=role['id'], meta={'turn_start_seq': spec_turn_seq},
         )
-        teams.update_team_state(root_sid, active_locked_spec=dict(text=result['spec_text'], spec_seq=spec_turn_seq, role_id=role['id']))
+        teams.update_team_state(root_sid, execution_steward=None,
+                                active_locked_spec=dict(text=result['spec_text'], spec_seq=spec_turn_seq, role_id=role['id']))
     seq = teams.append_ledger_entry(root_sid, 'role_reply', reply, role_id=role['id'], meta=meta)
     if meta.get('is_coordinator') and (meta.get('post_deploy_report') or 'deploy_report_request_id' in meta):
         state = (teams.get_team_session(root_sid) or {}).get('state') or {}
@@ -14050,8 +14055,8 @@ def _chunk_boundary_evidence(result, *, repair_cwd, gate_cwd, isolated_slice, si
 def _objective_verification_outcome(result):
     """Only actual verification receipts affect the consecutive failure counter."""
     meta = result.get('reply_meta') or {}
-    if not meta.get('structured_step_status') and (
-            meta.get('step_status') or result.get('status')) in ('waiting', 'canceled', 'cancelled', 'blocked'):
+    explicit_status = str(meta.get('structured_step_status') or meta.get('step_status') or result.get('status') or '').strip().lower()
+    if explicit_status in ('waiting', 'canceled', 'cancelled', 'blocked'):
         return ''
     verifications = delegation_runtime.extract_structured_verifications(result)
     if any(v.get('failed_count', 0) not in (None, 0) or v.get('exit_code') not in (None, 0)
@@ -14108,7 +14113,7 @@ def _steward_verified_commands(result, commands):
 
 def _chunk_repair_excluded(result):
     meta = result.get('reply_meta') or {}
-    status = meta.get('step_status') or result.get('status')
+    status = str(meta.get('structured_step_status') or meta.get('step_status') or result.get('status') or '').strip().lower()
     text = str(result.get('clean_reply') or '') + str(meta.get('error') or '')
     return bool(status in ('waiting', 'canceled', 'cancelled', 'timeout', 'blocked')
                 or meta.get('worker_error') or result.get('worker_error')
@@ -15116,12 +15121,19 @@ def _run_dynamic_flow(
     published_contract_cache = {}
     def steward_contract_inputs(items=(), spec_text=''):
         state = (teams.get_team_session(root_sid) or {}).get('state') or {}
-        locked = spec_text or teams.latest_turn_spec(root_sid, after_seq=turn_start_seq) or (state.get('active_locked_spec') or {}).get('text') or ''
+        turn_locked = spec_text or teams.latest_turn_spec(root_sid, after_seq=turn_start_seq) or ''
+        locked = turn_locked or (state.get('active_locked_spec') or {}).get('text') or ''
         spec_epoch_at = float(state.get('spec_epoch_at') or 0.0)
-        bb_ctx = runtime_bridge.get_blackboard_context(root_sid, min_spec_updated_at=spec_epoch_at)
+        run_options = ({'run_id': f"{root_sid}:{root_req_id or 'current'}"}
+                       if 'run_id' in inspect.signature(runtime_bridge.get_blackboard_context).parameters else {})
+        bb_ctx = runtime_bridge.get_blackboard_context(root_sid, min_spec_updated_at=spec_epoch_at, **run_options)
+        stale_run = bool(turn_locked and bb_ctx.get('published_spec_from_current_run') is False)
+        if stale_run:
+            bb_ctx['published_spec'] = None
+            published_contract_cache.clear()
         if bb_ctx.get('published_spec'):
             published_contract_cache.update(spec=bb_ctx['published_spec'], epoch=spec_epoch_at)
-        elif published_contract_cache.get('epoch') == spec_epoch_at:
+        elif not stale_run and published_contract_cache.get('epoch') == spec_epoch_at:
             bb_ctx['published_spec'] = published_contract_cache.get('spec')
         blackboard = bb_ctx.get('blackboard')
         if spec_epoch_at > 0 and float((blackboard or {}).get('updated_at') or 0.0) < spec_epoch_at:
@@ -15209,9 +15221,9 @@ def _run_dynamic_flow(
             if violations:
                 result.setdefault('reply_meta', {}).update(step_status='failed', chunk_boundary_violation=list(dict.fromkeys(violations)))
             outcome = _objective_verification_outcome(result)
-            if outcome == 'failed' and boundaries:
-                result.setdefault('reply_meta', {})['step_status'] = 'failed'
             excluded = _chunk_repair_excluded(result)
+            if outcome == 'failed' and boundaries and not excluded:
+                result.setdefault('reply_meta', {})['step_status'] = 'failed'
             active_steward = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('execution_steward') or {}
             integration_failed = active_steward.get('active') and active_steward.get('integration_required') and outcome == 'failed'
             if violations or excluded or integration_failed or outcome != 'failed' or repair_round >= max_rounds or not boundaries:
@@ -15219,7 +15231,9 @@ def _run_dynamic_flow(
                     chunk_contract_conflict=bool(result.get('contract_conflict') or (result.get('reply_meta') or {}).get('contract_conflict')
                         or '契约矛盾' in str(result.get('clean_reply') or '')),
                     chunk_repair_exhausted=bool(not excluded and outcome == 'failed' and repair_round >= max_rounds))
-                if not violations and (result['reply_meta'].get('step_status') or result.get('status')) == 'blocked':
+                explicit_status = str(result['reply_meta'].get('structured_step_status') or
+                                      result['reply_meta'].get('step_status') or result.get('status') or '').strip().lower()
+                if not violations and explicit_status == 'blocked':
                     result['reply_meta'].update(step_status='blocked', chunk_blocked=True)
                 persist(dict(repair_round=repair_round, pending=False, result={
                     k: v for k, v in result.items() if k in ('clean_reply', 'raw_reply', 'reply_meta', 'changed_files', 'verdict')}))
@@ -15435,7 +15449,11 @@ def _run_dynamic_flow(
             if steward_state.get('active') and current_role['id'] == steward_state.get('role_id'):
                 violations = delegation_runtime.detect_steward_boundary_violation(
                     res.get('changed_files') or step_meta.get('changed_files') or [], steward_state.get('file_boundaries') or [], cwd=gate_cwd)
-                explicit_up = any((item[7] or {}).get('escalate') for item in res.get('delegations') or [] if len(item) > 7)
+                senior_ids = {rid for rid in (steward_state.get('granted_by'), coord_id)
+                              if rid and rid != current_role['id']}
+                explicit_up = any(item[0].get('id') in senior_ids or (item[7] or {}).get('escalate')
+                                  or (item[7] or {}).get('escalation_reason')
+                                  for item in res.get('delegations') or [] if len(item) > 7)
                 failed_step = bool(step_meta.get('worker_error') or step_meta.get('step_status') in ('failed', 'blocked') or res.get('verdict') == 'REVISE' or verify_outcome == 'failed')
                 failures = (int(steward_state.get('rework_failures') or 0) + 1 if failed_step else
                             0 if verify_outcome == 'passed' else int(steward_state.get('rework_failures') or 0))
@@ -15446,12 +15464,19 @@ def _run_dynamic_flow(
                 reason = ('领班显式声明阻塞' if steward_status == 'blocked' or res.get('blocked_escalations') else
                           '领班显式声明执行失败' if steward_status == 'failed' and not res.get('delegations') else
                           '后台异构审查发现实锤 P0/P1 阻塞缺陷' if blocking else '越界生产文件' if violations else
-                          '领班显式升级' if explicit_up else '领班集成验收失败' if steward_state.get('integration_required') and verify_outcome == 'failed' else
+                          '领班显式升级' if explicit_up else '领班尝试变更锁定契约' if res.get('spec_text') else '领班集成验收失败' if steward_state.get('integration_required') and verify_outcome == 'failed' else
                           '领班声明契约矛盾' if res.get('contract_conflict') or step_meta.get('contract_conflict') else '连续返修失败' if failures >= 2 else '')
                 if reason:
                     if res.get('seq') is None:
                         _commit_role_reply(board, root_sid, current_role, res)
-                    if revoke_steward(reason, json.dumps(blocking or violations, ensure_ascii=False) + '\n' + (res.get('clean_reply') or '')):
+                    runtime_bridge.cancel_dispatch_nodes(
+                        res.get('orchestration_run_id') or f"{root_sid}:{root_req_id or 'current'}",
+                        [item[0].get('_orch_node_id') for item in res.get('delegations') or []
+                         if item[0].get('_orch_node_id')], reason='steward_re_escalation')
+                    detail = '\n'.join([json.dumps(blocking or violations, ensure_ascii=False),
+                                        res.get('clean_reply') or '', res.get('spec_text') or '',
+                                        *(item[1] for item in res.get('delegations') or [] if item[1])])
+                    if revoke_steward(reason, detail):
                         continue
             if steward_state.get('active') and steward_state.get('integration_required') and current_role['id'] == steward_state.get('role_id'):
                 commands = steward_state.get('verify_commands') or []
@@ -17764,12 +17789,30 @@ def _run_dynamic_flow(
                     max_workers=1 if write_plan and write_plan['mode'] == 'serial_path_lock' else None)
             finally:
                 if write_plan:
-                    apply_slices = all(h.future and h.future.done() and not h.future.cancelled()
+                    completed_indices = [i for i, h in enumerate(handles) if h.future and h.future.done() and not h.future.cancelled()
                         and h.future.exception() is None and not h.canceled_by_coordinator
                         and h.future.result()[1] is not None
                         and (h.future.result()[1].get('reply_meta') or {}).get('step_status') not in ('failed', 'blocked')
-                        for h in handles)
-                    integration = runtime_bridge.finalize_parallel_write_slices(write_plan, apply=apply_slices)
+                        and not (h.future.result()[1].get('reply_meta') or {}).get('chunk_boundary_violation')]
+                    finalize = runtime_bridge.finalize_parallel_write_slices
+                    if 'apply_indices' in inspect.signature(finalize).parameters:
+                        integration = finalize(write_plan, apply=bool(completed_indices), apply_indices=completed_indices)
+                    elif write_plan.get('slices') and len(completed_indices) < len(handles):
+                        # Legacy bridges integrate every supplied slice: filter the plan,
+                        # then clean discarded siblings without applying their evidence.
+                        selected = dict(write_plan, slices=[write_plan['slices'][i] for i in completed_indices], owned_root=False)
+                        discarded = dict(write_plan, slices=[s for i, s in enumerate(write_plan['slices']) if i not in completed_indices])
+                        try:
+                            integration = finalize(selected, apply=bool(completed_indices))
+                        finally:
+                            finalize(discarded, apply=False)
+                        indexed_files = [[] for _ in handles]
+                        for i, files in zip(completed_indices, integration.get('slice_changed_files') or []):
+                            indexed_files[i] = files
+                        integration.update(slice_changed_files=indexed_files,
+                                           applied_indices=completed_indices if integration['ok'] else [])
+                    else:
+                        integration = finalize(write_plan, apply=bool(completed_indices))
                     if not integration['ok']:
                         closing_disqualified = True
                         feedback_blocks.append('并行写合龙冲突（主工作区未落盘）：' +
@@ -17781,11 +17824,16 @@ def _run_dynamic_flow(
             settled_results = [(handle, handle.future.result()) for handle in handles]
             if write_plan:
                 slice_files = integration.get('slice_changed_files') or []
+                applied_set = set(integration.get('applied_indices',
+                    completed_indices if integration['ok'] and completed_indices else [])) if integration['ok'] else set()
+                if integration['ok'] and len(applied_set) < len(handles):
+                    feedback_blocks.append('并行写选择性合龙：已落盘分片下标 ' + str(sorted(applied_set)) +
+                                           '；未落盘分片下标 ' + str(sorted(set(range(len(handles))) - applied_set)))
                 for _handle, (_idx, _res, _pause, _error, _ms) in settled_results:
                     if _res is not None:
                         meta = _res.setdefault('reply_meta', {})
                         meta['parallel_integration'] = integration
-                        if integration['ok'] and _idx < len(slice_files):
+                        if integration['ok'] and _idx in applied_set and _idx < len(slice_files):
                             merged_slice = sorted(set(_res.get('changed_files') or ()) | set(slice_files[_idx]))
                             _res['changed_files'] = merged_slice
                             meta['changed_files'] = merged_slice
@@ -17793,14 +17841,19 @@ def _run_dynamic_flow(
                                 meta['scoped_changed_files'] = sorted(
                                     set(meta['scoped_changed_files']) | set(slice_files[_idx])
                                 )
-                        if integration['ok']:
+                        if integration['ok'] and _idx in applied_set:
                             _rebase_cow_slice_result_to_workspace(
                                 _res, gate_cwd,
                                 slice_scope=batch_slot_infos[_idx].get('scope_paths'),
                                 sibling_scopes=[info.get('scope_paths') for i, info in enumerate(batch_slot_infos)
                                                 if i != _idx],
                             )
-                        elif not integration['ok']:
+                        else:
+                            _res['changed_files'] = []
+                            meta['changed_files'] = []
+                            meta['scoped_changed_files'] = []
+                            meta['cow_slice_discarded'] = True
+                        if not integration['ok']:
                             meta['step_status'] = 'blocked'
                             meta['error'] = '并行子副本合龙冲突，主工作区未落盘'
 

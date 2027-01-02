@@ -161,7 +161,7 @@ def mint_call_ticket(
             return False, None, _DENY_UNKNOWN_ACTION
         allowed_actions = COORDINATOR_ACTIONS if entry['is_coordinator'] else WORKER_ACTIONS
         if entry['is_coordinator'] and entry.get('allow_submit_result'):
-            allowed_actions = allowed_actions | {'submit_result'}
+            allowed_actions = (allowed_actions | {'submit_result'}) - {'publish_spec'}
         if act not in allowed_actions:
             return False, None, _DENY_ROLE_FORBIDDEN
         ticket = secrets.token_urlsafe(24)
